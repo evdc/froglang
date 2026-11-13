@@ -299,3 +299,51 @@ fn wide_matches_scale() {
     src.push_str("}\n");
     check_within_budget("60-arm match", src);
 }
+
+/// `n` consecutive *guarded* arms over `Circle(r)`, then an unguarded
+/// catch-all. Guarded arms are the shape that used to blow up: each one
+/// embedded the whole fall-through chain twice (once as the tag test's else,
+/// once as the guard's), so tree size — and compiled code — was O(2^n).
+fn guarded_nominal_match(n: usize) -> String {
+    let mut src = String::from("data Shape is Circle(r: Int)\nlet s = Circle(r=5)\nmatch s {\n");
+    for i in 1..=n {
+        src.push_str(&format!("is Circle(r) and r == {} then {}\n", i, i));
+    }
+    src.push_str("is Circle(r) then 0\n}\n");
+    src
+}
+
+fn guarded_anon_match(n: usize) -> String {
+    let mut src = String::from("func f(x: Int | Str) = match x {\n");
+    for i in 1..=n {
+        src.push_str(&format!("is Int and x == {} then {}\n", i, i));
+    }
+    src.push_str("is Int then 0\nis Str then 1\n}\nf(5)\n");
+    src
+}
+
+#[test]
+fn guarded_match_arms_scale_in_typeck() {
+    // 2^40 would never finish; linear is instant.
+    check_within_budget("40 guarded nominal arms", guarded_nominal_match(40));
+    check_within_budget("40 guarded anonymous-union arms", guarded_anon_match(40));
+}
+
+#[test]
+fn guarded_match_arms_scale_through_codegen() {
+    // The lowered tree must also stay small enough to compile and run:
+    // codegen can't tell two duplicated subtrees are the same code.
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .stack_size(128 * 1024 * 1024)
+        .spawn(move || {
+            let a = froglang_core::codegen::compile_and_run(&guarded_nominal_match(40));
+            let b = froglang_core::codegen::compile_and_run(&guarded_anon_match(40));
+            let _ = tx.send((a, b));
+        })
+        .expect("failed to spawn worker");
+    let (a, b) = rx
+        .recv_timeout(BUDGET)
+        .expect("guarded match did not compile within budget — arm count is superlinear");
+    assert_eq!((a, b), (5, 5));
+}

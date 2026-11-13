@@ -1,0 +1,6 @@
+import "./variant_lib.frog" as lib
+
+// `lib.Triangle` is not a variant of anything `variant_lib.frog` exports.
+func area(t: lib.Triangle): Int = 0
+
+area(0)

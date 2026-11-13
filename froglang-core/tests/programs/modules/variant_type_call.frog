@@ -1,0 +1,6 @@
+import "./variant_lib.frog" as lib
+
+// A constructor passed straight to a parameter typed as a qualified variant.
+func radius(c: lib.Circle): Int = c.r
+
+radius(lib.Circle(r=5)) + lib.side(lib.Square(w=2))

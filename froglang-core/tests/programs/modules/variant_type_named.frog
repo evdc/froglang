@@ -1,0 +1,7 @@
+import "./variant_lib.frog" { Circle, Shape, side }
+
+// `Circle` is a variant imported by name. It names a type here exactly as
+// `lib.Circle` does when imported qualified.
+func radius(c: Circle): Int = c.r
+
+radius(Circle(r=5)) + side(Circle(r=2))

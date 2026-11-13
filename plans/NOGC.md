@@ -1094,9 +1094,48 @@ That is the dynamic ownership bookkeeping this design exists to avoid. Panics ar
      back into its union. `Linear` is now contained: a struct, variant, `List` or `Dict` holding a
      Linear value is Linear, and a union is Linear if any member is. A field read inspects a live
      value; at its last use it takes the value apart, which must not drop another Linear field. A
-     type that is Linear only by containment needs its own `Abort` impl for `?` to abort it (there is
-     no derived one yet). Still open: indexing a `List` of Linear values copies the element, and
-     consuming the list drops the rest.
+     type that is Linear only by containment gets a derived abort (below).
+   - **Moving out of containers, and derived abort (2026-11-12, ticket 002).** See "Moving a value
+     out of a container" just below for the design and the alternatives weighed. `pop(mut xs)`,
+     `remove(mut xs, i)` (both `T | IndexError`) and `replace(mut place, v)` move without copying
+     (`__list_take`, `replace` and the reworked `__dict_remove_entry` are `compile_call` arms). The
+     checker now rejects a whole-element index read of a Linear value (`xs[i]`, `d[k]`, `get`), an
+     assignment over a Linear leaf through a path (`xs[i] = v`, `s.f = v`), a filtered loop over
+     Linear elements, and a consuming loop whose body leaves its element unconsumed. `len`, `keys`,
+     `in` and `xs[i].f` (non-Linear result) only *inspect* a container: allowed while it stays live,
+     rejected at its last use (that would drop its contents). On a `?` edge, a value with no `abort`
+     impl that is Linear by containment is aborted part by part in declaration order: a `List`'s
+     elements, a `Dict`'s values, a struct's fields (taken apart once through a match-subject
+     temporary). A Linear part with no abort and no derivation (an anonymous union whose members
+     disagree, a variant) leaves the whole value without one, and the `?` is rejected as before.
+     Still open: a plain struct with two or more Linear fields cannot be consumed by user code
+     (no struct `match`, and a last-use field read must not leave a Linear field behind); a
+     `Pool<Linear>` cannot be emptied, since `Pool.remove` does not return the value (ticket 005,
+     and the pool's own slot writes are exempt from the overwrite rule); derived abort for unions.
+
+     **Moving a value out of a container.** Under value semantics `xs[i]` is a copy, and `Linear`
+     forbids copies, so an element can only leave a container if the container changes with it.
+     Options weighed:
+     1. *Disable* `List`/`Dict` of Linear (the ticket's fallback). No work, but it makes the
+        commonest resource shape (a batch of open handles) impossible.
+     2. *Structural removal*: `pop(mut xs)`, `remove(mut xs, i)`. No placeholder is needed, it
+        mirrors `Dict`'s existing `remove`, and it is O(1)/O(n). But indices shift, so it cannot move
+        one element out while keeping the others in place.
+     3. *Exchange*: `replace(mut place, v)` (Rust `mem::replace`). O(1), positions stay stable, and
+        it works on any place: list element, dict entry, struct field. On its own it needs a spare
+        `T`, which a Linear type rarely has. With an optional element type it becomes take:
+        `replace(mut xs[i], none)` on a `List<T | None>`.
+     4. *A separate `take` and an Option-hole type*. This is what 3 already gives, as sugar. Left out.
+     5. *Destructuring the whole container*: list patterns `[a, ...rest]` in `match`. This fits the
+        "match consumes once" rule best, but it is a large feature (list patterns don't exist yet).
+        Deferred.
+     6. *Consuming iteration*: `for x in xs` at `xs`'s last use already moves each element in; a
+        `Dict` drains through `values(d)`. Existing, kept, now checked per element.
+     Chosen: 2 + 3 + 6. The two primitives cover "shrink" and "exchange". Neither needs a new
+     runtime representation, and together with consuming loops every container shape can be
+     emptied. `replace` on a `Dict` entry may find the key vacant, so it inserts and returns
+     `V | None` (HashMap's `insert`). Plain `d[k] = v` over a Linear `V` is rejected in favour of
+     it.
    - **Not done:** the resource table and panic-time aborts belong to step 7.
    - **Tests.** `tests/test_abort.rs`, 17 tests, observing order and absence of calls through printing
      `abort` bodies, all under the leak oracle. `test_linear.rs` gained `Abort` impls. `cargo test
@@ -1115,9 +1154,19 @@ That is the dynamic ownership bookkeeping this design exists to avoid. Panics ar
    - **Side fix.** `frog build` skipped `insert_aborts` and the conventions pass, so a native build
      of a `?` over an `Abort` value called a placeholder, and every call was compiled as consuming.
      `build` and `check --copies` now share `lower_for_object` in `main.rs`.
-   - **Not done:** `#deny(implicit-copy)` per function or module (annotations exist only on `data`
-     fields today, so this needs parser support for function-level annotations), the `copy(x)`
-     silencing builtin (nothing to silence until a lint can be denied), and a REPL setting.
+   - **`#deny(implicit-copy)` and `copy(x)` (2026-11-12).** `#deny(implicit-copy)` on a statement
+     (a `func` declaration, or any other decorated statement) makes every `CopySite` whose keeper
+     expression lies inside that statement's span an error, with the report's file:line:col and type. It is
+     built in (no `annotation deny` declaration; `#deny(...)` takes dashed lint names, parsed by
+     `Grammar::lint_names`, and `implicit-copy` is the only one). Typeck records the spans
+     (`take_deny_copy_spans`); codegen matches them in `own_vals` (`set_deny_copy_spans` /
+     `take_denied_copies`, thread-local like the copy log, so it is on in every pipeline): `check --copies`
+     and `build` exit 1, and `FrogState::eval` rejects the entry. A denied JIT entry has already defined
+     its functions, so its entry id is spent, not reused. `copy(x)` is a builtin `T -> T` (a `Linear`
+     value is rejected), a borrower of its argument, and not logged. Spans carry no file, so a denied
+     span could match a site from an imported module at the same line/col (module-level deny is not done
+     for that reason).
+   - **Not done:** module-level `#deny` and a REPL setting for the report.
    - **Tests.** `tests/test_copy_lint.rs` (6), one AOT test in `test_build_cli.rs`. `cargo test
      --workspace`: 1,296 passed, plain and under `FROG_LEAK_CHECK=1`. Clippy: 18, none new.
 7. **The `with` protocol, second-class handles, the cleanup stack and the resource table.** Then

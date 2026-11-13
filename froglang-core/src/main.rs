@@ -149,7 +149,20 @@ fn lower_for_object(
     borrowers.extend(codegen.imported_callees());
     let (typed, conv) = lower_checked_or_exit(&mut tc, ast, &borrowers);
     conventions::publish(&conv);
+    froglang_core::codegen::set_deny_copy_spans(tc.take_deny_copy_spans());
     (tc, typed, codegen)
+}
+
+/// Exit with an error for each implicit copy the object compile made inside a
+/// `#deny(implicit-copy)` span.
+fn exit_on_denied_copies(filename: &str, source: &str) {
+    let denied = froglang_core::codegen::take_denied_copies();
+    if denied.is_empty() { return; }
+    for site in &denied {
+        let msg = format!("implicit-copy denied: deep copy of a `{}` value (use `copy(..)` to make it explicit)", site.ty);
+        println!("{}", froglang_core::diagnostics::render_span_as("error", filename, source, site.span, &msg));
+    }
+    process::exit(1);
 }
 
 /// `frog check --copies`: compile `src`/`path` to a native object (without
@@ -185,6 +198,7 @@ fn check_copies(src: &str, path: Option<&std::path::Path>) {
         Some(p) => (p.display().to_string(), std::fs::read_to_string(p).unwrap_or_default()),
         None => ("<check>".to_string(), src.to_string()),
     };
+    exit_on_denied_copies(&filename, &source);
     for site in &sites {
         let msg = format!("implicit-copy: deep copy of a `{}` value", site.ty);
         println!("{}", froglang_core::diagnostics::render_span_as("warning", &filename, &source, site.span, &msg));
@@ -220,6 +234,11 @@ fn build(src: &str, path: Option<&std::path::Path>, out: &std::path::Path) {
 
     let (tc, typed, codegen) = lower_for_object(ast);
     let obj_bytes = codegen.build_object(typed, tc.struct_defs(), tc.union_defs());
+    let source = match path {
+        Some(p) => std::fs::read_to_string(p).unwrap_or_default(),
+        None => src.to_string(),
+    };
+    exit_on_denied_copies(&path.map(|p| p.display().to_string()).unwrap_or_else(|| "<build>".to_string()), &source);
 
     let obj_path = out.with_extension("o");
     if let Err(e) = std::fs::write(&obj_path, &obj_bytes) {

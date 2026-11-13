@@ -385,6 +385,24 @@ pub extern "C" fn frog_list_set(list: i64, idx: i64, field_offset: i64, val: i64
     }
 }
 
+/// Remove element `idx` (negative counts from the end, out of range aborts),
+/// shifting the elements after it down one place. The element's slots are
+/// not dropped: the caller has already read them out and owns them now
+/// (`__list_take`, the move-out half of `pop`/`remove` on a `List`).
+#[no_mangle]
+pub extern "C" fn frog_list_remove_at(list: i64, idx: i64) {
+    unsafe {
+        let list_ptr = list as *mut FrogList;
+        let stride = ((*list_ptr).stride as i64).max(1) as usize;
+        let len = (*list_ptr).len as usize;
+        let real_idx = resolve_index(idx, (len / stride) as i64);
+        let at = real_idx * stride;
+        let data = (*list_ptr).data;
+        std::ptr::copy(data.add(at + stride), data.add(at), len - at - stride);
+        (*list_ptr).len = (len - stride) as u32;
+    }
+}
+
 /// Clamp a possibly-negative, possibly-out-of-range slice bound against
 /// `len`. Unlike `resolve_index`, this never errors — Python-style slicing
 /// silently clamps to the valid range instead of raising on an out-of-range

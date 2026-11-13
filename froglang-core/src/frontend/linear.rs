@@ -34,30 +34,31 @@
 //! `Linear` value's GC representation can be a genuine identity handle" — it
 //! falls out of this check, not a separate codegen change.
 //!
-//! **Known gap, deliberately not solved here**: at top-level/REPL-entry
-//! scope, `FrogState` treats every prior binding as live forever (`env`
-//! keeps all of it after every entry — see `check`'s own `exit_live`
-//! comment below) so that a later entry can still reference it. That is
-//! exactly the aliasing rule 1 exists to catch, so a top-level `Linear`
-//! binding can never pass a `Copy`-classified read at all today — including
-//! its own last, and only, read. Sound (it never lets a real alias through),
-//! but unusably strict for anything above function-body scope. Fixing it
-//! needs a cross-entry consumption story `TRAITS.md` doesn't have yet
-//! (does moving a top-level `Linear` value invalidate it for every later
-//! entry, and how would that even be reported at the point of the *later*
-//! entry's read); revisit once `DATA.md` Stage 4 has a real top-level
-//! `Sink` user to design that against. Inside a function body — the
-//! realistic `Sink`/`mut self` shape — both rules work as intended; see
-//! `tests/test_linear.rs`.
+//! **Top level (decided 2026-11-12)**: `FrogState` keeps every binding live
+//! forever (NOGC.md Q6), so no read of a top-level name is ever a last use and
+//! a `Linear` one could never be consumed. `check` therefore rejects a
+//! top-level `let` of a `Linear` type where it is declared; inside a function
+//! (the realistic `Sink`/`mut self` shape) both rules work. Blocks and loops
+//! within an entry get the same scope-end check as function bodies.
+//!
+//! **Loops**: liveness gives a loop a back-edge, so a name declared outside
+//! and read in the body is `Copy`-classified and rule 1 rejects it; `walk`'s
+//! `ForLoop` arm backstops that for any outer name still moved in the body.
+//!
+//! **Open (design only)**: taking a granted-`Linear` value apart (a `match`
+//! bind or last-use field read) is allowed from any module; Austral limits it
+//! to the defining module. That needs a notion of a type's defining module
+//! at check time and a per-module check at those two sites; types carry no
+//! module today, so it is not built.
 
 use std::collections::HashSet;
 use std::hash::Hash;
 
 use crate::frontend::conventions::Conventions;
 use crate::frontend::liveness::{self, Liveness, NameSet, Ownership};
-use crate::frontend::tokens::{Span, Spanned};
+use crate::frontend::tokens::{Span, Spanned, Token};
 use crate::frontend::typed_ast::{Arg, PlaceSeg, TypedExpr, TypedExprKind};
-use crate::frontend::typeck::{is_match_subject, Type, TypeChecker, TypeError, ABORT_EDGE_NAME};
+use crate::frontend::typeck::{is_match_subject, Type, TypeChecker, TypeError, ABORT_EDGE_NAME, MATCH_SUBJECT_PREFIX};
 
 /// Read-only state threaded through every `walk` call.
 struct Ctx<'a> {
@@ -125,8 +126,31 @@ pub fn check(
     }
     let entry_liveness = liveness::analyze_entry(stmts, &exit_live);
     let ctx = Ctx { tc, mut_exempt: HashSet::new() };
+    // A top-level binding lives in the `FrogState` heap until it is rebound or
+    // the state is torn down (NOGC.md Q6), and the REPL can never know its
+    // last use, so nothing could consume a Linear one: teardown would drop it
+    // without its `abort`. Refuse it where it is declared, rather than on the
+    // first read that happens to follow.
+    for stmt in stmts {
+        if let TypedExprKind::Assign { name, value, decl: true } = &stmt.item.kind {
+            if !matches!(value.item.kind, TypedExprKind::Function { .. })
+                && !is_match_subject(name)
+                && tc.implements_linear(&value.item.ty)
+            {
+                return Err(Spanned::from(TypeError { msg: format!(
+                    "'{}' is Linear, so it cannot be a top-level binding: top-level values live until the \
+                     session ends and are never consumed. Declare it inside a function and consume it there",
+                    name
+                ) }, stmt.span));
+            }
+        }
+    }
+    let mut exits = Exits { tc, live: &entry_liveness, scope: Scope::new() };
     for stmt in stmts {
         walk(stmt, &entry_liveness, &ctx, None)?;
+        if !matches!(&stmt.item.kind, TypedExprKind::Assign { value, .. } if matches!(value.item.kind, TypedExprKind::Function { .. })) {
+            exits.go(stmt)?;
+        }
     }
     Ok(())
 }
@@ -134,6 +158,19 @@ pub fn check(
 pub(crate) fn alias_error(name: &str, span: Span) -> Spanned<TypeError> {
     Spanned::from(
         TypeError { msg: format!("'{}' is Linear; it can only be moved or passed `mut`, not aliased", name) },
+        span,
+    )
+}
+
+fn loop_move_error(name: &str, span: Span) -> Spanned<TypeError> {
+    Spanned::from(
+        TypeError {
+            msg: format!(
+                "'{}' is Linear and is declared outside this loop but consumed inside it — \
+                 the next iteration would use it again; declare it inside the loop body",
+                name
+            ),
+        },
         span,
     )
 }
@@ -233,11 +270,22 @@ fn walk(
 
         TypedExprKind::FieldAccess { .. } => match projection(e) {
             Some((root, path)) => project(e, root, &path, liveness, ctx, suppress),
-            None => {
-                let TypedExprKind::FieldAccess { target, .. } = &e.item.kind else { unreachable!() };
-                walk(target, liveness, ctx, suppress)
-            }
+            None => element_read(e, liveness, ctx, suppress),
         },
+
+        TypedExprKind::Index { .. } => element_read(e, liveness, ctx, suppress),
+
+        // `len(xs)`, `keys(d)` and `k in d` only inspect their container
+        // (`keys` copies the keys, never the values), which may sit at the
+        // end of a field/index path (`len(g.slots)`).
+        TypedExprKind::Call { callable, args }
+            if matches!(&callable.item.kind, TypedExprKind::Var(n) if n == "len" || n == "keys")
+                && args.len() == 1 && args[0].value().is_some_and(|a| chain_root(a).is_some()) =>
+        {
+            inspect_chain(args[0].value().expect("checked just above"), liveness, ctx, suppress)
+        }
+        TypedExprKind::Binary { op: Token::In, left, right } if chain_root(right).is_some() =>
+            Ok(union(inspect_chain(right, liveness, ctx, suppress)?, walk(left, liveness, ctx, suppress)?)),
 
         TypedExprKind::Unary { expr, .. }
         | TypedExprKind::Truthy(expr)
@@ -251,9 +299,6 @@ fn walk(
 
         TypedExprKind::Binary { left, right, .. } =>
             Ok(union(walk(left, liveness, ctx, suppress)?, walk(right, liveness, ctx, suppress)?)),
-
-        TypedExprKind::Index { target, index } =>
-            Ok(union(walk(target, liveness, ctx, suppress)?, walk(index, liveness, ctx, suppress)?)),
 
         TypedExprKind::Slice { target, start, end } => {
             let mut moved = walk(target, liveness, ctx, suppress)?;
@@ -343,9 +388,33 @@ fn walk(
         // `cond` and `body`, so moves of that name there are not the outer one's.
         TypedExprKind::ForLoop { var, iterable, cond, body, .. }
         | TypedExprKind::Comprehension { var, iterable, cond, body, .. } => {
+            // A filter skips elements, and a skipped element is dropped.
+            if let (Some(c), Some(elem)) = (cond, iterable.item.ty.as_list_elem()) {
+                if ctx.tc.implements_linear(elem) {
+                    return Err(Spanned::from(TypeError {
+                        msg: format!(
+                            "the elements of this loop are Linear ({}), and a filter drops the ones it skips — \
+                             test inside the body and consume every element",
+                            elem,
+                        ),
+                    }, c.span));
+                }
+            }
+            // Iterating a `Dict` yields its keys, so it only inspects the
+            // dict (its values are not handed to the loop).
+            if iterable.item.ty.is_dict() && matches!(iterable.item.kind, TypedExprKind::Var(_)) {
+                let mut inner = walk(body, liveness, ctx, suppress)?;
+                if let Some(c) = cond { inner = union(inner, walk(c, liveness, ctx, suppress)?); }
+                inner.remove(var);
+                inspect(iterable, liveness, ctx, suppress)?;
+                return Ok(inner);
+            }
             let mut inner = walk(body, liveness, ctx, suppress)?;
             if let Some(c) = cond { inner = union(inner, walk(c, liveness, ctx, suppress)?); }
             inner.remove(var);
+            // Whatever is left was declared outside the loop, so the next
+            // iteration would use it again after this one consumed it.
+            if let Some(name) = inner.iter().min() { return Err(loop_move_error(name, e.span)); }
             Ok(union(walk(iterable, liveness, ctx, suppress)?, inner))
         }
 
@@ -392,6 +461,111 @@ fn projection(e: &Spanned<TypedExpr>) -> Option<(&Spanned<TypedExpr>, Vec<String
         }
         TypedExprKind::Var(_) => Some((e, Vec::new())),
         _ => None,
+    }
+}
+
+/// The binding at the bottom of a chain of field and index steps: `xs` in
+/// `xs[i].a.b`, `o` in `o.items[0]`. `None` when the chain starts anywhere
+/// else (a call, a literal).
+fn chain_root(e: &Spanned<TypedExpr>) -> Option<&Spanned<TypedExpr>> {
+    match &e.item.kind {
+        TypedExprKind::FieldAccess { target, .. } | TypedExprKind::Index { target, .. } => chain_root(target),
+        TypedExprKind::Var(_) => Some(e),
+        _ => None,
+    }
+}
+
+/// Walk the `[index]` subexpressions of a chain of field and index steps,
+/// and whatever the chain starts from when that is not a binding.
+fn chain_parts(e: &Spanned<TypedExpr>, liveness: &Liveness, ctx: &Ctx, suppress: Option<&str>) -> Result<HashSet<String>, Spanned<TypeError>> {
+    match &e.item.kind {
+        TypedExprKind::FieldAccess { target, .. } => chain_parts(target, liveness, ctx, suppress),
+        TypedExprKind::Index { target, index } =>
+            Ok(union(chain_parts(target, liveness, ctx, suppress)?, walk(index, liveness, ctx, suppress)?)),
+        TypedExprKind::Var(_) => Ok(HashSet::new()),
+        _ => walk(e, liveness, ctx, suppress),
+    }
+}
+
+/// A read through a container: `e` is a chain of field and index steps with
+/// at least one `[index]` (`xs[i]`, `xs[i].name`, `o.items[0].n`).
+///
+/// Indexing never moves anything out (a `List` or `Dict` stays whole), so a
+/// read whose result is Linear would be a copy of something the container
+/// still owns: rejected, with the ways to move an element out instead. A
+/// read whose result is not Linear only inspects the container, which is fine
+/// while the container stays live, and is not a way to consume it
+/// (`inspect`).
+fn element_read(e: &Spanned<TypedExpr>, liveness: &Liveness, ctx: &Ctx, suppress: Option<&str>) -> Result<HashSet<String>, Spanned<TypeError>> {
+    // A pool's own templates read a whole slot value and project the field
+    // afterwards (`g[id].f`); typeck already rejects a whole-element read of
+    // a Linear pool (`reject_linear_pool_read`), so the slot read is exempt.
+    if ctx.tc.implements_linear(&e.item.ty) && !through_pool_slot(e) {
+        let root = chain_root(e).and_then(|r| match &r.item.kind {
+            TypedExprKind::Var(n) => Some(n.as_str()),
+            _ => None,
+        });
+        return Err(element_copy_error(root, &e.item.ty, e.span));
+    }
+    let moved = chain_parts(e, liveness, ctx, suppress)?;
+    match chain_root(e) {
+        Some(root) => { inspect(root, liveness, ctx, suppress)?; Ok(moved) }
+        None => Ok(moved),
+    }
+}
+
+/// Does the chain `e` index into a pool's slot list?
+fn through_pool_slot(e: &Spanned<TypedExpr>) -> bool {
+    match &e.item.kind {
+        TypedExprKind::FieldAccess { target, .. } => through_pool_slot(target),
+        TypedExprKind::Index { target, .. } =>
+            matches!(&e.item.ty, Type::Named { name, .. } if name == crate::frontend::typeck::pool::SLOT_NAME)
+                || through_pool_slot(target),
+        _ => false,
+    }
+}
+
+/// `e` (a chain rooted at a binding) is only inspected, whatever its type.
+fn inspect_chain(e: &Spanned<TypedExpr>, liveness: &Liveness, ctx: &Ctx, suppress: Option<&str>) -> Result<HashSet<String>, Spanned<TypeError>> {
+    let moved = chain_parts(e, liveness, ctx, suppress)?;
+    inspect(chain_root(e).expect("caller checked"), liveness, ctx, suppress)?;
+    Ok(moved)
+}
+
+/// Reading a whole Linear element (or a Linear part of one) out of a
+/// container copies it. Worded like the pool's rejection (`alias_error`),
+/// plus how to move it out instead.
+pub(crate) fn element_copy_error(root: Option<&str>, ty: &Type, span: Span) -> Spanned<TypeError> {
+    let (shown, xs) = match root {
+        Some(r) => (format!("{r}[..]"), r.to_string()),
+        None => ("this element".to_string(), "xs".to_string()),
+    };
+    Spanned::from(TypeError {
+        msg: format!(
+            "'{shown}' is Linear ({ty}); it can only be moved or passed `mut`, not aliased — \
+             indexing copies the element and leaves it in the container. Move it out with \
+             `pop(mut {xs})`, `remove(mut {xs}, i)`, `replace(mut {xs}[i], v)`, or a `for` loop that consumes the container",
+        ),
+    }, span)
+}
+
+/// A read of `root` (a `Var`) that only inspects it: `len(xs)`, `k in d`,
+/// `xs[i].name`. Fine while `root` stays live. At its last use it would
+/// consume `root` without handing its contents to anyone, which drops them,
+/// so a Linear `root` is rejected there.
+fn inspect(root: &Spanned<TypedExpr>, liveness: &Liveness, ctx: &Ctx, suppress: Option<&str>) -> Result<(), Spanned<TypeError>> {
+    let TypedExprKind::Var(name) = &root.item.kind else { unreachable!("inspect takes a Var") };
+    let exempt = suppress == Some(name.as_str()) || ctx.mut_exempt.contains(name) || is_match_subject(name);
+    if exempt || !ctx.tc.implements_linear(&root.item.ty) { return Ok(()); }
+    match liveness.ownership(root.item.id) {
+        Ownership::Copy => Ok(()),
+        Ownership::Move => Err(Spanned::from(TypeError {
+            msg: format!(
+                "this is the last use of '{}', which only reads from it, so its Linear contents would be dropped — \
+                 consume them first (a `for` loop over it, `pop`, `remove`)",
+                name,
+            ),
+        }, root.span)),
     }
 }
 
@@ -541,9 +715,15 @@ impl Exits<'_> {
             | TypedExprKind::Comprehension { var, iterable, cond, body, .. } => {
                 self.go(iterable)?;
                 let mark = self.scope.mark();
-                self.scope.declare(var, None);
+                // Each iteration binds a fresh element, which a consuming
+                // loop over Linear elements must consume before the next.
+                match iterable.item.ty.as_list_elem() {
+                    Some(elem) => self.declare(var, elem, iterable.span),
+                    None => self.scope.declare(var, None),
+                }
                 if let Some(c) = cond { self.go(c)?; }
                 self.go(body)?;
+                if body.item.ty != Type::Never { self.scope_end(mark)?; }
                 self.scope.truncate(mark);
             }
 
@@ -631,7 +811,7 @@ fn fix_function(f: &mut Spanned<TypedExpr>, tc: &TypeChecker, conv: &Conventions
     let mut_names: NameSet = params.iter().filter(|(_, _, m)| *m).map(|(n, _, _)| n.clone()).collect();
     let live = liveness::analyze_body(body, &mut_names);
     let body_id = body.item.id;
-    let mut fx = Aborts { tc, conv, live, scope: Scope::new(), floor: 0 };
+    let mut fx = Aborts { tc, conv, live, scope: Scope::new(), floor: 0, fresh: 0 };
     for (i, (name, ty, is_mut)) in params.iter().enumerate() {
         if *is_mut { continue; }
         let owned = tc.implements_linear(ty) || !conv.is_borrowed_param(body_id, i);
@@ -725,11 +905,102 @@ struct Arm {
     diverges: bool,
 }
 
-/// What `insert_aborts` knows about a binding when its type provides
-/// `Abort`: its type, the `abort` symbol and that symbol's parameter type
-/// (see `TypeChecker::abort_target`). `None` otherwise (still tracked,
-/// because it may shadow one that does).
-type AbortInfo = Option<(Type, String, Type)>;
+/// What `insert_aborts` knows about a binding whose value can be aborted:
+/// its type and how to abort it. `None` otherwise (still tracked, because
+/// it may shadow one that can).
+type AbortInfo = Option<(Type, AbortPlan)>;
+
+/// How a `?` edge aborts a value of some type.
+///
+/// A type with its own `abort` impl is aborted by calling it. A type that is
+/// Linear only because it contains Linear values has a *derived* abort
+/// (ticket 002): abort each part that needs it, in declaration order, and
+/// drop the rest. A `List` aborts its elements in order, a `Dict` its values,
+/// a struct its fields. A Linear part with no way to abort it (a union whose
+/// members disagree, a variant) means the whole value has none, and then a
+/// `?` over it is rejected, as before.
+#[derive(Clone)]
+enum AbortPlan {
+    /// `symbol(x)`, widening `x` into `param` (`TypeChecker::abort_target`).
+    Call { symbol: String, param: Type },
+    Each(Box<AbortPlan>),
+    Values(Box<AbortPlan>),
+    Fields(Vec<(String, Type, AbortPlan)>),
+}
+
+fn abort_plan(tc: &TypeChecker, ty: &Type) -> Option<AbortPlan> {
+    abort_plan_rec(tc, ty, &mut Vec::new())
+}
+
+fn abort_plan_rec(tc: &TypeChecker, ty: &Type, seen: &mut Vec<Type>) -> Option<AbortPlan> {
+    if let Some((symbol, param)) = tc.abort_target(ty) {
+        return Some(AbortPlan::Call { symbol, param });
+    }
+    if !tc.implements_linear(ty) || seen.contains(ty) { return None; }
+    seen.push(ty.clone());
+    let plan = if let Some(elem) = ty.as_list_elem() {
+        abort_plan_rec(tc, elem, seen).map(|p| AbortPlan::Each(Box::new(p)))
+    } else if let Some((_, v)) = ty.as_dict_kv() {
+        abort_plan_rec(tc, v, seen).map(|p| AbortPlan::Values(Box::new(p)))
+    } else if let Some(fields) = tc.plain_struct_fields(ty) {
+        let mut parts = Vec::new();
+        let mut ok = true;
+        for (name, fty) in fields {
+            match abort_plan_rec(tc, &fty, seen) {
+                Some(p) => parts.push((name, fty, p)),
+                // A Linear field that cannot be aborted would be dropped.
+                None if tc.implements_linear(&fty) => { ok = false; break; }
+                None => {}
+            }
+        }
+        (ok && !parts.is_empty()).then_some(AbortPlan::Fields(parts))
+    } else {
+        None
+    };
+    seen.pop();
+    plan
+}
+
+/// The expression that aborts `value` (of type `ty`) by `plan`. `fresh`
+/// numbers the loop variables and take-apart temporaries it introduces.
+fn emit_abort(plan: &AbortPlan, value: Spanned<TypedExpr>, ty: &Type, span: Span, fresh: &mut usize) -> Spanned<TypedExpr> {
+    let node = |ty: Type, kind: TypedExprKind| Spanned::from(TypedExpr { id: 0, ty, kind }, span);
+    let var = |name: &str, ty: &Type| node(ty.clone(), TypedExprKind::Var(name.to_string()));
+    let each = |iterable: Spanned<TypedExpr>, elem: &Type, inner: &AbortPlan, fresh: &mut usize| {
+        *fresh += 1;
+        let v = format!("__abort_e{}", *fresh);
+        let body = emit_abort(inner, var(&v, elem), elem, span, fresh);
+        node(Type::None, TypedExprKind::ForLoop { var: v, iterable: Box::new(iterable), cond: None, body: Box::new(body), iter_via: None })
+    };
+    match plan {
+        AbortPlan::Call { symbol, param } => abort_call(value, ty, symbol, param, span),
+        AbortPlan::Each(inner) => {
+            let elem = ty.as_list_elem().expect("planned as a List").clone();
+            each(value, &elem, inner, fresh)
+        }
+        AbortPlan::Values(inner) => {
+            let (_, v) = ty.as_dict_kv().expect("planned as a Dict");
+            let v = v.clone();
+            let list = Type::list(v.clone());
+            let callable = node(Type::Function { params: vec![ty.clone()], result: Box::new(list.clone()) }, TypedExprKind::Var("values".to_string()));
+            let values = node(list, TypedExprKind::Call { callable: Box::new(callable), args: vec![Arg::Value(value)] });
+            each(values, &v, inner, fresh)
+        }
+        // Taken apart once, through a match-subject temporary: its reads are
+        // the value being taken apart, not aliases (`is_match_subject`).
+        AbortPlan::Fields(parts) => {
+            *fresh += 1;
+            let subject = format!("{}abort{}", MATCH_SUBJECT_PREFIX, *fresh);
+            let mut stmts = vec![node(ty.clone(), TypedExprKind::Assign { name: subject.clone(), value: Box::new(value), decl: true })];
+            for (field, fty, p) in parts {
+                let read = node(fty.clone(), TypedExprKind::FieldAccess { target: Box::new(var(&subject, ty)), field: field.clone(), enum_name: None });
+                stmts.push(emit_abort(p, read, fty, span, fresh));
+            }
+            stmts.push(node(Type::None, TypedExprKind::NoneLit));
+            node(Type::None, TypedExprKind::Block(stmts))
+        }
+    }
+}
 
 struct Aborts<'a> {
     tc: &'a TypeChecker,
@@ -738,11 +1009,13 @@ struct Aborts<'a> {
     scope: Scope<AbortInfo>,
     /// Entries below this index belong to a scope the body may not touch.
     floor: usize,
+    /// Numbers the names a derived abort introduces.
+    fresh: usize,
 }
 
 impl Aborts<'_> {
     fn declare(&mut self, name: &str, ty: &Type) {
-        let info = self.tc.abort_target(ty).map(|(s, param)| (ty.clone(), s, param));
+        let info = abort_plan(self.tc, ty).map(|plan| (ty.clone(), plan));
         self.scope.declare(name, info);
     }
 
@@ -828,29 +1101,33 @@ impl Aborts<'_> {
 
     /// What the edge becomes: `abort(x)` for each owned, reachable `Abort`
     /// value in scope, newest first, or nothing.
-    fn edge(&self, span: Span) -> TypedExprKind {
+    fn edge(&mut self, span: Span) -> TypedExprKind {
         let s = &self.scope;
+        let mut fresh = self.fresh;
         let calls: Vec<Spanned<TypedExpr>> = (self.floor.min(s.entries.len())..s.entries.len())
             .rev()
             .filter(|&i| !s.shadowed(i) && !s.is_moved(i))
             .filter_map(|i| {
                 let b = &s.entries[i];
-                b.info.as_ref().map(|(ty, symbol, param)| abort_call(&b.name, ty, symbol, param, span))
+                b.info.as_ref().map(|(ty, plan)| {
+                    let value = Spanned::from(TypedExpr { id: 0, ty: ty.clone(), kind: TypedExprKind::Var(b.name.clone()) }, span);
+                    emit_abort(plan, value, ty, span, &mut fresh)
+                })
             })
             .collect();
+        self.fresh = fresh;
         if calls.is_empty() { TypedExprKind::NoneLit } else { TypedExprKind::Block(calls) }
     }
 }
 
-/// `symbol(name)`, widening `name` (of type `ty`) into `param` when it is a
+/// `symbol(arg)`, widening `arg` (of type `ty`) into `param` when it is a
 /// variant narrowed out of the union `param`.
-fn abort_call(name: &str, ty: &Type, symbol: &str, param: &Type, span: Span) -> Spanned<TypedExpr> {
+fn abort_call(mut arg: Spanned<TypedExpr>, ty: &Type, symbol: &str, param: &Type, span: Span) -> Spanned<TypedExpr> {
     let callable = Spanned::from(TypedExpr {
         id: 0,
         ty: Type::Function { params: vec![param.clone()], result: Box::new(Type::None) },
         kind: TypedExprKind::Var(symbol.to_string()),
     }, span);
-    let mut arg = Spanned::from(TypedExpr { id: 0, ty: ty.clone(), kind: TypedExprKind::Var(name.to_string()) }, span);
     if let Type::Union(members) = param {
         if let Some(tag) = members.iter().position(|m| m == ty) {
             arg = Spanned::from(TypedExpr {

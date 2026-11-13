@@ -291,7 +291,7 @@ fn a_negative_index_id_is_stale_not_wrapped() {
 
 #[test]
 fn reading_a_linear_element_out_of_a_pool_is_rejected() {
-    let head = "data Buf(x: Int) provides Linear\nfunc f(): Int = {\n  mut g = Pool()\n  let a = g.add(Buf(x = 1))\n";
+    let head = "data Buf(x: Int) provides Linear, Abort { func abort(b: Buf): None = none }\nfunc f(): Int = {\n  mut g = Pool()\n  let a = g.add(Buf(x = 1))\n";
     let msg = rejected(&format!("{head}  let v = g[a]\n  v.x\n}}\nprint(f())"));
     assert!(msg.contains("Linear"), "{msg}");
     let msg = rejected(&format!("{head}  let v = g.get(a)\n  0\n}}\nprint(f())"));
@@ -299,9 +299,14 @@ fn reading_a_linear_element_out_of_a_pool_is_rejected() {
 }
 
 #[test]
-fn reading_a_field_of_a_linear_pool_element_is_fine() {
-    let src = "data Buf(x: Int) provides Linear\nfunc f(): Int = {\n  mut g = Pool()\n  let a = g.add(Buf(x = 1))\n  g[a].x\n}\nprint(f())";
-    assert_eq!(run(src), "1\n");
+fn reading_a_field_of_a_linear_pool_element_inspects_the_pool() {
+    // The field read itself is accepted (it is not a whole-element copy), but
+    // as the pool's last use it would drop the Linear element still inside.
+    // A pool of Linear values cannot be emptied yet: `remove` does not hand
+    // the value back (ticket 005).
+    let src = "data Buf(x: Int) provides Linear, Abort { func abort(b: Buf): None = none }\nfunc f(): Int = {\n  mut g = Pool()\n  let a = g.add(Buf(x = 1))\n  g[a].x\n}\nprint(f())";
+    let err = rejected(src);
+    assert!(err.contains("last use of 'g'") && err.contains("Linear contents would be dropped"), "{}", err);
 }
 
 #[test]
@@ -310,4 +315,69 @@ fn an_annotated_pool_binding_type_checks() {
     assert_eq!(run(src), "3\n");
     let err = rejected("mut g: Pool<Int> = Pool()\ng.add(\"x\")");
     assert!(err.contains("Pool<Int>.add takes a Int, got Str"), "{}", err);
+}
+
+// ── free forms and reserved names (ticket 005) ──────────────────────────────
+
+#[test]
+fn free_forms_take_the_pool_as_a_mut_argument() {
+    let src = r#"
+mut g = Pool()
+let a = add(mut g, "x")
+let b = add(mut g, "y")
+print(g[a])
+print(get(mut g, b))
+remove(mut g, a)
+print(get(mut g, a) == none)
+let c = add(mut g, "z")
+print(c.index)
+print(c.gen)
+"#;
+    assert_eq!(run(src), "x\n\"y\"\ntrue\n0\n1\n");
+}
+
+#[test]
+fn a_free_form_remove_on_a_stale_id_panics() {
+    stale_panic("mut g = Pool()\nlet a = add(mut g, 1)\nremove(mut g, a)\nremove(mut g, a)");
+}
+
+#[test]
+fn a_user_function_named_add_still_works() {
+    let src = "func add(x: Int, y: Int): Int = x + y\nprint(add(2, 3))";
+    assert_eq!(run(src), "5\n");
+}
+
+#[test]
+fn a_free_form_on_a_non_pool_mut_argument_is_not_a_pool_call() {
+    let err = rejected("mut n = 1\nadd(mut n, 2)");
+    assert!(!err.contains("Pool"), "{err}");
+}
+
+#[test]
+fn declaring_data_pool_is_a_clear_error() {
+    let err = rejected("data Pool(x: Int)\nprint(1)");
+    assert!(err.contains("'Pool' is a built-in type"), "{err}");
+    assert!(err.contains("rename"), "{err}");
+}
+
+#[test]
+fn declaring_data_id_is_a_clear_error() {
+    let err = rejected("data Id(x: Int)\nprint(1)");
+    assert!(err.contains("'Id' is a built-in type"), "{err}");
+}
+
+#[test]
+fn declaring_the_internal_slot_name_is_a_clear_error() {
+    let err = rejected("data __PoolSlot(x: Int)\nprint(1)");
+    assert!(err.contains("'__PoolSlot' is a built-in type"), "{err}");
+}
+
+// ── documented limits ───────────────────────────────────────────────────────
+
+#[test]
+fn an_id_cannot_key_a_dict_yet() {
+    // `Trait::Hash` admits only scalar keys, and an `Id` is a two-word struct
+    // (see plans/NOGC.md step 5, "Deviations").
+    let err = rejected("mut g = Pool()\nlet a = g.add(1)\nmut d = [a: 1]\nprint(d)");
+    assert!(err.contains("does not provide Hash"), "{err}");
 }

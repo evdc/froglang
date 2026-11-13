@@ -200,6 +200,30 @@ fn check_no_nested_imports(stmts: &[Spanned<Expression>], path: &Path) -> Result
     Ok(())
 }
 
+/// What an importer can name through one module: its top-level exports and,
+/// for each exported variant, the mangled union that owns it.
+#[derive(Clone, Default)]
+struct ModuleExports {
+    /// original top-level export name -> mangled name
+    names: HashMap<String, String>,
+    /// original variant name -> mangled name of the union declaring it. A
+    /// variant is a type only as `Union.Variant` (typeck registers it under
+    /// that key), so a qualified type reference to one needs its owner.
+    variant_owners: HashMap<String, String>,
+}
+
+/// What an importing module's references resolve through.
+#[derive(Default)]
+struct ImportTables {
+    /// alias -> that module's exports, for `import "..." as alias`.
+    qualified: HashMap<String, ModuleExports>,
+    /// bare name -> `Owner.Variant` (mangled), for a variant imported by name
+    /// (`import "..." { Circle }`). In a type position the name has to become
+    /// the owner-qualified form typeck registers the variant under, just as
+    /// `alias.Circle` does; in a value position it stays the bare mangled name.
+    variant_types: HashMap<String, String>,
+}
+
 /// A fully-processed module: its rewritten (renamed) top-level statements,
 /// plus the map every importer needs to resolve references into it.
 struct ModuleRecord {
@@ -207,8 +231,7 @@ struct ModuleRecord {
     /// prefixed, own references to its own imports resolved). Empty for
     /// modules already flattened into an earlier dependency's output.
     stmts: Vec<Spanned<Expression>>,
-    /// original top-level export name -> mangled name
-    exports: HashMap<String, String>,
+    exports: ModuleExports,
 }
 
 pub struct ModuleResolver {
@@ -272,7 +295,7 @@ struct ResolvedImport {
     /// local flat-name -> mangled name (named imports)
     named: HashMap<String, String>,
     /// alias -> (field name -> mangled name) (qualified imports)
-    qualified: HashMap<String, HashMap<String, String>>,
+    tables: ImportTables,
 }
 
 impl ModuleResolver {
@@ -291,11 +314,11 @@ impl ModuleResolver {
         check_no_nested_imports(&stmts, entry_path)?;
         let resolved_imports = self.resolve_imports(&stmts, &dir, entry_path)?;
         let subst = resolved_imports.named;
-        let qualified = resolved_imports.qualified;
+        let qualified = resolved_imports.tables;
 
         let declared = collect_top_level_names(&stmts);
         for name in declared.iter() {
-            if subst.contains_key(name) || qualified.contains_key(name) {
+            if subst.contains_key(name) || qualified.qualified.contains_key(name) {
                 return Err(ModuleError::NameConflict { path: entry_path.to_path_buf(), name: name.clone() });
             }
         }
@@ -325,7 +348,7 @@ impl ModuleResolver {
         importer_path: &Path,
     ) -> Result<ResolvedImport, ModuleError> {
         let mut named = HashMap::new();
-        let mut qualified = HashMap::new();
+        let mut qualified = ImportTables::default();
 
         for s in stmts {
             let imp = match &s.item {
@@ -338,10 +361,13 @@ impl ModuleResolver {
             match &imp.kind {
                 ImportKind::Named(names) => {
                     for name in names {
-                        let mangled = record.exports.get(name).cloned().ok_or_else(|| {
+                        let mangled = record.exports.names.get(name).cloned().ok_or_else(|| {
                             ModuleError::UnknownExport { path: target.clone(), name: name.clone() }
                         })?;
-                        if named.insert(name.clone(), mangled).is_some() || qualified.contains_key(name) {
+                        if let Some(owner) = record.exports.variant_owners.get(name) {
+                            qualified.variant_types.insert(name.clone(), format!("{}.{}", owner, mangled));
+                        }
+                        if named.insert(name.clone(), mangled).is_some() || qualified.qualified.contains_key(name) {
                             return Err(ModuleError::DuplicateImportBinding {
                                 path: importer_path.to_path_buf(),
                                 name: name.clone(),
@@ -350,7 +376,7 @@ impl ModuleResolver {
                     }
                 }
                 ImportKind::Qualified(alias) => {
-                    if qualified.insert(alias.clone(), record.exports.clone()).is_some() || named.contains_key(alias) {
+                    if qualified.qualified.insert(alias.clone(), record.exports.clone()).is_some() || named.contains_key(alias) {
                         return Err(ModuleError::DuplicateImportBinding {
                             path: importer_path.to_path_buf(),
                             name: alias.clone(),
@@ -360,7 +386,7 @@ impl ModuleResolver {
             }
         }
 
-        Ok(ResolvedImport { named, qualified })
+        Ok(ResolvedImport { named, tables: qualified })
     }
 
     /// Resolve (parse, recursively resolve its own imports, rename its own
@@ -388,19 +414,33 @@ impl ModuleResolver {
         check_no_nested_imports(&stmts, &canonical)?;
         let resolved_imports = self.resolve_imports(&stmts, &dir, &canonical)?;
         let import_named = resolved_imports.named;
-        let qualified = resolved_imports.qualified;
+        let qualified = resolved_imports.tables;
 
         let prefix = format!("__mod{}__", self.counter);
         self.counter += 1;
 
         let declared = collect_top_level_names(&stmts);
         for name in declared.iter() {
-            if import_named.contains_key(name) || qualified.contains_key(name) {
+            if import_named.contains_key(name) || qualified.qualified.contains_key(name) {
                 return Err(ModuleError::NameConflict { path: canonical.clone(), name: name.clone() });
             }
         }
         let self_prefix: HashMap<String, String> = declared.iter()
             .map(|n| (n.clone(), format!("{}{}", prefix, n)))
+            .collect();
+        let variant_owners: HashMap<String, String> = stmts.iter()
+            .filter_map(|s| match &s.item {
+                Expression::DataDecl(d) => Some(d),
+                Expression::Decorated(d) => match &d.target.item {
+                    Expression::DataDecl(d) => Some(d),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .flat_map(|d| {
+                let owner = self_prefix[&d.name].clone();
+                d.variants.iter().map(move |v| (v.name.clone(), owner.clone()))
+            })
             .collect();
 
         // subst = self-renaming ∪ named imports (disjoint by the check above)
@@ -420,7 +460,10 @@ impl ModuleResolver {
         // this module's own canonical path below keeps dependency-first order.
         self.in_progress.pop();
 
-        let record = ModuleRecord { stmts: rewritten, exports: self_prefix };
+        let record = ModuleRecord {
+            stmts: rewritten,
+            exports: ModuleExports { names: self_prefix, variant_owners },
+        };
         self.cache.insert(canonical.clone(), record);
         self.order.push(canonical.clone());
 
@@ -507,7 +550,7 @@ fn collect_names_in(expr: &Expression, names: &mut HashSet<String>) {
 fn rewrite_top(
     expr: &mut Expression,
     subst: &HashMap<String, String>,
-    qualified: &HashMap<String, HashMap<String, String>>,
+    qualified: &ImportTables,
 ) {
     let mut empty_shadow = HashSet::new();
     rewrite(expr, subst, qualified, &mut empty_shadow, false);
@@ -524,7 +567,7 @@ fn rewrite_top(
 fn rewrite_type_expr(
     ty: &mut Spanned<TypeExpr>,
     subst: &HashMap<String, String>,
-    qualified: &HashMap<String, HashMap<String, String>>,
+    qualified: &ImportTables,
 ) {
     for name in ty.item.names_mut() {
         rewrite_name(name, subst, qualified);
@@ -539,14 +582,23 @@ fn rewrite_type_expr(
 fn rewrite_name(
     name: &mut String,
     subst: &HashMap<String, String>,
-    qualified: &HashMap<String, HashMap<String, String>>,
+    qualified: &ImportTables,
 ) {
     let replacement = match name.split_once('.') {
-        Some((alias, member)) => qualified.get(alias).and_then(|m| m.get(member)),
-        None => subst.get(name.as_str()),
+        Some((alias, member)) => {
+            let module = qualified.qualified.get(alias);
+            let mangled = module.and_then(|m| m.names.get(member));
+            // A variant is only a type as `Owner.Variant`, both mangled.
+            match (mangled, module.and_then(|m| m.variant_owners.get(member))) {
+                (Some(variant), Some(owner)) => Some(format!("{}.{}", owner, variant)),
+                (Some(mangled), None) => Some(mangled.clone()),
+                (None, _) => None,
+            }
+        }
+        None => qualified.variant_types.get(name.as_str()).or_else(|| subst.get(name.as_str())).cloned(),
     };
     if let Some(mangled) = replacement {
-        *name = mangled.clone();
+        *name = mangled;
     }
 }
 
@@ -578,7 +630,7 @@ fn rewrite_annotation_uses(anns: &mut [AnnotationUse], subst: &HashMap<String, S
 fn rewrite(
     expr: &mut Expression,
     subst: &HashMap<String, String>,
-    qualified: &HashMap<String, HashMap<String, String>>,
+    qualified: &ImportTables,
     shadow: &mut HashSet<String>,
     track_let_shadow: bool,
 ) {
@@ -596,8 +648,8 @@ fn rewrite(
         Expression::FieldAccess(fa) => {
             if let Some(name) = fa.target.item.get_identifier() {
                 if !shadow.contains(name) {
-                    if let Some(fields) = qualified.get(name) {
-                        if let Some(mangled) = fields.get(&fa.field) {
+                    if let Some(module) = qualified.qualified.get(name) {
+                        if let Some(mangled) = module.names.get(&fa.field) {
                             *expr = Expression::Literal(LiteralExpr { token: Token::Identifier(mangled.clone()) });
                             return;
                         }
@@ -804,7 +856,7 @@ fn rewrite(
         Expression::Match(m) => {
             rewrite(&mut m.subject.item, subst, qualified, shadow, track_let_shadow);
             for arm in &mut m.arms {
-                rewrite_pattern(&mut arm.pattern, subst);
+                rewrite_pattern(&mut arm.pattern, subst, qualified);
                 let already_shadowed: Vec<bool> = arm.pattern.binds.iter()
                     .map(|b| shadow.contains(b)).collect();
                 for b in &arm.pattern.binds {
@@ -825,7 +877,7 @@ fn rewrite(
 
         Expression::IsPattern(ip) => {
             rewrite(&mut ip.subject.item, subst, qualified, shadow, track_let_shadow);
-            rewrite_pattern(&mut ip.pattern, subst);
+            rewrite_pattern(&mut ip.pattern, subst, qualified);
         }
 
         Expression::Import(_) => unreachable!("Import nodes are stripped before rewrite runs"),
@@ -879,7 +931,26 @@ fn rewrite(
 /// (when unqualified) through `subst`, mirroring how a bare identifier
 /// reference is rewritten in `rewrite` above. The pattern's binds are
 /// locals, never substitution candidates.
-fn rewrite_pattern(pattern: &mut crate::frontend::expression::Pattern, subst: &HashMap<String, String>) {
+fn rewrite_pattern(
+    pattern: &mut crate::frontend::expression::Pattern,
+    subst: &HashMap<String, String>,
+    qualified: &ImportTables,
+) {
+    // `alias.Variant(...)` through a qualified import: the same `Owner.Variant`
+    // pair a qualified type reference resolves to (`rewrite_name`), so the
+    // pattern names the variant exactly as a same-module `Owner.Variant` does.
+    if let Some(alias) = &pattern.path {
+        if let Some(module) = qualified.qualified.get(alias) {
+            if let (Some(variant), Some(owner)) = (
+                module.names.get(&pattern.variant),
+                module.variant_owners.get(&pattern.variant),
+            ) {
+                pattern.path = Some(owner.clone());
+                pattern.variant = variant.clone();
+                return;
+            }
+        }
+    }
     if let Some(path) = &mut pattern.path {
         if let Some(mangled) = subst.get(path) {
             *path = mangled.clone();

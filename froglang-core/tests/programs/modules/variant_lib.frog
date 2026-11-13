@@ -1,0 +1,6 @@
+data Shape is Circle(r: Int) | Square(w: Int)
+
+func side(s: Shape): Int = match s {
+    is Circle(r) then r
+    is Square(w) then w
+}

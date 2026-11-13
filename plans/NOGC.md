@@ -1085,8 +1085,10 @@ That is the dynamic ownership bookkeeping this design exists to avoid. Panics ar
      by falling through (end of its block, end of the body for a parameter) and before every
      `return`. The `return` in a `?` arm sees the inserted `abort(x)` calls, so a `?` that cannot abort
      a live `Linear` value is rejected. Exempt: `mut` parameters (copied out), the argument of a
-     type's own `abort`, and paths that panic. Still loose: a value declared outside a loop and
-     consumed inside it counts as consumed. Top-level entries are unchecked (see `linear.rs`).
+     type's own `abort`, and paths that panic. A value declared outside a loop and
+     read in it is rejected (liveness back-edge, plus a backstop in `walk`). A top-level `let` of a
+     Linear type is a compile error (2026-11-12). Still open: taking a Linear value apart is allowed
+     from any module (Austral: defining module only; needs types to carry their module).
    - **`match` and containment (2026-11-10).** A `match` consumes its subject once, at the move into
      its temporary, whose per-arm reads are exempt from all three passes. The arm owes what it got:
      the narrowed subject, or each Linear field it bound. Taking a value apart consumes it, so an arm

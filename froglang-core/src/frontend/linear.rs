@@ -34,21 +34,22 @@
 //! `Linear` value's GC representation can be a genuine identity handle" — it
 //! falls out of this check, not a separate codegen change.
 //!
-//! **Known gap, deliberately not solved here**: at top-level/REPL-entry
-//! scope, `FrogState` treats every prior binding as live forever (`env`
-//! keeps all of it after every entry — see `check`'s own `exit_live`
-//! comment below) so that a later entry can still reference it. That is
-//! exactly the aliasing rule 1 exists to catch, so a top-level `Linear`
-//! binding can never pass a `Copy`-classified read at all today — including
-//! its own last, and only, read. Sound (it never lets a real alias through),
-//! but unusably strict for anything above function-body scope. Fixing it
-//! needs a cross-entry consumption story `TRAITS.md` doesn't have yet
-//! (does moving a top-level `Linear` value invalidate it for every later
-//! entry, and how would that even be reported at the point of the *later*
-//! entry's read); revisit once `DATA.md` Stage 4 has a real top-level
-//! `Sink` user to design that against. Inside a function body — the
-//! realistic `Sink`/`mut self` shape — both rules work as intended; see
-//! `tests/test_linear.rs`.
+//! **Top level (decided 2026-11-12)**: `FrogState` keeps every binding live
+//! forever (NOGC.md Q6), so no read of a top-level name is ever a last use and
+//! a `Linear` one could never be consumed. `check` therefore rejects a
+//! top-level `let` of a `Linear` type where it is declared; inside a function
+//! (the realistic `Sink`/`mut self` shape) both rules work. Blocks and loops
+//! within an entry get the same scope-end check as function bodies.
+//!
+//! **Loops**: liveness gives a loop a back-edge, so a name declared outside
+//! and read in the body is `Copy`-classified and rule 1 rejects it; `walk`'s
+//! `ForLoop` arm backstops that for any outer name still moved in the body.
+//!
+//! **Open (design only)**: taking a granted-`Linear` value apart (a `match`
+//! bind or last-use field read) is allowed from any module; Austral limits it
+//! to the defining module. That needs a notion of a type's defining module
+//! at check time and a per-module check at those two sites; types carry no
+//! module today, so it is not built.
 
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -125,8 +126,31 @@ pub fn check(
     }
     let entry_liveness = liveness::analyze_entry(stmts, &exit_live);
     let ctx = Ctx { tc, mut_exempt: HashSet::new() };
+    // A top-level binding lives in the `FrogState` heap until it is rebound or
+    // the state is torn down (NOGC.md Q6), and the REPL can never know its
+    // last use, so nothing could consume a Linear one: teardown would drop it
+    // without its `abort`. Refuse it where it is declared, rather than on the
+    // first read that happens to follow.
+    for stmt in stmts {
+        if let TypedExprKind::Assign { name, value, decl: true } = &stmt.item.kind {
+            if !matches!(value.item.kind, TypedExprKind::Function { .. })
+                && !is_match_subject(name)
+                && tc.implements_linear(&value.item.ty)
+            {
+                return Err(Spanned::from(TypeError { msg: format!(
+                    "'{}' is Linear, so it cannot be a top-level binding: top-level values live until the \
+                     session ends and are never consumed. Declare it inside a function and consume it there",
+                    name
+                ) }, stmt.span));
+            }
+        }
+    }
+    let mut exits = Exits { tc, live: &entry_liveness, scope: Scope::new() };
     for stmt in stmts {
         walk(stmt, &entry_liveness, &ctx, None)?;
+        if !matches!(&stmt.item.kind, TypedExprKind::Assign { value, .. } if matches!(value.item.kind, TypedExprKind::Function { .. })) {
+            exits.go(stmt)?;
+        }
     }
     Ok(())
 }
@@ -134,6 +158,19 @@ pub fn check(
 pub(crate) fn alias_error(name: &str, span: Span) -> Spanned<TypeError> {
     Spanned::from(
         TypeError { msg: format!("'{}' is Linear; it can only be moved or passed `mut`, not aliased", name) },
+        span,
+    )
+}
+
+fn loop_move_error(name: &str, span: Span) -> Spanned<TypeError> {
+    Spanned::from(
+        TypeError {
+            msg: format!(
+                "'{}' is Linear and is declared outside this loop but consumed inside it — \
+                 the next iteration would use it again; declare it inside the loop body",
+                name
+            ),
+        },
         span,
     )
 }
@@ -346,6 +383,9 @@ fn walk(
             let mut inner = walk(body, liveness, ctx, suppress)?;
             if let Some(c) = cond { inner = union(inner, walk(c, liveness, ctx, suppress)?); }
             inner.remove(var);
+            // Whatever is left was declared outside the loop, so the next
+            // iteration would use it again after this one consumed it.
+            if let Some(name) = inner.iter().min() { return Err(loop_move_error(name, e.span)); }
             Ok(union(walk(iterable, liveness, ctx, suppress)?, inner))
         }
 

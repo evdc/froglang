@@ -379,3 +379,78 @@ fn a_question_mark_names_a_linear_value_it_cannot_abort() {
                          f(1)").unwrap_err();
     assert!(err.contains("Keep has no `abort`, so a `?` here cannot abort it"), "{err}");
 }
+
+// ── Loops: a value declared outside cannot be consumed inside ──────────────
+
+#[test]
+fn a_linear_value_consumed_inside_a_loop_but_declared_outside_is_rejected() {
+    let err = eval("func f(): Int = {\n\
+                    let r = Res(id=1)\n\
+                    mut t = 0\n\
+                    for i in 0..3 do { t = t + close(r) }\n\
+                    t\n\
+                    }\n\
+                    f()").unwrap_err();
+    assert!(err.contains("'r' is Linear"), "{err}");
+}
+
+#[test]
+fn a_linear_value_conditionally_consumed_in_a_loop_is_rejected() {
+    let err = eval("func f(): Int = {\n\
+                    let r = Res(id=1)\n\
+                    for i in 0..3 do { if i == 1 then close(r) else 0 }\n\
+                    0\n\
+                    }\n\
+                    f()").unwrap_err();
+    assert!(err.contains("'r' is Linear"), "{err}");
+}
+
+#[test]
+fn a_linear_value_declared_and_consumed_inside_a_loop_is_accepted() {
+    let v = eval("func f(): Int = {\n\
+                  mut t = 0\n\
+                  for i in 0..3 do { let r = Res(id=i)\n t = t + close(r) }\n\
+                  t\n\
+                  }\n\
+                  f()").unwrap();
+    assert_eq!(v, "Int(3)");
+}
+
+#[test]
+fn a_loop_that_may_finish_without_consuming_its_outer_value_is_rejected() {
+    let v = eval("func f(): Int = {\n\
+                  let r = Res(id=7)\n\
+                  for i in 0..3 do { if i == 1 then return close(r) else 0 }\n\
+                  0\n\
+                  }\n\
+                  f()");
+    assert!(v.unwrap_err().contains("'r' is Linear and is not consumed"));
+}
+
+// ── REPL / top level ───────────────────────────────────────────────────────
+
+#[test]
+fn a_linear_top_level_binding_is_rejected_where_declared() {
+    for src in ["let r = Res(id=1)", "let r = Res(id=1)\nclose(r)"] {
+        let mut s = FrogState::new();
+        s.eval(RES).unwrap();
+        let err = s.eval(src).unwrap_err().to_string();
+        assert!(err.contains("'r' is Linear, so it cannot be a top-level binding"), "{err}");
+    }
+}
+
+#[test]
+fn a_rejected_top_level_linear_binding_leaves_the_session_usable() {
+    let mut s = FrogState::new();
+    s.eval(RES).unwrap();
+    assert!(s.eval("let r = Res(id=1)").is_err());
+    let (v, _) = s.eval("close(Res(id=5))").unwrap();
+    assert_eq!(format!("{:?}", v), "Int(5)");
+}
+
+#[test]
+fn an_unconsumed_linear_inside_a_top_level_block_is_rejected() {
+    let err = eval("{\nlet r = Res(id=1)\n0\n}").unwrap_err();
+    assert!(err.contains("'r' is Linear and is not consumed"), "{err}");
+    assert_eq!(eval("{\nlet r = Res(id=2)\nclose(r)\n}").unwrap(), "Int(2)");
+}

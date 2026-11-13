@@ -1074,6 +1074,10 @@ pub struct TypeChecker {
     /// declarations — name -> its field list, in declared order. Consulted
     /// by `validate_annotation_use` to typecheck a `#name(...)` use.
     annotation_defs: HashMap<String, Vec<(String, Type)>>,
+    /// Spans of the statements annotated `#deny(implicit-copy)` since the
+    /// last `take_deny_copy_spans`: codegen turns any implicit copy inside
+    /// one into an error.
+    deny_copy_spans: Vec<Span>,
     /// Literal default values for `annotation_defs`' fields, keyed the same
     /// way, field name -> its evaluated `ConstValue`. Only fields that
     /// declared `= default` appear; a field absent here is required at
@@ -1392,14 +1396,14 @@ impl TypeChecker {
     }
 
     pub fn empty() -> Self {
-        let mut tc = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new() };
+        let mut tc = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new() };
         tc.seed_iterable_container_traits();
         tc.seed_base_prelude();
         tc
     }
 
     pub fn new() -> Self {
-        let mut tc = TypeChecker { ctx: ScopeStack::new(TypeChecker::default_context()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new() };
+        let mut tc = TypeChecker { ctx: ScopeStack::new(TypeChecker::default_context()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new() };
         tc.seed_iterable_container_traits();
         tc.seed_base_prelude();
         tc
@@ -1488,7 +1492,7 @@ impl TypeChecker {
                 Expression::Block(stmts) => stmts,
                 other => vec![Spanned::from(other, ast.span)],
             };
-            let mut boot = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new() };
+            let mut boot = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new() };
             boot.hoist_trait_names(&stmts).expect("builtin Iterable/Container trait names must hoist");
             boot.hoist_trait_members(&stmts).expect("builtin Iterable/Container trait members must hoist");
             ["Iterable", "Container", "Abort"]
@@ -4145,12 +4149,39 @@ impl TypeChecker {
                 let taken = std::mem::replace(&mut s.item, placeholder);
                 let Expression::Decorated(d) = taken else { unreachable!("just checked above") };
                 for ann in &d.annotations {
-                    self.validate_annotation_use(ann, s.span)?;
+                    if ann.name == "deny" {
+                        self.validate_deny(ann, s.span)?;
+                    } else {
+                        self.validate_annotation_use(ann, s.span)?;
+                    }
                 }
                 s.item = d.target.item;
             }
         }
         Ok(())
+    }
+
+    /// `#deny(lint)` — the one built-in annotation. The only lint is
+    /// `implicit-copy`; the statement it decorates is recorded in
+    /// `deny_copy_spans`.
+    fn validate_deny(&mut self, ann: &AnnotationUse, span: Span) -> Result<(), Spanned<TypeError>> {
+        if ann.args.is_empty() {
+            return Err(Spanned::from(TypeError { msg: "#deny needs a lint name, e.g. #deny(implicit-copy)".to_string() }, span));
+        }
+        for arg in &ann.args {
+            match arg.item.get_identifier() {
+                Some("implicit-copy") => self.deny_copy_spans.push(span),
+                _ => return Err(Spanned::from(TypeError {
+                    msg: "unknown lint in #deny(...); the only lint is `implicit-copy`".to_string()
+                }, arg.span)),
+            }
+        }
+        Ok(())
+    }
+
+    /// The spans `#deny(implicit-copy)` has covered since the last call.
+    pub fn take_deny_copy_spans(&mut self) -> Vec<Span> {
+        std::mem::take(&mut self.deny_copy_spans)
     }
 
     /// Typecheck one `#name(...)` use against its `annotation_defs` entry:
@@ -8481,6 +8512,13 @@ impl TypeChecker {
         // call boundary. Same "can't be a plain `default_context()` entry"
         // reasoning as `len`/`push` (polymorphic over `T`, no generics
         // system for a monomorphic binding to express that).
+        // `copy(x)` — an explicit deep copy (`plans/NOGC.md` §1.4 item 5), the
+        // way to say a copy is deliberate: codegen does not log it as an
+        // `implicit-copy`, so `#deny(implicit-copy)` accepts it.
+        let is_copy = matches!(
+            &c.callable.item,
+            Expression::Literal(LiteralExpr { token: Token::Identifier(name) }) if name == "copy"
+        );
         let is_to_list = matches!(
             &c.callable.item,
             Expression::Literal(LiteralExpr { token: Token::Identifier(name) }) if name == "to_list"
@@ -8593,6 +8631,14 @@ impl TypeChecker {
             }
             let arg = self.check_and_lower(c.args.into_iter().next().expect("arity checked just above"))?;
             return self.finish_len(arg, callee_span, span);
+        } else if is_copy {
+            if c.args.len() != 1 {
+                return Err(Spanned::from(TypeError {
+                    msg: format!("Wrong number of arguments, expected 1, got {}", c.args.len())
+                }, callee_span));
+            }
+            let arg = self.check_and_lower(c.args.into_iter().next().expect("arity checked just above"))?;
+            return self.finish_copy(arg, callee_span, span);
         } else if is_get {
             if c.args.len() != 2 {
                 return Err(Spanned::from(TypeError {
@@ -8934,6 +8980,27 @@ impl TypeChecker {
         Ok(Spanned::from(TypedExpr {
             id: 0,
             ty: result_ty,
+            kind: TypedExprKind::Call { callable: Box::new(callable), args: vec![Arg::Value(arg)] },
+        }, span))
+    }
+
+    /// `copy(x)` — `T -> T`, a deep copy. A `Linear` value (or one holding
+    /// one) cannot be duplicated, so it is rejected.
+    fn finish_copy(&mut self, arg: Spanned<TypedExpr>, callee_span: Span, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        let arg_ty = self.lookup(&arg.item.ty);
+        if self.implements_linear(&arg_ty) || self.linear_left_behind(&arg_ty, &[]).is_some() {
+            return Err(Spanned::from(TypeError {
+                msg: format!("copy's argument is Linear ({}), which cannot be duplicated", arg_ty)
+            }, arg.span));
+        }
+        let callable = Spanned::from(TypedExpr {
+            id: 0,
+            ty: Type::Function { params: vec![arg_ty.clone()], result: Box::new(arg_ty.clone()) },
+            kind: TypedExprKind::Var("copy".to_string()),
+        }, callee_span);
+        Ok(Spanned::from(TypedExpr {
+            id: 0,
+            ty: arg_ty,
             kind: TypedExprKind::Call { callable: Box::new(callable), args: vec![Arg::Value(arg)] },
         }, span))
     }

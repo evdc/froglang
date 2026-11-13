@@ -49,6 +49,12 @@ pub(crate) const POOL_NAME: &str = "Pool";
 pub(crate) const ID_NAME: &str = "Id";
 pub(crate) const SLOT_NAME: &str = "__PoolSlot";
 
+/// Is `name` one of the prelude types a user `data` declaration may not
+/// reuse?
+pub(crate) fn is_reserved_pool_name(name: &str) -> bool {
+    matches!(name, POOL_NAME | ID_NAME | SLOT_NAME)
+}
+
 /// The argument-binding name every template refers to. The arg is lowered
 /// once, bound here, and the template is lowered with this name in scope.
 const ARG: &str = "__pool_arg";

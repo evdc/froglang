@@ -3801,9 +3801,15 @@ impl TypeChecker {
         for s in stmts {
             if let Expression::DataDecl(d) = &s.item {
                 if self.struct_templates.contains_key(&d.name) || self.union_defs.contains_key(&d.name) {
-                    return Err(Spanned::from(TypeError {
-                        msg: format!("'{}' is already declared", d.name)
-                    }, s.span));
+                    // `Pool`/`Id`/`__PoolSlot` come from the prelude (`pool.rs`).
+                    // Naming them as the built-in case keeps the reader from
+                    // hunting for a second declaration in their own source.
+                    let msg = if pool::is_reserved_pool_name(&d.name) {
+                        format!("'{}' is a built-in type (Pool/Id) and can't be redeclared; rename your 'data {}'", d.name, d.name)
+                    } else {
+                        format!("'{}' is already declared", d.name)
+                    };
+                    return Err(Spanned::from(TypeError { msg }, s.span));
                 }
                 if !d.type_params.is_empty() && !d.variants.is_empty() {
                     // Struct "monomorphization" is purely a layout
@@ -8365,6 +8371,21 @@ impl TypeChecker {
                 if let Some((root, elem)) = self.pool_root(&fa.target.item) {
                     let method = fa.field.clone();
                     return self.lower_pool_method(&root, &elem, &method, c.args, span);
+                }
+            }
+        }
+        // Free form `add(mut g, v)` / `remove(mut g, id)` / `get(mut g, id)`:
+        // the same builtins, with the pool passed as a `mut` argument. Only
+        // taken when the first argument is `mut` a `Pool` binding, so a user
+        // function named `add` etc. still works.
+        if let Some(name) = c.callable.item.get_identifier().map(str::to_string) {
+            if TypeChecker::is_pool_method(&name) && c.args.len() == 2 {
+                if let Expression::MutArg(target) = &c.args[0].item {
+                    if let Some((root, elem)) = self.pool_root(&target.item) {
+                        let mut args = c.args;
+                        let rest = args.split_off(1);
+                        return self.lower_pool_method(&root, &elem, &name, rest, span);
+                    }
                 }
             }
         }

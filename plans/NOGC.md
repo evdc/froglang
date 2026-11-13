@@ -1032,9 +1032,10 @@ That is the dynamic ownership bookkeeping this design exists to avoid. Panics ar
      this falls out of `check_not_frozen`.
    - **Deviations.** `remove` cannot release the freed slot's `T`, since there is no placeholder
      to leave behind. The old value stays in the slot until the slot is reused or the pool is
-     dropped. Id is not `Hash` (`Trait::Hash` is scalar-only), so an Id cannot key a `Dict` yet.
-     `Pool` and `Id` are reserved prelude names, so a user `data Pool` or `data Id` collides with the prelude (the internal slot type is the reserved `__PoolSlot`). A whole `Linear` element cannot be read out of a pool (`let v = g[id]`, `g.get(id)`) since that copies it; field reads (`g[id].f`) are fine. Free
-     `add(mut g, v)` / `remove(mut g, id)` forms are not supported, only the method form.
+     dropped. Id is not `Hash` (`Trait::Hash` is scalar-only), so an Id cannot key a `Dict` yet:
+     a Dict key is one i64 word and an Id is a two-word struct, so this needs multi-word keys in
+     the Dict FFI, not just a typeck change.
+     `Pool` and `Id` are reserved prelude names: a user `data Pool`, `data Id` or `data __PoolSlot` is rejected with a "built-in type" error. A whole `Linear` element cannot be read out of a pool (`let v = g[id]`, `g.get(id)`) since that copies it; field reads (`g[id].f`) are fine. Free `add(mut g, v)` / `remove(mut g, id)` / `get(mut g, id)` forms are supported alongside the method form (ticket 005).
    - **Tests.** `tests/test_pool.rs`: 22 tests, passing. Covers basics, scalars and strings,
      writes through ids, cycles via `List<Id<Node>>`, mut parameters, reuse with a bumped
      generation, LIFO free list, stale-id panics, heap-value leaks under the oracle, typing

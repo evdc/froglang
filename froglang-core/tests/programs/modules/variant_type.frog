@@ -1,0 +1,13 @@
+import "./variant_lib.frog" as lib
+
+// `lib.Circle` names a variant of a union defined in the imported module.
+// Used as a parameter type here; the value reaches it by narrowing a
+// `lib.Shape` in a match arm, the same way a same-module `Sh.Circle` would.
+func radius(c: lib.Circle): Int = c.r
+
+func area(s: lib.Shape): Int = match s {
+    is lib.Circle then radius(s)
+    is lib.Square then 2
+}
+
+area(lib.Circle(r=5)) + area(lib.Square(w=2))

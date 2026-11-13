@@ -644,3 +644,60 @@ match f(-1) {
 "#);
     assert_eq!(run(&src), "abort 1\nerr neg\n");
 }
+
+// ── Derived abort for types Linear only by containment (ticket 002) ─────────
+
+#[test]
+fn a_question_mark_aborts_each_element_of_a_live_linear_list() {
+    let src = prog(r#"
+func f(n: Int): Int | Bad = {
+    mut rs = [open(1), open(2), open(3)]
+    let last = pop(mut rs)!
+    let v = step(n)?
+    close(last)
+    for r in rs do close(r)
+    v
+}
+print(f(-1))
+print(f(7))
+"#);
+    assert_eq!(run(&src), "abort 3\nabort 1\nabort 2\nBad(msg=\"neg\")\nclose 3\nclose 1\nclose 2\n7\n");
+}
+
+#[test]
+fn a_derived_abort_reaches_into_struct_fields_lists_and_dict_values() {
+    let src = prog(r#"
+data Named(name: Str, r: Res)
+data Bag(label: Str, items: List<Named>)
+func f(n: Int): Int | Bad = {
+    let extra = ["k": open(3)]
+    let bag = Bag(label="b", items=[Named(name="x", r=open(1)), Named(name="y", r=open(2))])
+    let v = step(n)?
+    for e in bag.items do close(e.r)
+    for r in values(extra) do close(r)
+    v
+}
+print(f(-1))
+print(f(5))
+"#);
+    assert_eq!(run(&src), "abort 1\nabort 2\nabort 3\nBad(msg=\"neg\")\nclose 1\nclose 2\nclose 3\n5\n");
+}
+
+#[test]
+fn a_contained_linear_value_with_no_single_abort_still_rejects_the_question_mark() {
+    // `Res | Int` has no `abort` (its members disagree), so neither does a
+    // list of them: the `?` cannot abort it and is rejected, as before.
+    let src = prog(r#"
+func f(n: Int): Int | Bad = {
+    let xs: List<Res | Int> = [open(1)]
+    let v = step(n)?
+    for x in xs do { if x is Res then close(x) else none }
+    v
+}
+print(f(1))
+"#);
+    let out = common::run_raw(&src);
+    assert_ne!(out.status, Some(0), "expected a compile error, got:\n{}", out.stdout);
+    let msg = format!("{}{}", out.stdout, out.stderr);
+    assert!(msg.contains("not consumed before this return"), "{msg}");
+}

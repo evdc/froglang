@@ -11,6 +11,7 @@ use crate::frontend::{
 };
 use crate::frontend::type_expr::TypeExpr;
 pub(crate) mod pool;
+mod moves;
 use crate::frontend::typed_ast::{Arg, IterVia, Place, PlaceSeg, TypedExpr, TypedExprKind, TypedExprRef};
 
 /// Reserved name for the builtin `panic` alias that `!` desugars to.
@@ -1739,6 +1740,16 @@ impl TypeChecker {
                 self.implements_linear(fty).then(|| fname.clone())
             }
         })
+    }
+
+    /// A plain struct's fields with their types (binders substituted), in
+    /// declaration order. `None` for anything else: `List`, `Dict`, a union
+    /// or one of its variants, a primitive.
+    pub(crate) fn plain_struct_fields(&self, ty: &Type) -> Option<Vec<(String, Type)>> {
+        let Type::Named { name, args } = self.lookup(ty) else { return None };
+        if name == LIST_NAME || name == DICT_NAME || name.contains('.') { return None; }
+        let names: Vec<String> = self.struct_templates.get(&name)?.iter().map(|(n, _)| n.clone()).collect();
+        Some(names.into_iter().zip(self.struct_field_types(&name, &args)).collect())
     }
 
     /// `materialize_struct`'s read-only counterpart: this instantiation's
@@ -7882,6 +7893,20 @@ impl TypeChecker {
         span: Span,
     ) -> Result<(TypedExprKind, Type), Spanned<TypeError>> {
         let (place, leaf_ty) = self.lower_place(target, span)?;
+        // Writing over a Linear leaf drops the value that was there. A pool's
+        // own templates write into freed slots (`__PoolSlot`), which are
+        // exempt: see `typeck::pool`'s "Known limit".
+        let pool_slot = place.path.iter().any(|s| matches!(s, PlaceSeg::Index { elem_ty, .. }
+            if matches!(self.lookup(elem_ty), Type::Named { ref name, .. } if name == pool::SLOT_NAME)));
+        if !place.path.is_empty() && !pool_slot && self.implements_linear(&self.lookup(&leaf_ty)) {
+            return Err(Spanned::from(TypeError {
+                msg: format!(
+                    "this assignment overwrites a Linear value ({}), which would drop it — \
+                     use `replace(mut <place>, v)`, which hands the old value back to be consumed",
+                    self.lookup(&leaf_ty),
+                ),
+            }, span));
+        }
         // The assigned leaf is exactly as much a union-typed slot as a
         // `StructInit` argument is, so it needs the same check-and-widen
         // — without it, `c.v = 9` would overwrite a boxed `Int | Bool`
@@ -8502,6 +8527,13 @@ impl TypeChecker {
             Expression::Literal(LiteralExpr { token: Token::Identifier(name) }) if name == "remove"
         );
 
+        if let Expression::Literal(LiteralExpr { token: Token::Identifier(name) }) = &c.callable.item {
+            if self.is_move_builtin(name) {
+                let name = name.clone();
+                return self.lower_move_call(&name, c.args, callee_span, span);
+            }
+        }
+
         let (kind, ty) = if let Some(name) = struct_name {
             // `TRAITS.md` Stage 3a: a generic struct's binders are
             // instantiated fresh per construction call (`instantiate_struct`)
@@ -8750,9 +8782,12 @@ impl TypeChecker {
     /// (see this method's `path.is_empty()` check).
     fn finish_remove(&mut self, place: Place, leaf_ty: Type, d_span: Span, k_arg: Spanned<Expression>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
         let d_ty = self.lookup(&leaf_ty);
+        if d_ty.is_list() {
+            return self.finish_list_remove(place, leaf_ty, d_span, k_arg, span);
+        }
         let Some((key_ty, val_ty)) = d_ty.as_dict_kv() else {
             return Err(Spanned::from(TypeError {
-                msg: format!("remove's first argument must be a Dict, got {}", d_ty)
+                msg: format!("remove's first argument must be a List or a Dict, got {}", d_ty)
             }, d_span));
         };
         let (key_ty, val_ty) = (key_ty.clone(), val_ty.clone());
@@ -8798,43 +8833,23 @@ impl TypeChecker {
             kind: TypedExprKind::Binary { op: Token::In, left: Box::new(read_k()), right: Box::new(read_d()) },
         }, span);
 
-        // Read the value out *before* removing — `frog_dict_remove`
-        // compacts the entries buffer, invalidating every entry index at
-        // or after the removed one (`FrogDict`'s doc comment).
-        let index_expr = Spanned::from(TypedExpr {
-            id: 0, ty: val_ty.clone(),
-            kind: TypedExprKind::Index { target: Box::new(read_d()), index: Box::new(read_k()) },
-        }, span);
-        let index_widened = self.lower_widen(index_expr, &result_ty)?;
-        let v_name = format!("__rm_v${}", self.next_id);
-        self.next_id += 1;
-        let v_assign = Spanned::from(TypedExpr {
-            id: 0, ty: result_ty.clone(),
-            kind: TypedExprKind::Assign { name: v_name.clone(), value: Box::new(index_widened), decl: true },
-        }, span);
-        let read_v = Spanned::from(TypedExpr { id: 0, ty: result_ty.clone(), kind: TypedExprKind::Var(v_name) }, span);
-
-        // The actual removal — a hardcoded internal builtin, never spelled
-        // in source, exactly the `push` shape (`Arg::Mut(place)`) but with
-        // no return value; `compile_call`'s `__dict_remove_entry` arm just
-        // calls `frog_dict_remove`.
+        // The removal moves the value out (`compile_call`'s
+        // `__dict_remove_entry` arm): it reads the entry's value leaves,
+        // clears them, then removes the entry, so nothing is copied or
+        // dropped. That is what lets a `Linear` value leave a `Dict`.
         let remove_callable = Spanned::from(TypedExpr {
             id: 0,
-            ty: Type::Function { params: vec![d_ty.clone(), key_ty.clone()], result: Box::new(Type::None) },
+            ty: Type::Function { params: vec![d_ty.clone(), key_ty.clone()], result: Box::new(val_ty.clone()) },
             kind: TypedExprKind::Var("__dict_remove_entry".to_string()),
         }, d_span);
         let remove_call = Spanned::from(TypedExpr {
-            id: 0, ty: Type::None,
+            id: 0, ty: val_ty.clone(),
             kind: TypedExprKind::Call {
                 callable: Box::new(remove_callable),
                 args: vec![Arg::Mut(place), Arg::Value(read_k())],
             },
         }, span);
-
-        let true_branch = Spanned::from(TypedExpr {
-            id: 0, ty: result_ty.clone(),
-            kind: TypedExprKind::Block(vec![v_assign, remove_call, read_v]),
-        }, span);
+        let true_branch = self.lower_widen(remove_call, &result_ty)?;
 
         // `KeyError(key=repr(k))`
         let key_repr = self.notation_placeholder(Notation::Repr, read_k(), k_span)?;
@@ -8981,6 +8996,16 @@ impl TypeChecker {
         // `Dict` gets its own desugaring (membership check + `KeyError`,
         // no negative-index wraparound) — everything else (`List`, or an
         // unresolved `TypeVar`, matching prior behavior) keeps `List`'s.
+        // `get` copies the element out and leaves it in the container.
+        let resolved = self.lookup(&xs_ty);
+        let elem = resolved.as_list_elem().cloned().or_else(|| resolved.as_dict_kv().map(|(_, v)| v.clone()));
+        if let Some(elem) = elem.filter(|e| self.implements_linear(&self.lookup(e))) {
+            let root = match &xs_assign.item.kind {
+                TypedExprKind::Assign { value, .. } => match &value.item.kind { TypedExprKind::Var(n) => Some(n.clone()), _ => None },
+                _ => None,
+            };
+            return Err(crate::frontend::linear::element_copy_error(root.as_deref(), &self.lookup(&elem), span));
+        }
         let rest_stmts = if self.lookup(&xs_ty).as_dict_kv().is_some() {
             Self::get_rest_stmts_dict(i_arg, span)
         } else {
@@ -9681,6 +9706,16 @@ impl TypeChecker {
             let (place, leaf_ty) = self.lower_place(raw_target, target_span)?;
             let v_arg = rest_args.into_iter().next().expect("arity checked just above");
             return self.finish_push(place, leaf_ty, target_span, v_arg, span);
+        }
+
+        if member_hit.is_none() && field == "pop" && self.ctx.get("pop").is_none() {
+            if !rest_args.is_empty() {
+                return Err(Spanned::from(TypeError {
+                    msg: format!("Wrong number of arguments, expected 0, got {}", rest_args.len())
+                }, callee_span));
+            }
+            let (place, leaf_ty) = self.lower_place(raw_target, target_span)?;
+            return self.finish_pop(place, leaf_ty, target_span, span);
         }
 
         // `get` has no `ctx` entry either, same reasoning as `len`/`push`

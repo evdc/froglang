@@ -207,3 +207,18 @@ fn test_unknown_qualified_variant_type_is_rejected() {
     let msg = format!("{:?}", err);
     assert!(msg.contains("Unknown type 'lib.Triangle'"), "unexpected: {}", msg);
 }
+
+/// A qualified variant constructor passed directly to a parameter typed as
+/// that qualified variant: radius(Circle(5)) + side(Square(2)) = 5 + 2 = 7.
+#[test]
+fn test_qualified_variant_constructor_argument() {
+    assert_eq!(run_module_entry("variant_type_call.frog"), 7);
+}
+
+/// A variant imported by name (`import ... { Circle }`) used as a parameter
+/// type, the same as the qualified `lib.Circle`: radius(Circle(5)) +
+/// side(Circle(2)) = 5 + 2 = 7.
+#[test]
+fn test_named_variant_import_in_type_position() {
+    assert_eq!(run_module_entry("variant_type_named.frog"), 7);
+}

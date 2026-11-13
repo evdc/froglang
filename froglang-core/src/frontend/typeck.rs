@@ -4536,6 +4536,32 @@ impl TypeChecker {
     /// Validate a match/`is` pattern naming a bare type (`is Int`) against
     /// an *anonymous* union's flat, sorted member list — the counterpart
     /// of `check_pattern` for a nominal union's declared variant name.
+    /// Whether `ty` is one variant of a nominal union (`Owner.Variant`, with
+    /// `Owner` a declared union that has that variant), as opposed to the
+    /// union itself or a plain struct.
+    fn is_variant_type(&self, ty: &Type) -> bool {
+        let Type::Named { name, .. } = ty else { return false };
+        let Some((owner, variant)) = name.rsplit_once('.') else { return false };
+        self.union_defs.get(owner)
+            .is_some_and(|def| def.variants.iter().any(|(n, _)| n == variant))
+    }
+
+    /// The positional fields a pattern over `member_ty` binds, in order: a
+    /// union variant member (`Owner.Variant`) yields that variant's own fields
+    /// (common fields are never positional, as in the nominal path), and a
+    /// plain struct member yields all of its fields.
+    fn member_fields(&self, member_ty: &Type) -> Vec<(String, Type)> {
+        let Type::Named { name, .. } = member_ty else { return Vec::new() };
+        if let Some((owner, variant)) = name.rsplit_once('.') {
+            if let Some(def) = self.union_defs.get(owner) {
+                if let Some((_, fs)) = def.variants.iter().find(|(n, _)| n == variant) {
+                    return fs.clone();
+                }
+            }
+        }
+        self.struct_defs.get(member_ty).cloned().unwrap_or_default()
+    }
+
     /// Returns the member's index in `members` (its runtime tag, used
     /// consistently by `Widen`/`Narrow`/`TypeTag` for the same union) and
     /// its resolved `Type`.
@@ -9208,6 +9234,15 @@ impl TypeChecker {
             let root = Some((place.root.clone(), arg_span));
             return Ok((Arg::Mut(place), true, root));
         }
+        // A parameter typed as one variant (`func f(c: S.Circle)`) takes a
+        // constructor argument (`f(S.Circle(r=5))`) the same way a `let`
+        // annotation does: `lower_expected` retypes the constructor to that
+        // exact variant before the subtype check. Without it the call would
+        // see the whole union (`S.Circle | S.Sq`) and fail to unify.
+        if self.is_variant_type(&self.lookup(param)) {
+            let lowered = self.lower_expected(inner, param)?;
+            return Ok((Arg::Value(lowered), is_mut, root));
+        }
         let lowered = self.check_and_lower(inner)?;
         let resolved_argt  = self.lookup(&lowered.item.ty);
         let resolved_param = self.lookup(param);
@@ -10584,7 +10619,14 @@ impl TypeChecker {
                     ));
                     bindings.push((bind.clone(), fty.clone(), false));
                 }
-            } else if let Some(name) = &narrow_target {
+            }
+            // Flow narrowing applies to a field-binding arm too (see
+            // `lower_anon_match`), unless one of its fields is this very name.
+            // A field-binding arm over a Linear subject must not narrow it: the
+            // narrowed copy would be a second owner of the same value, and the
+            // match has already taken the subject apart.
+            let linear_subject = self.implements_linear(&subject_var.item.ty);
+            if let Some(name) = narrow_target.as_ref().filter(|n| *n != "_" && !arm.pattern.binds.iter().any(|b| b == *n) && (arm.pattern.binds.is_empty() || !linear_subject)) {
                 // Flow narrowing (ERRORS.md Phase 6): rebind the subject's
                 // own name, inside this arm only, to a plain `Type::Struct`
                 // value of the matched variant's own type — reconstructed
@@ -10875,17 +10917,47 @@ impl TypeChecker {
 
             let mut prelude = Vec::new();
             let mut bindings = Vec::new();
-            // An explicit bind takes priority; a bindless arm on an
-            // already-bound bare-identifier subject narrows that name
-            // instead (ERRORS.md Phase 6's flow narrowing) — `Narrow`
-            // already yields the whole member value either way.
-            let explicit_bind = arm.pattern.binds.first().cloned();
-            let bind_name = explicit_bind.clone().or_else(|| narrow_target.clone());
-            if bind_name.as_deref().is_none_or(|b| b == "_") {
-                self.reject_linear_drop("the matched value", &member_ty, arm.body.span)?;
-            }
-            if let Some(bind) = bind_name {
-                if bind != "_" {
+            // A user-written pattern with fields (`is S.Circle(r)`) binds each
+            // field by position, exactly as the nominal path does
+            // (`lower_match_lowered`). A synthesized pattern (`resolved_member`
+            // set: the `?`/`!`/`catch` desugaring, which names the whole member
+            // as `__whole`) and a bindless arm bind the whole member value.
+            let fields = self.member_fields(&member_ty);
+            let binds = arm.pattern.binds.clone();
+            let field_path = !binds.is_empty()
+                && arm.pattern.resolved_member.is_none()
+                && self.is_variant_type(&member_ty);
+            if field_path {
+                for (i, (fname, fty)) in fields.iter().enumerate() {
+                    match binds.get(i) {
+                        Some(bind) if bind != "_" => {
+                            let narrowed = Spanned::from(
+                                TypedExpr { id: 0, ty: member_ty.clone(), kind: TypedExprKind::Narrow {
+                                    value: Box::new(subject_var.clone()), tag: idx as u32,
+                                } },
+                                span,
+                            );
+                            let value = Spanned::from(
+                                TypedExpr { id: 0, ty: fty.clone(), kind: TypedExprKind::FieldAccess {
+                                    target: Box::new(narrowed), field: fname.clone(), enum_name: None,
+                                } },
+                                span,
+                            );
+                            prelude.push(Spanned::from(
+                                TypedExpr { id: 0, ty: fty.clone(), kind: TypedExprKind::Assign { name: bind.clone(), value: Box::new(value), decl: true } },
+                                span,
+                            ));
+                            bindings.push((bind.clone(), fty.clone(), false));
+                        }
+                        _ => self.reject_linear_drop(&format!("field '{}'", fname), fty, arm.body.span)?,
+                    }
+                }
+                // Flow narrowing of the subject's own name, also in a
+                // field-binding arm, so `is S.Circle(r) then radius(s)` sees
+                // `s` as the variant.
+                // Not for a Linear subject, which the field binds have taken apart
+                // (see the nominal path).
+                if let Some(name) = narrow_target.as_deref().filter(|n| *n != "_" && !binds.iter().any(|b| b == *n) && !self.implements_linear(&subject_ty)) {
                     let value = Spanned::from(
                         TypedExpr { id: 0, ty: member_ty.clone(), kind: TypedExprKind::Narrow {
                             value: Box::new(subject_var.clone()), tag: idx as u32,
@@ -10893,16 +10965,42 @@ impl TypeChecker {
                         span,
                     );
                     prelude.push(Spanned::from(
-                        TypedExpr { id: 0, ty: member_ty.clone(), kind: TypedExprKind::Assign { name: bind.clone(), value: Box::new(value), decl: true } },
+                        TypedExpr { id: 0, ty: member_ty.clone(), kind: TypedExprKind::Assign { name: name.to_string(), value: Box::new(value), decl: true } },
                         span,
                     ));
-                    // An explicit pattern bind is always a fresh, immutable
-                    // name; the bindless fallback rebinds the subject's own
-                    // name and must preserve whatever mutability it already
-                    // had, or e.g. `if x is Str then { x = 0 }` on a `mut x`
-                    // would wrongly reject the reassignment.
-                    let mutable = if explicit_bind.is_some() { false } else { self.ctx.is_mutable(&bind).unwrap_or(false) };
-                    bindings.push((bind.clone(), member_ty.clone(), mutable));
+                    let mutable = self.ctx.is_mutable(name).unwrap_or(false);
+                    bindings.push((name.to_string(), member_ty.clone(), mutable));
+                }
+            } else {
+                // An explicit bind takes priority; a bindless arm on an
+                // already-bound bare-identifier subject narrows that name
+                // instead (ERRORS.md Phase 6's flow narrowing) — `Narrow`
+                // already yields the whole member value either way.
+                let explicit_bind = binds.first().cloned();
+                let bind_name = explicit_bind.clone().or_else(|| narrow_target.clone());
+                if bind_name.as_deref().is_none_or(|b| b == "_") {
+                    self.reject_linear_drop("the matched value", &member_ty, arm.body.span)?;
+                }
+                if let Some(bind) = bind_name {
+                    if bind != "_" {
+                        let value = Spanned::from(
+                            TypedExpr { id: 0, ty: member_ty.clone(), kind: TypedExprKind::Narrow {
+                                value: Box::new(subject_var.clone()), tag: idx as u32,
+                            } },
+                            span,
+                        );
+                        prelude.push(Spanned::from(
+                            TypedExpr { id: 0, ty: member_ty.clone(), kind: TypedExprKind::Assign { name: bind.clone(), value: Box::new(value), decl: true } },
+                            span,
+                        ));
+                        // An explicit pattern bind is always a fresh, immutable
+                        // name; the bindless fallback rebinds the subject's own
+                        // name and must preserve whatever mutability it already
+                        // had, or e.g. `if x is Str then { x = 0 }` on a `mut x`
+                        // would wrongly reject the reassignment.
+                        let mutable = if explicit_bind.is_some() { false } else { self.ctx.is_mutable(&bind).unwrap_or(false) };
+                        bindings.push((bind.clone(), member_ty.clone(), mutable));
+                    }
                 }
             }
 

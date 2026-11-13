@@ -96,3 +96,64 @@ fn test_unknown_union_alias_name_is_a_type_error() {
     let err = type_error("let x: Nope = 1");
     assert!(err.contains("Unknown type 'Nope'"), "unexpected error: {}", err);
 }
+
+// ── field-binding arms over a variant type ───────────────────────────────────
+
+/// A field-binding pattern over a member of an anonymous union (`S | Int`)
+/// binds each field by position, not the whole member: `r` is the Int field.
+#[test]
+fn test_field_binding_arm_over_anonymous_union_binds_the_field() {
+    assert_eq!(compile_and_run(
+        "data S is Circle(r: Int) | Sq(w: Int)\n\
+         let k: S | Int = S.Circle(r=3)\n\
+         match k {\n is S.Circle(r) then r * 10\n else 0\n}"
+    ), 30);
+}
+
+/// The same over a nominal union: a field-binding arm still narrows the
+/// subject's own name, so `radius(s)` takes a `S.Circle`.
+#[test]
+fn test_field_binding_arm_narrows_subject_for_variant_param() {
+    assert_eq!(compile_and_run(
+        "data S is Circle(r: Int) | Sq(w: Int)\n\
+         func radius(c: S.Circle): Int = c.r\n\
+         func f(s: S): Int = match s {\n is S.Circle(r) then radius(s) + r\n is S.Sq(w) then w\n}\n\
+         let k: S = S.Circle(r=5)\n\
+         f(k) + f(S.Sq(w=2))"
+    ), 12);
+}
+
+/// Narrowing the subject in a field-binding arm over an anonymous union:
+/// `s` is a `S.Circle` inside the arm, so `radius(s)` type-checks.
+#[test]
+fn test_field_binding_arm_narrows_subject_over_anonymous_union() {
+    assert_eq!(compile_and_run(
+        "data S is Circle(r: Int) | Sq(w: Int)\n\
+         func radius(c: S.Circle): Int = c.r\n\
+         func f(s: S | Int): Int = match s {\n is S.Circle(r) then radius(s)\n else 2\n}\n\
+         let k: S | Int = S.Circle(r=7)\n\
+         f(k) + f(4)"
+    ), 9);
+}
+
+/// A field-binding pattern with more binds than the variant has fields is
+/// a type error, not a silent drop (checked before the arm is lowered).
+#[test]
+fn test_field_binding_arity_mismatch_is_a_type_error() {
+    let msg = type_error(
+        "data S is Circle(r: Int) | Sq(w: Int)\n\
+         let k: S | Int = S.Circle(r=3)\n\
+         match k {\n is S.Circle(a, b) then a\n else 0\n}");
+    assert!(msg.contains("expects at most 1 binding, got 2"), "unexpected: {}", msg);
+}
+
+/// A constructor passed straight to a variant-typed parameter: the argument
+/// is retyped to `S.Circle` (not the whole union), so this type-checks.
+#[test]
+fn test_constructor_argument_to_variant_typed_param() {
+    assert_eq!(compile_and_run(
+        "data S is Circle(r: Int) | Sq(w: Int)\n\
+         func radius(c: S.Circle): Int = c.r\n\
+         radius(S.Circle(r=5)) + radius(S.Circle(r=2))"
+    ), 7);
+}

@@ -11,6 +11,7 @@ use crate::frontend::{
 };
 use crate::frontend::type_expr::TypeExpr;
 pub(crate) mod pool;
+mod moves;
 use crate::frontend::typed_ast::{Arg, IterVia, Place, PlaceSeg, TypedExpr, TypedExprKind, TypedExprRef};
 
 /// Reserved name for the builtin `panic` alias that `!` desugars to.
@@ -1074,6 +1075,10 @@ pub struct TypeChecker {
     /// declarations — name -> its field list, in declared order. Consulted
     /// by `validate_annotation_use` to typecheck a `#name(...)` use.
     annotation_defs: HashMap<String, Vec<(String, Type)>>,
+    /// Spans of the statements annotated `#deny(implicit-copy)` since the
+    /// last `take_deny_copy_spans`: codegen turns any implicit copy inside
+    /// one into an error.
+    deny_copy_spans: Vec<Span>,
     /// Literal default values for `annotation_defs`' fields, keyed the same
     /// way, field name -> its evaluated `ConstValue`. Only fields that
     /// declared `= default` appear; a field absent here is required at
@@ -1392,14 +1397,14 @@ impl TypeChecker {
     }
 
     pub fn empty() -> Self {
-        let mut tc = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new() };
+        let mut tc = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new() };
         tc.seed_iterable_container_traits();
         tc.seed_base_prelude();
         tc
     }
 
     pub fn new() -> Self {
-        let mut tc = TypeChecker { ctx: ScopeStack::new(TypeChecker::default_context()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new() };
+        let mut tc = TypeChecker { ctx: ScopeStack::new(TypeChecker::default_context()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new() };
         tc.seed_iterable_container_traits();
         tc.seed_base_prelude();
         tc
@@ -1488,7 +1493,7 @@ impl TypeChecker {
                 Expression::Block(stmts) => stmts,
                 other => vec![Spanned::from(other, ast.span)],
             };
-            let mut boot = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new() };
+            let mut boot = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new() };
             boot.hoist_trait_names(&stmts).expect("builtin Iterable/Container trait names must hoist");
             boot.hoist_trait_members(&stmts).expect("builtin Iterable/Container trait members must hoist");
             ["Iterable", "Container", "Abort"]
@@ -1739,6 +1744,16 @@ impl TypeChecker {
                 self.implements_linear(fty).then(|| fname.clone())
             }
         })
+    }
+
+    /// A plain struct's fields with their types (binders substituted), in
+    /// declaration order. `None` for anything else: `List`, `Dict`, a union
+    /// or one of its variants, a primitive.
+    pub(crate) fn plain_struct_fields(&self, ty: &Type) -> Option<Vec<(String, Type)>> {
+        let Type::Named { name, args } = self.lookup(ty) else { return None };
+        if name == LIST_NAME || name == DICT_NAME || name.contains('.') { return None; }
+        let names: Vec<String> = self.struct_templates.get(&name)?.iter().map(|(n, _)| n.clone()).collect();
+        Some(names.into_iter().zip(self.struct_field_types(&name, &args)).collect())
     }
 
     /// `materialize_struct`'s read-only counterpart: this instantiation's
@@ -4151,12 +4166,39 @@ impl TypeChecker {
                 let taken = std::mem::replace(&mut s.item, placeholder);
                 let Expression::Decorated(d) = taken else { unreachable!("just checked above") };
                 for ann in &d.annotations {
-                    self.validate_annotation_use(ann, s.span)?;
+                    if ann.name == "deny" {
+                        self.validate_deny(ann, s.span)?;
+                    } else {
+                        self.validate_annotation_use(ann, s.span)?;
+                    }
                 }
                 s.item = d.target.item;
             }
         }
         Ok(())
+    }
+
+    /// `#deny(lint)` — the one built-in annotation. The only lint is
+    /// `implicit-copy`; the statement it decorates is recorded in
+    /// `deny_copy_spans`.
+    fn validate_deny(&mut self, ann: &AnnotationUse, span: Span) -> Result<(), Spanned<TypeError>> {
+        if ann.args.is_empty() {
+            return Err(Spanned::from(TypeError { msg: "#deny needs a lint name, e.g. #deny(implicit-copy)".to_string() }, span));
+        }
+        for arg in &ann.args {
+            match arg.item.get_identifier() {
+                Some("implicit-copy") => self.deny_copy_spans.push(span),
+                _ => return Err(Spanned::from(TypeError {
+                    msg: "unknown lint in #deny(...); the only lint is `implicit-copy`".to_string()
+                }, arg.span)),
+            }
+        }
+        Ok(())
+    }
+
+    /// The spans `#deny(implicit-copy)` has covered since the last call.
+    pub fn take_deny_copy_spans(&mut self) -> Vec<Span> {
+        std::mem::take(&mut self.deny_copy_spans)
     }
 
     /// Typecheck one `#name(...)` use against its `annotation_defs` entry:
@@ -7888,6 +7930,20 @@ impl TypeChecker {
         span: Span,
     ) -> Result<(TypedExprKind, Type), Spanned<TypeError>> {
         let (place, leaf_ty) = self.lower_place(target, span)?;
+        // Writing over a Linear leaf drops the value that was there. A pool's
+        // own templates write into freed slots (`__PoolSlot`), which are
+        // exempt: see `typeck::pool`'s "Known limit".
+        let pool_slot = place.path.iter().any(|s| matches!(s, PlaceSeg::Index { elem_ty, .. }
+            if matches!(self.lookup(elem_ty), Type::Named { ref name, .. } if name == pool::SLOT_NAME)));
+        if !place.path.is_empty() && !pool_slot && self.implements_linear(&self.lookup(&leaf_ty)) {
+            return Err(Spanned::from(TypeError {
+                msg: format!(
+                    "this assignment overwrites a Linear value ({}), which would drop it — \
+                     use `replace(mut <place>, v)`, which hands the old value back to be consumed",
+                    self.lookup(&leaf_ty),
+                ),
+            }, span));
+        }
         // The assigned leaf is exactly as much a union-typed slot as a
         // `StructInit` argument is, so it needs the same check-and-widen
         // — without it, `c.v = 9` would overwrite a boxed `Int | Bool`
@@ -8502,6 +8558,13 @@ impl TypeChecker {
         // call boundary. Same "can't be a plain `default_context()` entry"
         // reasoning as `len`/`push` (polymorphic over `T`, no generics
         // system for a monomorphic binding to express that).
+        // `copy(x)` — an explicit deep copy (`plans/NOGC.md` §1.4 item 5), the
+        // way to say a copy is deliberate: codegen does not log it as an
+        // `implicit-copy`, so `#deny(implicit-copy)` accepts it.
+        let is_copy = matches!(
+            &c.callable.item,
+            Expression::Literal(LiteralExpr { token: Token::Identifier(name) }) if name == "copy"
+        );
         let is_to_list = matches!(
             &c.callable.item,
             Expression::Literal(LiteralExpr { token: Token::Identifier(name) }) if name == "to_list"
@@ -8522,6 +8585,13 @@ impl TypeChecker {
             &c.callable.item,
             Expression::Literal(LiteralExpr { token: Token::Identifier(name) }) if name == "remove"
         );
+
+        if let Expression::Literal(LiteralExpr { token: Token::Identifier(name) }) = &c.callable.item {
+            if self.is_move_builtin(name) {
+                let name = name.clone();
+                return self.lower_move_call(&name, c.args, callee_span, span);
+            }
+        }
 
         let (kind, ty) = if let Some(name) = struct_name {
             // `TRAITS.md` Stage 3a: a generic struct's binders are
@@ -8614,6 +8684,14 @@ impl TypeChecker {
             }
             let arg = self.check_and_lower(c.args.into_iter().next().expect("arity checked just above"))?;
             return self.finish_len(arg, callee_span, span);
+        } else if is_copy {
+            if c.args.len() != 1 {
+                return Err(Spanned::from(TypeError {
+                    msg: format!("Wrong number of arguments, expected 1, got {}", c.args.len())
+                }, callee_span));
+            }
+            let arg = self.check_and_lower(c.args.into_iter().next().expect("arity checked just above"))?;
+            return self.finish_copy(arg, callee_span, span);
         } else if is_get {
             if c.args.len() != 2 {
                 return Err(Spanned::from(TypeError {
@@ -8771,9 +8849,12 @@ impl TypeChecker {
     /// (see this method's `path.is_empty()` check).
     fn finish_remove(&mut self, place: Place, leaf_ty: Type, d_span: Span, k_arg: Spanned<Expression>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
         let d_ty = self.lookup(&leaf_ty);
+        if d_ty.is_list() {
+            return self.finish_list_remove(place, leaf_ty, d_span, k_arg, span);
+        }
         let Some((key_ty, val_ty)) = d_ty.as_dict_kv() else {
             return Err(Spanned::from(TypeError {
-                msg: format!("remove's first argument must be a Dict, got {}", d_ty)
+                msg: format!("remove's first argument must be a List or a Dict, got {}", d_ty)
             }, d_span));
         };
         let (key_ty, val_ty) = (key_ty.clone(), val_ty.clone());
@@ -8819,43 +8900,23 @@ impl TypeChecker {
             kind: TypedExprKind::Binary { op: Token::In, left: Box::new(read_k()), right: Box::new(read_d()) },
         }, span);
 
-        // Read the value out *before* removing — `frog_dict_remove`
-        // compacts the entries buffer, invalidating every entry index at
-        // or after the removed one (`FrogDict`'s doc comment).
-        let index_expr = Spanned::from(TypedExpr {
-            id: 0, ty: val_ty.clone(),
-            kind: TypedExprKind::Index { target: Box::new(read_d()), index: Box::new(read_k()) },
-        }, span);
-        let index_widened = self.lower_widen(index_expr, &result_ty)?;
-        let v_name = format!("__rm_v${}", self.next_id);
-        self.next_id += 1;
-        let v_assign = Spanned::from(TypedExpr {
-            id: 0, ty: result_ty.clone(),
-            kind: TypedExprKind::Assign { name: v_name.clone(), value: Box::new(index_widened), decl: true },
-        }, span);
-        let read_v = Spanned::from(TypedExpr { id: 0, ty: result_ty.clone(), kind: TypedExprKind::Var(v_name) }, span);
-
-        // The actual removal — a hardcoded internal builtin, never spelled
-        // in source, exactly the `push` shape (`Arg::Mut(place)`) but with
-        // no return value; `compile_call`'s `__dict_remove_entry` arm just
-        // calls `frog_dict_remove`.
+        // The removal moves the value out (`compile_call`'s
+        // `__dict_remove_entry` arm): it reads the entry's value leaves,
+        // clears them, then removes the entry, so nothing is copied or
+        // dropped. That is what lets a `Linear` value leave a `Dict`.
         let remove_callable = Spanned::from(TypedExpr {
             id: 0,
-            ty: Type::Function { params: vec![d_ty.clone(), key_ty.clone()], result: Box::new(Type::None) },
+            ty: Type::Function { params: vec![d_ty.clone(), key_ty.clone()], result: Box::new(val_ty.clone()) },
             kind: TypedExprKind::Var("__dict_remove_entry".to_string()),
         }, d_span);
         let remove_call = Spanned::from(TypedExpr {
-            id: 0, ty: Type::None,
+            id: 0, ty: val_ty.clone(),
             kind: TypedExprKind::Call {
                 callable: Box::new(remove_callable),
                 args: vec![Arg::Mut(place), Arg::Value(read_k())],
             },
         }, span);
-
-        let true_branch = Spanned::from(TypedExpr {
-            id: 0, ty: result_ty.clone(),
-            kind: TypedExprKind::Block(vec![v_assign, remove_call, read_v]),
-        }, span);
+        let true_branch = self.lower_widen(remove_call, &result_ty)?;
 
         // `KeyError(key=repr(k))`
         let key_repr = self.notation_placeholder(Notation::Repr, read_k(), k_span)?;
@@ -8959,6 +9020,27 @@ impl TypeChecker {
         }, span))
     }
 
+    /// `copy(x)` — `T -> T`, a deep copy. A `Linear` value (or one holding
+    /// one) cannot be duplicated, so it is rejected.
+    fn finish_copy(&mut self, arg: Spanned<TypedExpr>, callee_span: Span, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        let arg_ty = self.lookup(&arg.item.ty);
+        if self.implements_linear(&arg_ty) || self.linear_left_behind(&arg_ty, &[]).is_some() {
+            return Err(Spanned::from(TypeError {
+                msg: format!("copy's argument is Linear ({}), which cannot be duplicated", arg_ty)
+            }, arg.span));
+        }
+        let callable = Spanned::from(TypedExpr {
+            id: 0,
+            ty: Type::Function { params: vec![arg_ty.clone()], result: Box::new(arg_ty.clone()) },
+            kind: TypedExprKind::Var("copy".to_string()),
+        }, callee_span);
+        Ok(Spanned::from(TypedExpr {
+            id: 0,
+            ty: arg_ty,
+            kind: TypedExprKind::Call { callable: Box::new(callable), args: vec![Arg::Value(arg)] },
+        }, span))
+    }
+
     /// `get(xs, i)`'s entire lowering: rather than adding a dedicated
     /// codegen node with hand-rolled bounds-check IR, this builds a small
     /// surface-syntax `Expression::Block` — bind the receiver/index once,
@@ -9002,6 +9084,16 @@ impl TypeChecker {
         // `Dict` gets its own desugaring (membership check + `KeyError`,
         // no negative-index wraparound) — everything else (`List`, or an
         // unresolved `TypeVar`, matching prior behavior) keeps `List`'s.
+        // `get` copies the element out and leaves it in the container.
+        let resolved = self.lookup(&xs_ty);
+        let elem = resolved.as_list_elem().cloned().or_else(|| resolved.as_dict_kv().map(|(_, v)| v.clone()));
+        if let Some(elem) = elem.filter(|e| self.implements_linear(&self.lookup(e))) {
+            let root = match &xs_assign.item.kind {
+                TypedExprKind::Assign { value, .. } => match &value.item.kind { TypedExprKind::Var(n) => Some(n.clone()), _ => None },
+                _ => None,
+            };
+            return Err(crate::frontend::linear::element_copy_error(root.as_deref(), &self.lookup(&elem), span));
+        }
         let rest_stmts = if self.lookup(&xs_ty).as_dict_kv().is_some() {
             Self::get_rest_stmts_dict(i_arg, span)
         } else {
@@ -9702,6 +9794,16 @@ impl TypeChecker {
             let (place, leaf_ty) = self.lower_place(raw_target, target_span)?;
             let v_arg = rest_args.into_iter().next().expect("arity checked just above");
             return self.finish_push(place, leaf_ty, target_span, v_arg, span);
+        }
+
+        if member_hit.is_none() && field == "pop" && self.ctx.get("pop").is_none() {
+            if !rest_args.is_empty() {
+                return Err(Spanned::from(TypeError {
+                    msg: format!("Wrong number of arguments, expected 0, got {}", rest_args.len())
+                }, callee_span));
+            }
+            let (place, leaf_ty) = self.lower_place(raw_target, target_span)?;
+            return self.finish_pop(place, leaf_ty, target_span, span);
         }
 
         // `get` has no `ctx` entry either, same reasoning as `len`/`push`

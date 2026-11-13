@@ -299,10 +299,14 @@ fn reading_a_linear_element_out_of_a_pool_is_rejected() {
 }
 
 #[test]
-#[ignore = "a pool holding a Linear element is itself Linear (contained), so this function never consumes it; Pool has no Abort to dispose of it. Needs derived Abort for Pool (plans/NOGC.md, open items)."]
-fn reading_a_field_of_a_linear_pool_element_is_fine() {
+fn reading_a_field_of_a_linear_pool_element_inspects_the_pool() {
+    // The field read itself is accepted (it is not a whole-element copy), but
+    // as the pool's last use it would drop the Linear element still inside.
+    // A pool of Linear values cannot be emptied yet: `remove` does not hand
+    // the value back (ticket 005).
     let src = "data Buf(x: Int) provides Linear, Abort { func abort(b: Buf): None = none }\nfunc f(): Int = {\n  mut g = Pool()\n  let a = g.add(Buf(x = 1))\n  g[a].x\n}\nprint(f())";
-    assert_eq!(run(src), "1\n");
+    let err = rejected(src);
+    assert!(err.contains("last use of 'g'") && err.contains("Linear contents would be dropped"), "{}", err);
 }
 
 #[test]

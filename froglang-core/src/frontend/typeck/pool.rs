@@ -88,7 +88,7 @@ const GET: &str = "if {valid} then { {g}.slots[{a}.index].value } else { none }"
 const READ: &str = "if {valid} then { {g}.slots[{a}.index].value } else { panic(\"stale Id\") }";
 const CHECKED_INDEX: &str = "if {valid} then { {a}.index } else { panic(\"stale Id\") }";
 
-fn fill(template: &str, root: &str) -> String {
+pub(super) fn fill(template: &str, root: &str) -> String {
     let valid = VALID.replace("{a}", ARG).replace("{g}", root);
     template
         .replace("{valid}", &valid)
@@ -124,7 +124,7 @@ impl TypeChecker {
 
     /// Parse a template. Its spans point into the template text, not the
     /// source, so a type error inside one names the template's position.
-    fn parse_template(text: &str, span: Span) -> Result<Spanned<Expression>, Spanned<TypeError>> {
+    pub(super) fn parse_template(text: &str, span: Span) -> Result<Spanned<Expression>, Spanned<TypeError>> {
         let ast = Parser::parse(text).map_err(|_| Spanned::from(TypeError {
             msg: format!("internal: pool template did not parse: {text}")
         }, span))?;
@@ -133,7 +133,7 @@ impl TypeChecker {
 
     /// Lower `arg`, bind it to `ARG`, then lower the template with `ARG` in
     /// scope. The result is a block: the arg's assignment, then the template.
-    fn bind_and_lower(
+    pub(super) fn bind_and_lower(
         &mut self,
         arg: Spanned<Expression>,
         arg_check: impl FnOnce(&mut Self, &Type, Span) -> Result<(), Spanned<TypeError>>,

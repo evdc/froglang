@@ -214,6 +214,25 @@ thread_local! {
     static COPY_LOG: std::cell::RefCell<Option<Vec<CopySite>>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// Spans under `#deny(implicit-copy)` for the compile in progress, and the
+    /// implicit copies found inside them. A copy site is denied when the
+    /// expression that kept the value lies within one of the spans.
+    static DENY_COPY: std::cell::RefCell<(Vec<Span>, Vec<CopySite>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Set the `#deny(implicit-copy)` spans (`TypeChecker::take_deny_copy_spans`)
+/// the next compile on this thread checks, and clear earlier findings.
+pub fn set_deny_copy_spans(spans: Vec<Span>) {
+    DENY_COPY.with(|d| *d.borrow_mut() = (spans, Vec::new()));
+}
+
+/// The implicit copies the last compile made inside a denied span, in compile
+/// order. Also clears the spans.
+pub fn take_denied_copies() -> Vec<CopySite> {
+    DENY_COPY.with(|d| std::mem::take(&mut *d.borrow_mut()).1)
+}
+
 /// Start collecting `CopySite`s on this thread. Pair with `take_copy_log`.
 pub fn start_copy_log() {
     COPY_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
@@ -1067,6 +1086,14 @@ fn own_vals(bcx: &mut FunctionBuilder, ctx: &mut Ctx, ty: &Type, vals: Vec<Value
                 COPY_LOG.with(|l| {
                     if let Some(log) = l.borrow_mut().as_mut() {
                         log.push(CopySite { span: ctx.cur_span, ty: ty.clone() });
+                    }
+                });
+                DENY_COPY.with(|d| {
+                    let mut d = d.borrow_mut();
+                    let sp = ctx.cur_span;
+                    if d.0.iter().any(|w| (w.start.line, w.start.col) <= (sp.start.line, sp.start.col)
+                                        && (sp.end.line, sp.end.col) <= (w.end.line, w.end.col)) {
+                        d.1.push(CopySite { span: sp, ty: ty.clone() });
                     }
                 });
             }
@@ -3864,6 +3891,20 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
         let callee = ctx.module.declare_func_in_func(func_id, bcx.func);
         let call = bcx.ins().call(callee, &[arg_val]);
         return vec![bcx.inst_results(call)[0]];
+    }
+
+    // `copy(x)` — an explicit deep copy (see typeck's `finish_copy`). It reads
+    // `x` and owns the result, exactly as a consumer that keeps a value does,
+    // but is not logged as an implicit copy.
+    if func_name == "copy" {
+        let arg = arg_exprs[0];
+        let vals = compile_expr_multi_transient(arg, bcx, vars, ctx);
+        // The call's result registers itself as a temporary, like any call's,
+        // so the clones are returned unregistered.
+        let leafs = struct_fields(&arg.item.ty, ctx.structs);
+        return vals.into_iter().zip(leafs.iter())
+            .map(|(v, (_, lty))| if is_heap_ty(lty) { emit_clone_word(bcx, ctx, v) } else { v })
+            .collect();
     }
 
     // `to_list(range)` — the explicit `Range<T> -> List<T>` materialization

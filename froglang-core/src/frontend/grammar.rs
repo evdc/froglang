@@ -1,4 +1,4 @@
-use crate::frontend::{expression::{AnnotationDeclExpr, AnnotationUse, DataDeclExpr, Expression, FieldDecl, ImportExpr, ImportKind, ImplDeclExpr, MatchArm, MatchExpr, Mutability, Parameter, Pattern, TraitDeclExpr, TraitMemberDecl, TypeParam, VariantDecl}, parser::{ParseError, ParseResult, Parser, Precedence}, tokens::{Span, Spanned, StrPart, Token}, type_expr::TypeExpr};
+use crate::frontend::{expression::{AnnotationDeclExpr, AnnotationUse, DataDeclExpr, Expression, FieldDecl, ImportExpr, LiteralExpr, ImportKind, ImplDeclExpr, MatchArm, MatchExpr, Mutability, Parameter, Pattern, TraitDeclExpr, TraitMemberDecl, TypeParam, VariantDecl}, parser::{ParseError, ParseResult, Parser, Precedence}, tokens::{Span, Spanned, StrPart, Token}, type_expr::TypeExpr};
 
 /// Result of parsing a type annotation. Parallel to `ParseResult`, but over
 /// the type grammar (`crate::frontend::type_expr`) rather than `Expression`.
@@ -1147,7 +1147,11 @@ impl Grammar {
         let mut end = name_span;
         let args = if parser.check(&Token::LeftParen) {
             parser.advance()?;
-            let args = parser.expression_list(&Token::Comma, &Token::RightParen);
+            let args = if name == "deny" {
+                Self::lint_names(parser)?
+            } else {
+                parser.expression_list(&Token::Comma, &Token::RightParen)
+            };
             let closing = parser.consume(Token::RightParen)?;
             end = closing.span;
             args
@@ -1155,6 +1159,30 @@ impl Grammar {
             Vec::new()
         };
         Ok(Spanned::from(AnnotationUse { name, args }, hash.span.merge(end)))
+    }
+
+    /// The arguments of `#deny(...)`: comma-separated lint names, which are
+    /// dashed (`implicit-copy`) and so not expressions. Each comes back as a
+    /// single identifier literal holding the dashed name.
+    fn lint_names(parser: &mut Parser) -> Result<Vec<Spanned<Expression>>, Spanned<ParseError>> {
+        let mut out = Vec::new();
+        parser.skip_newlines();
+        while !parser.check(&Token::RightParen) && !parser.check(&Token::EOF) {
+            let first = parser.identifier()?;
+            let mut name = match &first.item { Token::Identifier(s) => s.clone(), _ => unreachable!() };
+            let mut span = first.span;
+            while parser.check(&Token::Minus) {
+                parser.advance()?;
+                let part = parser.identifier()?;
+                name.push('-');
+                match &part.item { Token::Identifier(s) => name.push_str(s), _ => unreachable!() };
+                span = span.merge(part.span);
+            }
+            out.push(Spanned::from(Expression::Literal(LiteralExpr { token: Token::Identifier(name) }), span));
+            parser.skip_newlines();
+            if parser.check(&Token::Comma) { parser.advance()?; parser.skip_newlines(); } else { break; }
+        }
+        Ok(out)
     }
 
     /// A run of `#ann` annotations, each on its own line, forward-attaching

@@ -1154,9 +1154,19 @@ That is the dynamic ownership bookkeeping this design exists to avoid. Panics ar
    - **Side fix.** `frog build` skipped `insert_aborts` and the conventions pass, so a native build
      of a `?` over an `Abort` value called a placeholder, and every call was compiled as consuming.
      `build` and `check --copies` now share `lower_for_object` in `main.rs`.
-   - **Not done:** `#deny(implicit-copy)` per function or module (annotations exist only on `data`
-     fields today, so this needs parser support for function-level annotations), the `copy(x)`
-     silencing builtin (nothing to silence until a lint can be denied), and a REPL setting.
+   - **`#deny(implicit-copy)` and `copy(x)` (2026-11-12).** `#deny(implicit-copy)` on a statement
+     (a `func` declaration, or any other decorated statement) makes every `CopySite` whose keeper
+     expression lies inside that statement's span an error, with the report's file:line:col and type. It is
+     built in (no `annotation deny` declaration; `#deny(...)` takes dashed lint names, parsed by
+     `Grammar::lint_names`, and `implicit-copy` is the only one). Typeck records the spans
+     (`take_deny_copy_spans`); codegen matches them in `own_vals` (`set_deny_copy_spans` /
+     `take_denied_copies`, thread-local like the copy log, so it is on in every pipeline): `check --copies`
+     and `build` exit 1, and `FrogState::eval` rejects the entry. A denied JIT entry has already defined
+     its functions, so its entry id is spent, not reused. `copy(x)` is a builtin `T -> T` (a `Linear`
+     value is rejected), a borrower of its argument, and not logged. Spans carry no file, so a denied
+     span could match a site from an imported module at the same line/col (module-level deny is not done
+     for that reason).
+   - **Not done:** module-level `#deny` and a REPL setting for the report.
    - **Tests.** `tests/test_copy_lint.rs` (6), one AOT test in `test_build_cli.rs`. `cargo test
      --workspace`: 1,296 passed, plain and under `FROG_LEAK_CHECK=1`. Clippy: 18, none new.
 7. **The `with` protocol, second-class handles, the cleanup stack and the resource table.** Then

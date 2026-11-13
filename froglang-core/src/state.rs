@@ -315,6 +315,7 @@ impl FrogState {
         let ast = Spanned::from(Expression::Block(stmts), span);
 
         let cp = self.tc.checkpoint();
+        let _ = self.tc.take_deny_copy_spans();
         let mut typed = match self.tc.check_and_lower_entry(ast) {
             Ok(t) => t,
             Err(e) => {
@@ -363,6 +364,7 @@ impl FrogState {
         // must roll that back too, same reasoning as `func_ids_snap`.
         let source_map_snap = self.codegen.checkpoint_source_map();
         let entry_count = self.entry_count;
+        crate::codegen::set_deny_copy_spans(self.tc.take_deny_copy_spans());
         let compile_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.codegen.compile_entry(
                 typed,
@@ -384,6 +386,22 @@ impl FrogState {
                 return Err(FrogError::Codegen(panic_message(&*panic_payload)));
             }
         };
+        // `#deny(implicit-copy)`: a copy inside a denied span rejects the
+        // entry. Its functions are already defined in the JIT module, so the
+        // entry id (which names them) is spent rather than reused, and the
+        // source map keeps their entries; nothing can reach them.
+        let denied = crate::codegen::take_denied_copies();
+        if !denied.is_empty() {
+            self.codegen.restore_func_ids(func_ids_snap);
+            self.entry_sources.push(EntrySource { filename: filename.clone(), source: src.to_string() });
+            self.entry_count += 1;
+            self.tc.restore(cp);
+            let rendered: Vec<String> = denied.iter().map(|site| {
+                let msg = format!("implicit-copy denied: deep copy of a `{}` value (use `copy(..)` to make it explicit)", site.ty);
+                crate::diagnostics::render_span(&filename, src, site.span, &msg)
+            }).collect();
+            return Err(FrogError::Type(rendered.join("\n")));
+        }
         // `entry_sources[entry_count]` now lines up with every
         // `FnSourceInfo::entry_id == entry_count` this call just pushed —
         // both are keyed by the same `entry_count` captured above.
@@ -457,7 +475,7 @@ impl Drop for FrogState {
 /// of these would silently never be called, since the special case wins
 /// before the generic `func_ids` lookup ever runs. Rejected at `build()`
 /// with a clear error instead.
-const RESERVED_NAMES: &[&str] = &["print", "push", "len", "get", "keys", "values", "remove", "panic", "panic!builtin", "heap_dump", "repr", "read", "json"];
+const RESERVED_NAMES: &[&str] = &["print", "push", "len", "get", "keys", "values", "remove", "panic", "panic!builtin", "heap_dump", "repr", "read", "json", "copy"];
 
 /// Builds a `FrogState` with host (Rust) functions registered before the
 /// JIT module exists — required because `JITBuilder::symbol` only accepts

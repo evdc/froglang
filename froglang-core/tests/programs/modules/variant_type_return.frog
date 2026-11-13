@@ -1,0 +1,14 @@
+import "./variant_lib.frog" as lib
+
+// A qualified variant named as a return type and in a union member.
+func circle_or_zero(s: lib.Shape): lib.Circle | Int = match s {
+    is lib.Circle then s
+    is lib.Square then 0
+}
+
+// The Circle arm is taken (30), not the Int arm (0).
+let kept: lib.Circle | Int = circle_or_zero(lib.Circle(r=3))
+match kept {
+    is lib.Circle then 30
+    is Int then 0
+}

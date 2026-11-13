@@ -214,6 +214,25 @@ thread_local! {
     static COPY_LOG: std::cell::RefCell<Option<Vec<CopySite>>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// Spans under `#deny(implicit-copy)` for the compile in progress, and the
+    /// implicit copies found inside them. A copy site is denied when the
+    /// expression that kept the value lies within one of the spans.
+    static DENY_COPY: std::cell::RefCell<(Vec<Span>, Vec<CopySite>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Set the `#deny(implicit-copy)` spans (`TypeChecker::take_deny_copy_spans`)
+/// the next compile on this thread checks, and clear earlier findings.
+pub fn set_deny_copy_spans(spans: Vec<Span>) {
+    DENY_COPY.with(|d| *d.borrow_mut() = (spans, Vec::new()));
+}
+
+/// The implicit copies the last compile made inside a denied span, in compile
+/// order. Also clears the spans.
+pub fn take_denied_copies() -> Vec<CopySite> {
+    DENY_COPY.with(|d| std::mem::take(&mut *d.borrow_mut()).1)
+}
+
 /// Start collecting `CopySite`s on this thread. Pair with `take_copy_log`.
 pub fn start_copy_log() {
     COPY_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
@@ -1067,6 +1086,14 @@ fn own_vals(bcx: &mut FunctionBuilder, ctx: &mut Ctx, ty: &Type, vals: Vec<Value
                 COPY_LOG.with(|l| {
                     if let Some(log) = l.borrow_mut().as_mut() {
                         log.push(CopySite { span: ctx.cur_span, ty: ty.clone() });
+                    }
+                });
+                DENY_COPY.with(|d| {
+                    let mut d = d.borrow_mut();
+                    let sp = ctx.cur_span;
+                    if d.0.iter().any(|w| (w.start.line, w.start.col) <= (sp.start.line, sp.start.col)
+                                        && (sp.end.line, sp.end.col) <= (w.end.line, w.end.col)) {
+                        d.1.push(CopySite { span: sp, ty: ty.clone() });
                     }
                 });
             }
@@ -3665,6 +3692,16 @@ fn compile_conditional_inner(
     }
 }
 
+/// The result type a builtin's synthesized callable carries
+/// (`Type::Function { result, .. }`), for builtins whose result type depends
+/// on their receiver (`replace`, `__list_take`, `__dict_remove_entry`).
+fn callable_result(callable: &Spanned<TypedExpr>) -> Type {
+    match &callable.item.ty {
+        Type::Function { result, .. } => (**result).clone(),
+        other => unreachable!("builtin callable typed {:?}, not a function", other),
+    }
+}
+
 fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionBuilder, vars: &mut Vars, ctx: &mut Ctx) -> Vec<Value> {
     let func_name = match &callable.item.kind {
         TypedExprKind::Var(name) => name.clone(),
@@ -3689,21 +3726,76 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
         return vec![bcx.ins().iconst(types::I64, 0)];
     }
 
-    // `__dict_remove_entry(mut d, k)` — the mutating half of `.remove`
-    // (`typeck::finish_remove`, never spelled in source); the value it
-    // returns has already been read out by the caller's synthesized
-    // desugaring before this runs.
+    // `__dict_remove_entry(mut d, k)` — `.remove` on a `Dict`
+    // (`typeck::finish_remove`, never spelled in source; `k` is known to be
+    // present). The value moves out: its leaves are read, the entry's value
+    // slots are cleared so `frog_dict_remove` releases only the key, and the
+    // leaves are returned as this call's own temporaries. No copy, no drop,
+    // which is what lets a `Linear` value leave a `Dict`.
     if func_name == "__dict_remove_entry" {
         let (Arg::Mut(place), Some(k_arg)) = (&args[0], args[1].value()) else {
             unreachable!("typeck's `finish_remove` builds this call's receiver as `Arg::Mut`")
         };
+        let val_ty = callable_result(callable);
         let dict_val = emit_mutable_container(place, &Type::dict(Type::Int, Type::Int), bcx, vars, ctx);
         let key_val = compile_expr(k_arg, bcx, vars, ctx);
         let key_wire = to_i64_repr(bcx, &k_arg.item.ty, key_val);
+        let entry = emit_dict_find_or_abort(bcx, ctx, dict_val, key_wire);
+        let kstride = dict_kstride(&k_arg.item.ty, ctx);
+        let leafs = struct_fields(&val_ty, ctx.structs);
+        let mut out = Vec::with_capacity(leafs.len());
+        let zero = bcx.ins().iconst(types::I64, 0);
+        for (i, (_, lty)) in leafs.iter().enumerate() {
+            let raw = emit_slot_load(bcx, ctx, dict_val, entry, kstride + i, true);
+            emit_slot_store(bcx, ctx, dict_val, entry, kstride + i, zero, true);
+            out.push(from_i64_repr(bcx, lty, raw));
+        }
         let remove_id = ctx.func_ids["frog_dict_remove"];
         let callee = ctx.module.declare_func_in_func(remove_id, bcx.func);
         bcx.ins().call(callee, &[dict_val, key_wire]);
-        return vec![bcx.ins().iconst(types::I64, 0)];
+        return out;
+    }
+
+    // `__list_take(mut xs, i)` — the move-out half of `pop`/`remove` on a
+    // `List` (`typeck::list_moves`, `i` already bounds-checked there). Reads
+    // element `i`'s leaves, then closes the gap without dropping them: they
+    // are this call's temporaries now, so no copy is made and nothing is
+    // dropped, which is what lets a `Linear` element leave a `List`.
+    if func_name == "__list_take" {
+        let (Arg::Mut(place), Some(i_arg)) = (&args[0], args[1].value()) else {
+            unreachable!("typeck builds `__list_take`'s receiver as `Arg::Mut`")
+        };
+        let elem_ty = callable_result(callable);
+        let list_val = emit_mutable_container(place, &Type::list(Type::Int), bcx, vars, ctx);
+        let idx_val = compile_expr(i_arg, bcx, vars, ctx);
+        let leafs = struct_fields(&elem_ty, ctx.structs);
+        let out: Vec<Value> = leafs.iter().enumerate().map(|(i, (_, lty))| {
+            let raw = emit_slot_load(bcx, ctx, list_val, idx_val, i, false);
+            from_i64_repr(bcx, lty, raw)
+        }).collect();
+        let remove_id = ctx.func_ids["frog_list_remove_at"];
+        let callee = ctx.module.declare_func_in_func(remove_id, bcx.func);
+        bcx.ins().call(callee, &[list_val, idx_val]);
+        return out;
+    }
+
+    // `replace(mut place, v)` — store `v` into the place and hand back what
+    // was there. The old leaves are read as a view and returned as this
+    // call's temporaries, the new ones are kept by the place, so nothing is
+    // copied or dropped: an exchange, the one way to move a value out of a
+    // place that must stay filled. A `Dict` place is known to exist
+    // (typeck guards it with `k in d`), so resolving it inserts nothing.
+    if func_name == "replace" {
+        let (Arg::Mut(place), Some(v_arg)) = (&args[0], args[1].value()) else {
+            unreachable!("typeck builds `replace`'s receiver as `Arg::Mut`")
+        };
+        let ty = callable_result(callable);
+        let pref = emit_place_ref(place, bcx, vars, ctx);
+        let vals = compile_expr_multi(v_arg, bcx, vars, ctx);
+        let vals = keep_vals(bcx, ctx, &ty, vals);
+        let old = place_load(&pref, &ty, bcx, vars, ctx);
+        place_store(&pref, &ty, &vals, bcx, vars, ctx);
+        return old;
     }
 
     // Everything below reads arguments as values. `print` and the host/user
@@ -3799,6 +3891,20 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
         let callee = ctx.module.declare_func_in_func(func_id, bcx.func);
         let call = bcx.ins().call(callee, &[arg_val]);
         return vec![bcx.inst_results(call)[0]];
+    }
+
+    // `copy(x)` — an explicit deep copy (see typeck's `finish_copy`). It reads
+    // `x` and owns the result, exactly as a consumer that keeps a value does,
+    // but is not logged as an implicit copy.
+    if func_name == "copy" {
+        let arg = arg_exprs[0];
+        let vals = compile_expr_multi_transient(arg, bcx, vars, ctx);
+        // The call's result registers itself as a temporary, like any call's,
+        // so the clones are returned unregistered.
+        let leafs = struct_fields(&arg.item.ty, ctx.structs);
+        return vals.into_iter().zip(leafs.iter())
+            .map(|(v, (_, lty))| if is_heap_ty(lty) { emit_clone_word(bcx, ctx, v) } else { v })
+            .collect();
     }
 
     // `to_list(range)` — the explicit `Range<T> -> List<T>` materialization
@@ -5114,6 +5220,7 @@ impl Codegen<JITModule> {
         builder.symbol("frog_list_set",    ffi::frog_list_set    as *const u8);
         builder.symbol("frog_list_push",   ffi::frog_list_push   as *const u8);
         builder.symbol("frog_list_slice",  ffi::frog_list_slice  as *const u8);
+        builder.symbol("frog_list_remove_at", ffi::frog_list_remove_at as *const u8);
         builder.symbol("frog_range",       ffi::frog_range       as *const u8);
         builder.symbol("frog_alloc_dict",     dict::frog_alloc_dict     as *const u8);
         builder.symbol("frog_dict_len",       dict::frog_dict_len       as *const u8);
@@ -5283,6 +5390,7 @@ fn declare_runtime_imports(
     declare_rt(module, &mut func_ids, "frog_list_set",   "frog_list_set",   &[I64, I64, I64, I64], None);
     declare_rt(module, &mut func_ids, "frog_list_push",  "frog_list_push",  &[I64, I64],      Some(I64));
     declare_rt(module, &mut func_ids, "frog_list_slice", "frog_list_slice", &[I64, I64, I64], Some(I64));
+    declare_rt(module, &mut func_ids, "frog_list_remove_at", "frog_list_remove_at", &[I64, I64], None);
     declare_rt(module, &mut func_ids, "frog_range",      "frog_range",      &[I64, I64],      Some(I64));
     declare_rt(module, &mut func_ids, "frog_alloc_dict",       "frog_alloc_dict",       &[I64, I64, I64, I64, I64], Some(I64));
     declare_rt(module, &mut func_ids, "frog_dict_len",         "frog_dict_len",         &[I64],                     Some(I64));

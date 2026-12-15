@@ -20,6 +20,9 @@
 //!     `provides Num { ... }` body gives it `+ - * /` and unary `-`, each
 //!     desugared to a call of the matching member; primitives keep their
 //!     intrinsic paths.
+//!   * User `Show` and `Error.message` (TRAITS.md Stage 6): a `show` body is
+//!     how `print` and interpolation display a type (never `repr`, which
+//!     stays canonical); `message` defaults to that display form.
 
 mod common;
 use common::run;
@@ -470,7 +473,9 @@ fn truthy_stays_internal_and_says_why() {
 
 #[test]
 fn a_builtin_trait_can_be_granted_but_not_given_a_body() {
-    let src = "data E(m: Str) provides Error { func f(e: E): Int = 1 }\n1";
+    // `Eq` has no members (`Num`/`Show`/`Error` do — see the Stage 6
+    // tests below), so any body for it is rejected with the reason.
+    let src = "data E(m: Str) provides Eq { func f(e: E): Int = 1 }\n1";
     assert!(
         type_error(src).contains("can be granted but not implemented with a body"),
         "unexpected: {}", type_error(src)
@@ -845,4 +850,105 @@ fn a_num_member_must_match_the_trait_signature() {
 fn a_declared_type_without_a_num_body_still_has_no_operators() {
     let err = type_error("data V(x: Int)\nV(x = 1) + V(x = 2)");
     assert!(err.contains("requires Num"), "{err}");
+}
+
+// ── User Show and Error.message (TRAITS.md Stage 6) ──────────────────────
+
+const POINT: &str = "data P(x: Int, y: Int) provides Show { func show(p: P): Str = \"<${p.x},${p.y}>\" }
+data Q(p: P, name: Str)
+let p = P(x = 1, y = 2)
+";
+
+#[test]
+fn a_user_show_is_how_print_and_interpolation_display_a_type() {
+    let src = format!("{POINT}
+print(p)
+print(\"p is ${{p}}\")
+print([p, p])
+print(Q(p = p, name = \"q\"))
+");
+    assert_eq!(run(&src), "<1,2>\np is <1,2>\n[<1,2>, <1,2>]\nQ(p=<1,2>, name=\"q\")\n");
+}
+
+/// `repr` is canonical notation: it never calls a user `show`, so
+/// `read(repr(x)) == x` still holds (`plans/DATA.md`).
+#[test]
+fn repr_ignores_a_user_show_and_the_law_holds() {
+    let src = format!("{POINT}
+print(repr(p))
+print(repr(Q(p = p, name = \"q\")))
+let r: P | ReadError = read(repr(p))
+print(r == p)
+");
+    assert_eq!(run(&src), "P(x=1, y=2)\nQ(p=P(x=1, y=2), name=\"q\")\ntrue\n");
+}
+
+#[test]
+fn show_is_callable_as_a_member_with_or_without_a_body() {
+    let src = format!("{POINT}
+print(p.show())
+print(Show.show(p))
+print(Q(p = p, name = \"n\").show())
+func f<T: Show>(t: T): Str = t.show()
+print(f(p))
+print(f(3))
+print(f(\"s\"))
+");
+    assert_eq!(run(&src), "<1,2>\n<1,2>\nQ(p=<1,2>, name=\"n\")\n<1,2>\n3\ns\n");
+}
+
+#[test]
+fn a_free_function_named_show_still_wins_over_the_builtin() {
+    let src = "data R(n: Int)\nfunc show(r: R): Str = \"free\"\nprint(R(n = 1).show())";
+    assert_eq!(run(src), "free\n");
+}
+
+#[test]
+fn a_show_member_must_return_str() {
+    let err = type_error("data P(x: Int) provides Show { func show(p: P): Int = 1 }\n1");
+    assert!(err.contains("member 'show' returns Int, but the trait says Str"), "{err}");
+}
+
+#[test]
+fn show_cannot_be_given_a_body_for_a_primitive() {
+    let err = type_error("provides Show for Int { func show(i: Int): Str = \"i\" }\n1");
+    assert!(err.contains("'Show' is built into Int"), "{err}");
+}
+
+#[test]
+fn error_message_uses_the_body_or_falls_back_to_display() {
+    let src = r#"
+data E(code: Int) provides Error { func message(e: E): Str = "E failed with ${e.code}" }
+data F(why: Str) provides Error
+data G(n: Int) provides Show, Error { func show(g: G): Str = "G#${g.n}" }
+func f(n: Int): Int | E | F | G = {
+  if n == 0 then return E(code = 7)
+  if n == 1 then return F(why = "nope")
+  if n == 2 then return G(n = 2)
+  n
+}
+for i in [0, 1, 2] do {
+  let r = f(i)
+  let m = r catch e -> e.message()
+  if m is Str then print(m) else none
+}
+print(E(code = 1).message())
+print(Error.message(F(why = "x")))
+func describe<T: Error>(t: T): Str = t.message()
+print(describe(E(code = 2)))
+print(describe(F(why = "y")))
+let ie = [1].get(5)
+let im = ie catch x -> x.message()
+if im is Str then print(im) else none
+"#;
+    assert_eq!(run(src),
+        "E failed with 7\nF(why=\"nope\")\nG#2\nE failed with 1\nF(why=\"x\")\nE failed with 2\nF(why=\"y\")\nIndexError(index=5, len=1)\n");
+}
+
+#[test]
+fn message_is_only_for_error_types() {
+    let err = type_error("data R(n: Int)\nR(n = 1).message()");
+    assert!(!err.is_empty());
+    let err = type_error("data E(n: Int) provides Error { func message(e: E): Int = 1 }\n1");
+    assert!(err.contains("member 'message' returns Int, but the trait says Str"), "{err}");
 }

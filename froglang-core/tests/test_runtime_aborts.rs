@@ -88,6 +88,28 @@ print(x)
     );
 }
 
+/// The abort names the error: its own `Error.message` if its type has one,
+/// else its display form.
+#[test]
+fn unwrap_abort_reports_the_error_message() {
+    assert_aborts_with(
+        r#"
+data E(code: Int) provides Error { func message(e: E): Str = "code ${e.code}" }
+func f(): Int | E = E(code = 7)
+print(f()!)
+"#,
+        "unwrapped an error value with '!': code 7",
+    );
+    assert_aborts_with(
+        r#"
+data E(msg: Str) provides Error
+func f(): Int | E = E(msg = "nope")
+print(f()!)
+"#,
+        "unwrapped an error value with '!': E(msg=\"nope\")",
+    );
+}
+
 #[test]
 fn list_index_out_of_bounds_aborts_cleanly() {
     assert_aborts_with("let xs = [1]\nprint(xs[5])", "out of bounds");

@@ -1,3 +1,50 @@
+## Current status — 2026-12-14
+
+**Where things are.** Active work is on the `nogc` branch, which is strictly ahead of `main`
+(merge is a fast-forward). `plans/NOGC.md` steps 0-6 are done: the GC is deleted, and memory is
+unique ownership with inferred borrow/consume conventions and statically placed drops, checked by
+a leak oracle (`FROG_LEAK_CHECK=1`, which replaced `FROG_GC_STRESS`). On top of that, `with Arena`,
+`Pool<T>`/`Id<T>`, the `Abort` trait and `?`, full `Linear` checking (containment, `match`
+consumption, moving out of containers via `pop`/`remove`/`replace`), `frog check --copies`,
+`#deny(implicit-copy)` and `copy()` all ship. Everything dated before 2026-11 below predates this:
+mentions of GC stress, stack maps and copy-on-write are history.
+
+**Fixed 2026-12-14: the build was broken on x86_64 Linux** (it was only ever exercised on
+macOS/aarch64). `froglang-macros/cargo.toml` was committed lowercase, so cargo could not load the
+workspace on a case-sensitive filesystem. Separately, 8 tests failed in Cranelift with "Too many
+return values to fit in registers": a flattened struct/union return plus `mut` copy-outs fits
+aarch64's 8 return registers but not x86_64's 2. Both ISAs (JIT and AOT) now set
+`enable_multi_ret_implicit_sret`; only froglang-to-froglang calls return more than one value, so
+the non-C-ABI return area is safe (`codegen/mod.rs`, regression test in `test_build_cli.rs`). The
+`Dockerfile` also pinned Rust 1.82, below Cranelift 0.135's 1.95 minimum. CI (`.github/workflows/ci.yml`) now runs the suite, plain and leak-checked, on x86_64 Linux.
+
+### Next priorities, in order
+
+1. **Merge `nogc` into `main`.**
+2. **NOGC step 7**: the `with` protocol, second-class handles, the cleanup stack, the resource
+   table and panic-time aborts (`plans/NOGC.md` §3, §6 step 7). This is the base for
+   `plans/CONCURRENCY.md` stage 2 onward, which no longer needs stage 1's unwinder.
+   Gaps left by steps 5-6 to close alongside it:
+   - a plain struct with two or more `Linear` fields cannot be consumed by user code;
+   - a `Pool` of `Linear` values cannot be emptied (`remove` does not return the value);
+   - no derived `abort` for unions; a `Linear` value can be taken apart from any module;
+   - module-level `#deny` and a REPL setting for the copy report;
+   - `Id<T>` cannot key a `Dict` (needs multi-word keys in the Dict FFI).
+3. **Near-term usability** (all five re-verified open on 2026-12-14; details under "Near-term"):
+   `frog check` diagnostics, the line-joining rule, operators as trait members, user `Show` /
+   `Error.message`, impls for generic types.
+4. **Then choose: concurrency or self-hosting.** Concurrency is fully designed and now has its
+   memory foundation. Self-hosting got cheaper: `plans/SELFHOST.md` G6 (GC roots for emitted C, the
+   former crux) no longer exists. Its first steps, G1 `args()` and G2 `exec()`, are small and
+   still unbuilt.
+5. **NOGC open questions** worth settling as data comes in: Q1 (`Str`-only refcounting if timing
+   shows extraction copies matter), Q5 (user-definable projections), Q8 (host-passed arenas),
+   Q9 (user `abort` bodies on panic).
+
+---
+
+## History (2026-09-01 to 2026-09-16)
+
 Consolidated 2026-09-01 from a full audit of `plans/*.md`, README's "Up Next", and this file's
 own prior contents against the actual code/tests. Several previously-listed "not started" items
 turned out to be shipped and undocumented; a few "done" claims turned out stale; one previously
@@ -189,20 +236,25 @@ removed rather than struck through — check `plans/*.md` git history if you wan
   **done** (`plans/AOT.md`). `frog build prog.frog -o prog` emits a relocatable object from a
   `Codegen<ObjectModule>` (the same `Codegen` the JIT drives, now generic over `Module`) and links
   it against `libfroglang_core.a` with `cc`. String literals are relocated data objects (not baked
-  pointers), GC stack maps are serialized and registered at load time (`FROG_GC_STRESS`-verified),
+  pointers), GC stack maps are serialized and registered at load time (`FROG_GC_STRESS`-verified;
+  both retired with the GC in 2026-11, `plans/AOT.md`),
   and a generated `main` runs the program for side effects via `frog_rt_main`, discarding the final
   value. Host functions link and run against an AOT `FrogCtx`. Whole-corpus JIT/AOT differential is
   green; the JIT path is behaviorally unchanged.
-- Struct/union marshalling, `mut` parameters, and generic host functions in the embedding API —
-  all still open (`plans/EMBEDDING.md`'s own deferred list, still accurate).
+- Embedding API: struct and inline-union marshalling shipped 2026-09-10. Still open: boxed or
+  wider nominal unions, `mut` parameters, generic host functions, and reading a struct/union out
+  through `FrogValue` (`plans/EMBEDDING.md`, "What's deferred").
+- **Superseded by `plans/SELFHOST.md`** (2026-09-16), which names the real gates: G1/G2
+  (`args`, `exec`), then the emit-C backend. G6 there is moot since the GC removal.
 
 ### Perf backlog (deduplicated from this file + `RUNTIME.md`)
 
 - Unbox variants *with* payloads — flatten into tag-plus-fields slots like structs already are,
   boxing only self-referential enums (`Tree`). `orders.frog` still allocates one `FrogVariant` per
   enum value.
-- Elide the COW mark when passing a list to a non-`mut` parameter — the last quadratic cliff in
-  MVS (`MUTABILITY.md` Stage 7, "Sharp corners").
+- ~~Elide the COW mark when passing a list to a non-`mut` parameter~~ — **moot**: COW is gone
+  (`plans/NOGC.md`). A borrowed parameter is not copied at all; `frog check --copies` reports the
+  copies that remain.
 - Small-leaf-function inlining — ~20% on `orders.frog` from hand-inlining two call sites.
 - ~~Top-level `let` bindings aren't capturable from functions~~ — **fixed 2026-09-06** by the
   first-class-functions work above: a free name in a function body becomes a by-value parameter,
@@ -213,8 +265,8 @@ removed rather than struck through — check `plans/*.md` git history if you wan
   (`__frog_shim_starts_with` is 14% of `benches/words.frog`); a `&str`-based ABI would remove it.
 - `RUNTIME.md`'s open item: list-stride overhead is 7.5ns/elem vs. Rust's 2.6ns, unexplained —
   nobody has profiled why since the doc was written.
-- **Rejected, keep rejected** (already measured, `RUNTIME.md`): eliding copy-on-write barriers
-  entirely. Worth 0% on orders/life/words, ~1-10% on synthetic push/index-assign loops — not
+- **Moot since 2026-11** (COW no longer exists). Previously rejected, already measured
+  (`RUNTIME.md`): eliding copy-on-write barriers entirely. Worth 0% on orders/life/words, ~1-10% on synthetic push/index-assign loops — not
   enough headroom to justify the analysis. Don't revisit without new measurements.
 
 ### `plans/TRAITS.md` — Stage 6/7 + Deferred (still accurate, doc self-audits well)
@@ -230,24 +282,26 @@ removed rather than struck through — check `plans/*.md` git history if you wan
 ### `plans/CONCURRENCY.md` — fully unimplemented, single largest remaining design surface
 
 539 lines of staged design, zero corresponding code (verified: no `spawn`/`Scope`/fiber-switch/
-`defer` anywhere in `froglang-core/src`). Staged plan, in order: **Unwinding** (JIT frame unwind,
+`defer` anywhere in `froglang-core/src`). **Partly rewritten by `plans/NOGC.md`; see the note at
+the top of `CONCURRENCY.md`.** Staged plan as originally written, in order: **Unwinding** (JIT frame unwind,
 `defer`/`with`, panic-as-unwind) → **Fibers** (stack-switch trampoline, pooled stacks, per-task
 shadow-stack registry) → **Scheduler and I/O** (run queue, timers, kqueue, swappable `Io` value,
 deterministic test `Io`) → **Scopes** (`spawn`/`scope`, lexical-nesting-only) → **Supervisors**
 (`Scope` library type, `all`/`collect`/`race`/`n_of`, `Deadline`/`Shield`/`Limit`) → **Regions**
 (region-bound types, contagion, whole-program retention checking) → **Capabilities** (shared with
-`TRAITS.md` Stage 7). Cross-doc TODO neither doc has closed: whether `Scope`/`Task(T)` need
-`Linear` (`plans/TRAITS.md` Part 7 flags it, `CONCURRENCY.md` hasn't picked it up).
+`TRAITS.md` Stage 7). ~~Cross-doc TODO: whether `Scope`/`Task(T)` need `Linear`~~ — settled by NOGC Q7: `Task<T>` is
+dropped, and resources are `Linear` with `Abort`.
 
-### `plans/DATA.md` — data notation/serialization, stages 0/2/3 done, 1 half-done, 4-8 open
+### `plans/DATA.md` — data notation/serialization: stages 0, 2, 3, 5, 6, 8 done; 1 half; 4, 7 open
 
-Stage 4 (`Sink`/`StrBuf`) is unblocked now — `Trait::Linear` (its prerequisite) already exists —
-but still unstarted. Stages 5-8 (repr/read round-trip, field annotations, host exposure, JSON) are
-fully open, design-only. Open question worth resolving before more code depends on it: whether
+(Corrected 2026-12-14: this heading said 4-8 were open, but `repr`/`read`, annotations and JSON
+shipped 2026-09-03 to 09-06.) Stage 4 (`Sink`/`StrBuf`) is unblocked, since `Trait::Linear` (its
+prerequisite) exists, but it is still unstarted. Stage 7 (host exposure) is open. Open question worth resolving before more code depends on it: whether
 closing `project_list_aliasing_gap` (see `~/.claude` memory, or just: does a `List<T>` still alias
 through a `mut` binding once index-assign exists) is a hard prerequisite for the repr/read
 round-trip law, since `MUTABILITY.md` Stage 7/8 (COW, paths-as-places) may have already narrowed
-or closed it without DATA.md's design being updated to reflect that.
+or closed it without DATA.md's design being updated to reflect that. (Now moot: there is no
+aliasing under unique ownership, so a `List<T>` cannot alias through a `mut` binding.)
 
 ### Open design questions worth resolving before more code depends on them
 

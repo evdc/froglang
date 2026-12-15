@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    # x86_64 Linux: case-sensitive paths and only two integer return
+    # registers, both of which a macOS/aarch64-only workflow never exercises.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace --no-fail-fast
+      - name: Test under the leak checker
+        run: cargo test --workspace --no-fail-fast
+        env:
+          FROG_LEAK_CHECK: "1"

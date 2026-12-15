@@ -6,6 +6,16 @@ to be stable, since they are the ones that are expensive to revisit later.
 
 This supersedes the "Effects, Capabilities, Concurrency" section of `DESIGN.md`.
 
+> **Partly rewritten by `plans/NOGC.md` (2026-11).** The GC is gone, so this document's heap model
+> is out of date. NOGC §3 replaces three things here. Stage 1's unwinder gives way to task-scoped
+> cleanup with no landing pads (§3.5). `Task<T>` and Rule B are dropped in favour of supervisor
+> accumulators and deferred-init `let` (Q7). Regions are no longer "a discipline layered over the
+> GC": under value semantics nothing can point into a region, so a region's exit only evacuates its
+> result (§2). That also settles the old open question of whether `Scope`/`Task` need `Linear`:
+> there is no `Task`, and resources are `Linear` with `Abort`. `with Arena` and `Pool<T>` already
+> ship. Read NOGC §3 alongside the stages below. Stage 2 onward is meant to run on NOGC step 7's
+> `with` protocol and cleanup stack.
+
 ## Goals
 
 - Structured concurrency as a language feature, not a library convention: a task cannot

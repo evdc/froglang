@@ -90,6 +90,10 @@ sees the same `FrogCtx`, not a fresh one per call.
 
 ### GC safety
 
+> **Retired (2026-11-06):** there is no collector any more (`plans/NOGC.md` step 3), so a shim no
+> longer has to keep arguments rooted. `FrogValue` still deep-copies out at the boundary. This
+> section is kept for history.
+
 A host shim is precisely a runtime function that takes GC pointers and can collect, so it follows
 the rule `gc.rs` already states for that class of function: *if a runtime function takes a GC
 pointer and can collect, it holds its pointer arguments for its whole body.* Four obligations, all

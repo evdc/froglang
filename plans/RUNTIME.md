@@ -221,6 +221,10 @@ Measured on `benches/orders.frog`: **90 ms → 60 ms** (same result value), from
 
 ## Part 2 — GC roots: Cranelift stack maps
 
+> **Retired (2026-11-06):** the GC was deleted (`plans/NOGC.md` step 3), and with it stack maps,
+> root registration and `FROG_GC_STRESS`. Memory is freed by statically placed drops; the leak
+> checker (`FROG_LEAK_CHECK=1`) is the oracle that replaced GC stress. Kept for history.
+
 ### Why
 
 The shadow stack is a hand-written liveness analysis competing with the one Cranelift already

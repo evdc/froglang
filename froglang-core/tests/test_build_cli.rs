@@ -176,3 +176,38 @@ fn check_rejects_a_linear_leak() { assert_rejects_linear_leak(&["check"]); }
 
 #[test]
 fn check_copies_rejects_a_linear_leak() { assert_rejects_linear_leak(&["check", "--copies"]); }
+
+/// A function whose flattened return (struct leaves plus `mut` copy-out
+/// values) exceeds the target's return registers — x86_64 SysV has two —
+/// returns the excess through Cranelift's implicit return area. Compiled
+/// with `opt_level=speed` here, unlike the JIT's tests of the same shape.
+#[test]
+fn build_returns_more_values_than_return_registers() {
+    let out = assert_aot_matches_jit("wide_return", r#"
+data Stats(n: Int, sum: Int, lo: Int, hi: Int, mean: Float)
+func stats(xs: List<Int>, mut calls: Int): Stats = {
+    calls = calls + 1
+    mut lo = xs[0]
+    mut hi = xs[0]
+    mut sum = 0
+    for x in xs do {
+        sum = sum + x
+        if x < lo then lo = x
+        if x > hi then hi = x
+    }
+    Stats(n=len(xs), sum=sum, lo=lo, hi=hi, mean=0.5)
+}
+func pick(b: Bool): Int | Stats = {
+    mut c = 0
+    if b then stats([1, 2], mut c) else 7
+}
+mut calls = 0
+let s = stats([3, 9, 1, 7], mut calls)
+print("${s.n} ${s.sum} ${s.lo} ${s.hi} ${s.mean} ${calls}")
+match pick(true) {
+    is Int(n) then print(n)
+    is Stats(t) then print(t.hi)
+}
+"#);
+    assert_eq!(out, "4 20 1 9 0.5 1\n2\n");
+}

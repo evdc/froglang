@@ -5180,6 +5180,15 @@ impl Codegen<JITModule> {
     pub fn new_with_hosts(hosts: &[crate::host::HostFn]) -> Result<Self, String> {
         let mut flag_builder = settings::builder();
         flag_builder.set("is_pic", "false").expect("is_pic setting");
+        // A struct/union return (plus `mut` copy-out values) flattens into
+        // one return value per leaf (`make_sig`), which can exceed the
+        // target's return registers: aarch64 has 8, x86_64 SysV only 2.
+        // Let Cranelift spill the excess through an implicit return-area
+        // pointer. Its layout is not the platform C ABI, which is fine: only
+        // froglang-to-froglang calls return more than one value, both sides
+        // built by this same ISA; host shims and entry points return at most
+        // one value and are unaffected.
+        flag_builder.set("enable_multi_ret_implicit_sret", "true").expect("enable_multi_ret_implicit_sret setting");
         // `opt_level` is deliberately left at Cranelift's default of
         // `none`. Measured at `speed` on 2026-08-29: orders 55.8 -> 56.1ms,
         // fib(32) 22.7 -> 23.5ms, both regressions — the extra compile time
@@ -5518,6 +5527,15 @@ impl Codegen<ObjectModule> {
     pub fn new_object(hosts: &[crate::host::HostFn]) -> Result<Self, String> {
         let mut flag_builder = settings::builder();
         flag_builder.set("is_pic", "true").expect("is_pic setting");
+        // A struct/union return (plus `mut` copy-out values) flattens into
+        // one return value per leaf (`make_sig`), which can exceed the
+        // target's return registers: aarch64 has 8, x86_64 SysV only 2.
+        // Let Cranelift spill the excess through an implicit return-area
+        // pointer. Its layout is not the platform C ABI, which is fine: only
+        // froglang-to-froglang calls return more than one value, both sides
+        // built by this same ISA; host shims and entry points return at most
+        // one value and are unaffected.
+        flag_builder.set("enable_multi_ret_implicit_sret", "true").expect("enable_multi_ret_implicit_sret setting");
         // Unlike the JIT (`new_with_hosts`, kept at `none` because its compile
         // time is on every run's critical path), AOT pays compilation once at
         // build time, so the GVN/LICM the optimizer buys is free at run time —

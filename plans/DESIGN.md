@@ -3,7 +3,9 @@
 A language designed for LLM-assisted coding, while still being palatable to humans.
 Design goals and decisions:
 - Compiled, statically typed. Aim for fast compilation for quick iteration. Use Cranelift for backend
-- Uses a runtime with a GC (like Go). Aim for "good enough" runtime performance, not maxxing
+- ~~Uses a runtime with a GC (like Go).~~ No GC: single ownership under value semantics, with
+  inferred borrow/consume conventions and statically placed drops (`plans/NOGC.md`, 2026-11).
+  Aim for "good enough" runtime performance, not maxxing
 - Slightly higher-level / more convenience / QoL features than Go; "say what you mean" without verbosity obscuring intent and polluting the context window
 - Imperative and pragmatic, not pure-functional and theoretical; but still features local type inference (annotations required at function boundaries)
 - Verification features (a limited form of range/refinement types, pre/post-conditions on functions checked at runtime) to ensure trustworthiness of generated code. (Integrating anything approaching an SMT-solver is explicitly a non-goal)

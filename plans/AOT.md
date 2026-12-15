@@ -5,6 +5,13 @@ Status: **DONE** (2026-09-16). `frog build prog.frog -o prog` emits a native exe
 verified by a whole-corpus JIT/AOT differential, including under `FROG_GC_STRESS=1`; the JIT path is
 behaviorally unchanged. This plan is the how, kept as the record of each gap and how it closed.
 
+> **Since then (2026-11-06):** the GC is gone (`plans/NOGC.md` step 3). G4's stack-map registry,
+> `frog_register_stackmaps` and `FROG_GC_STRESS` were deleted with it; the leak checker
+> (`FROG_LEAK_CHECK=1`) is the oracle now. The whole-corpus differential described below was a
+> manual run; the automated JIT-vs-AOT comparison is `tests/test_build_cli.rs`. Everything below that mentions GC roots
+> or stack maps is history. `frog build` and `frog check --copies` share `lower_for_object`
+> (`main.rs`), so the AOT path runs the same post-typecheck passes as the JIT.
+
 ## Goal
 
 `frog build prog.frog -o prog` produces a standalone native executable that runs the program

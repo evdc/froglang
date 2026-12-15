@@ -15,7 +15,8 @@ against `libfroglang_core.a`. Self-hosting is reached when `froggc` can compile 
 a working executable, and doing so twice in a row produces the same compiler (the standard
 three-stage bootstrap fixpoint, below).
 
-**What stays in Rust:** the runtime — GC, string arena, `List`/`Dict`, the `read`/`json`/`str`/`fs`
+**What stays in Rust:** the runtime — the allocator and arenas (the GC, named here originally, was
+deleted in `plans/NOGC.md`), string arena, `List`/`Dict`, the `read`/`json`/`str`/`fs`
 host functions, `frog_rt_main`. This is not a concession; it is what self-hosting means everywhere.
 A self-hosted compiler compiles itself; the runtime is a library it links, exactly as GHC links its
 RTS and rustc links `std`. Rewriting the runtime in froglang is a separate, later, much larger
@@ -228,7 +229,9 @@ behave correctly. Reaching a `froggc-2 == froggc-3` fixpoint is the definition o
 ## Suggested order
 
 1. **G1, G2** (args, exec) — unblock writing any compiler-as-a-program. Small.
-2. **G6 spike** — hand-written C for one GC-stressed program. De-risks everything.
+2. ~~**G6 spike**~~ — moot, no GC (`plans/NOGC.md`). Its replacement risk is smaller: the C
+   emitter must transcribe ownership codegen's drops and deep copies faithfully, with
+   `FROG_LEAK_CHECK=1` over the G9 differential as the oracle.
 3. **Front-end in frog** (lexer → parser → type-checker), in parallel — no new capabilities needed.
 4. **G3, G4** (bit ops, `ord`/`chr`) as the front-end demands them.
 5. **G5, G7, G8** (header, emitter, link) + **G9** differential, growing the compiler subset.

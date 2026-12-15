@@ -1,4 +1,5 @@
-FROM rust:1.82 AS builder
+# Cranelift 0.135 requires Rust >= 1.95; bookworm matches the runtime stage's glibc.
+FROM rust:1.100-bookworm AS builder
 WORKDIR /app
 COPY . .
 RUN cargo build --release -p froglang-core -p playground-server

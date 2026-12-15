@@ -1,7 +1,11 @@
 # No GC: ownership, regions, and one tree of scopes
 
-Status: **brainstorm** (2026-11-05, branch `nogc`). Nothing here is implemented, and the proposal
-is expected to change. It touches `MUTABILITY.md` (stage 7 COW is retired), `RUNTIME.md` Part 2
+Status: **steps 0-6 implemented** (updated 2026-12-14, branch `nogc`). The GC is deleted and
+ownership is the only memory model (step 3); `with Arena` (4), `Pool<T>`/`Id<T>` (5), `Abort` and
+`?`, the `implicit-copy` report, `#deny(implicit-copy)` and `copy()` (6) all ship. Step 7 (the `with`
+protocol, handles, cleanup stack and resource table) is next; see §6 for each step's as-built notes
+and what each left open. Begun 2026-11-05 as a brainstorm; §§1-5 are the design as proposed, kept
+for the reasoning, and §6 says where the build diverged. It touches `MUTABILITY.md` (stage 7 COW is retired), `RUNTIME.md` Part 2
 (stack maps are retired), `CONCURRENCY.md` (Rule B, unwinding and the heap model are rewritten),
 `SELFHOST.md` (G6, the GC-roots crux, disappears), and `TRAITS.md` Part 7 (`Linear`).
 
@@ -574,8 +578,8 @@ That is the dynamic ownership bookkeeping this design exists to avoid. Panics ar
    and list/dict extractions. It is gated by `FROG_COPY_STATS`.
 1. **Convention inference** (borrow/consume) in the frontend, with a `FROG_DUMP_CONVENTIONS`
    dump to check it. It is useful even with the GC, because it removes `mark_shared` calls.
-   **Analysis done, not committed** (`frontend/conventions.rs`, `tests/test_conventions.rs`).
-   Codegen does not use it yet; it only reports the `call-arg-borrow` site under `FROG_COPY_STATS`.
+   **Done** (`27fc918`; `frontend/conventions.rs`, `tests/test_conventions.rs`). Codegen first used
+   it only to report the `call-arg-borrow` site under `FROG_COPY_STATS`; step 2 made it load-bearing.
 2. **Ownership codegen behind a flag:** drops at last use, drop glue from masks, deep copy at
    residual copies, no `shared` bit. Run the whole suite in both modes, with a leak checker
    (allocation count at exit is zero) as the oracle that replaces `FROG_GC_STRESS`.
@@ -1017,7 +1021,7 @@ That is the dynamic ownership bookkeeping this design exists to avoid. Panics ar
        lives to the end of its block rather than to the redeclaration.
 5. **`Pool<T>`/`Id<T>`.**
 
-   **Step 5 status (2026-11-10): implemented, uncommitted; full workspace run pending.**
+   **Step 5 status: done** (`5905f3e`, 2026-11-10; leftovers in ticket 005, `09a22fc`).
    - **Shape.** Three prelude generic structs, installed by `stdlib::install` from
      `frontend/typeck/pool.rs`: `__PoolSlot<T>(gen, next, value)`, `Id<T>(index, gen)` and
      `Pool<T>(slots, head)`. The free list is threaded through `slots` (`head` and each slot's
@@ -1040,16 +1044,15 @@ That is the dynamic ownership bookkeeping this design exists to avoid. Panics ar
      writes through ids, cycles via `List<Id<Node>>`, mut parameters, reuse with a bumped
      generation, LIFO free list, stale-id panics, heap-value leaks under the oracle, typing
      errors, and arenas.
-   - **Not yet verified.** `cargo test --workspace` and clippy could not run to completion. The
-     disk filled (about 285 MB free, 20 GB in the worktree's `target/`), and linking failed with
-     `ENOSPC` in unrelated test binaries. The `froglang-core` binary and `test_pool` both build and
-     pass, so the regression run is still owed.
+   - **Verified.** The workspace run owed at commit time (the disk had filled) was made by step 6:
+     1,289 and then 1,296 passing, plain and under `FROG_LEAK_CHECK=1`.
 6. **`Abort` and `?`.** This needs no allocator work and can land early, against today's GC
    runtime. It adds the trait, the error-arm desugar in typeck, the `Linear` requires `Abort`
    check, and `linear.rs` treating `?` edges as consuming. Also add the `implicit-copy` lint, which
    is useful with or without the GC as a report of where COW marks happen.
 
-   **Status (2026-11-10): 6a (`Abort` and `?`) and 6b (the `implicit-copy` report) done; the deny annotation and `copy()` are not.**
+   **Status: done** — 6a (`Abort` and `?`) and 6b (the `implicit-copy` report) on 2026-11-10, the
+   deny annotation and `copy()` on 2026-11-12. Module-level `#deny` and a REPL setting are not done.
    - **The trait.** `Abort` is an ordinary source-declared trait, seeded next to `Iterable` and
      `Container` (`trait Abort { func abort(x: Self) }`), so `provides Abort { func abort(...) }`
      goes through the normal impl path. `data T provides Linear` without `Abort` is a type error at

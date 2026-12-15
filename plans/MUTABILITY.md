@@ -3,7 +3,8 @@
 Status: **implemented**, stages 1-4 and 6 of the plan below (`let`/`mut`, places, `mut`
 parameters, move-on-last-use, and `push`). Stage 5 (closures) is **done** as of 2026-09-06 —
 see `plans/CLOSURES.md`, and §5 below for what it cost;
-stage 7 (COW via a `shared` header bit) is deliberately not attempted — see stage 6's "as built"
+stage 7 (COW via a `shared` header bit) was later built and then retired with the GC
+(`plans/NOGC.md`; see the note at Stage 7). The sentence this replaced read: stage 7 is deliberately not attempted — see stage 6's "as built"
 for why it isn't needed for correctness. The *decisions* in "Foundational choices" are what stayed
 stable throughout; "Where the language actually is" below is now historical (it describes the
 pre-stage-1 accidental state, kept for the reasoning that motivated the whole document).
@@ -622,6 +623,12 @@ the revert above demonstrated. Grow `tests/test_gc_roots.rs` with the escape sha
 (including un-ignoring the loop one), then measure `discount_for`'s frame again.
 
 ### Stage 7: copy-on-write — tier 3, and the elision that makes tier 1 affordable
+
+> **Retired (2026-11-06):** COW and the `shared` header bit were removed with the GC
+> (`plans/NOGC.md` steps 2-3). Unique ownership with inferred borrow/consume conventions replaces
+> it: a copy happens only where a value is kept while still live, and `frog check --copies` reports
+> every such site. The "sharp corners" below (e.g. the COW mark on a non-`mut` list parameter) no
+> longer exist in that form. Kept for history.
 
 Stage 6 shipped tiers 1 and 2: an eager deep copy at every `Copy`-classified `List`-typed `Var`
 read, skipped where liveness says `Move`. Tier 3 is the missing piece, and its absence turns out

@@ -623,8 +623,10 @@ Roughly in priority order:
 ### Usability
 
 - ~~**Better error messages**~~ — **done**: span-aware, rustc-style rendered errors, with a
-  caret under the offending source (`src/diagnostics.rs`). The one place still printing a
-  raw `Debug` form is `frog check`'s own two `println!`s in `main.rs`.
+  caret under the offending source (`src/diagnostics.rs`), from `frog run`, `check` and
+  `build` alike.
+- ~~**Line joining**~~ — **done**: newlines inside `( )`/`[ ]` never end a statement, and
+  neither does one after a binary operator or before `.`/`catch` (see "Syntax" above).
 - ~~**`Dict`/`Map`**~~ — **done**, see "Types and constructs" below.
 
 ### Types and constructs
@@ -651,9 +653,12 @@ Roughly in priority order:
   `lower_match`'s guard-clause cloning, previously flagged here as exponential, is fixed.
 - ~~**User-defined traits and impls**~~ — **done, see "Traits" above** (`plans/TRAITS.md`
   Stage 5), including calling a member through a bound (`func f<T: Shape>(x: T) = x.area()`).
-  Still missing from the trait system: operators desugaring to member calls (so
-  `data Vec2 provides Num` can't give you `+`), structural `Show` and therefore
-  `Error.message`, and impls for generic types (`data Box<A> provides Shape`).
+  Since done (`plans/TRAITS.md` Stage 6): `provides Num { func add(...) ... }` gives a
+  declared type `+ - * /` and unary `-`; a user `provides Show { func show(...) }` is how
+  `print` and `"${x}"` display it (`repr` stays canonical); `e.message()` on any `Error`
+  (a user `message`, else its display form, also used by the `!` abort); and impls for
+  generic types (`data Box<A> provides Shape { func area(s: Box<A>): Int = ... }`). Still
+  missing: `Eq`/`Ord` overrides, and `Num`/`Show`/`Error` bodies on a generic type.
 - ~~**Qualified variant names in type position**~~ — **done**: `ParseError.UnexpectedEof` is
   spellable in a `TypeExpr` annotation and resolvable as an `is`/`match` pattern nested inside a
   further anonymous union.

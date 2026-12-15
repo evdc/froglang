@@ -1153,9 +1153,10 @@ stands. And a failed lookup there is a compiler bug rather than a user error —
 at every call site — so it is reported rather than `expect`ed, because the alternative is a pending
 symbol reaching codegen as an unknown function.
 
-Also rejected explicitly, on 3a's precedent: **an impl for a generic type** (`data Box<A> provides
-Shape { ... }`). A member would have to be generic over the type's binders, which are not in scope in
-an impl body and have no syntax there.
+Also rejected at the time, on 3a's precedent: **an impl for a generic type** (`data Box<A> provides
+Shape { ... }`). A member would have to be generic over the type's binders, which were not in scope
+in an impl body and had no syntax there. *Since supported* — see "Impls for generic types" under
+Stage 6.
 
 #### A pre-existing bug this stage surfaced but did not fix
 
@@ -1164,7 +1165,7 @@ Flow narrowing over a union whose variants carry `Float` payloads panics in the 
 unmodified tree with no trait machinery involved, so it is not this stage's; the `Int` shape of the
 same program is fine. Union member dispatch inherits it, since narrowing is what it rides on.
 
-### Stage 6 — Prelude traits and structural derivation — **half done**
+### Stage 6 — Prelude traits and structural derivation — **mostly done** (2026-12-15)
 
 Split, deliberately, along the line the benchmark caveat draws.
 
@@ -1180,14 +1181,73 @@ flagged and skipped) and would cost a full parse+JIT per construction for declar
 code. `Truthy` is deliberately absent from the registry, and says so when named
 (`provides Truthy` reports what it actually is, not "unknown trait").
 
-**Not done, and still gated on benchmarks**: operators desugaring to member calls, `Num` implementable
-by user types (`data Vec2 provides Num` giving `+`), structural `Eq`/`Ord`/`Show` derivation with
-explicit-override-replaces-the-impl, and therefore `Error::message`. `+`/`==`/`<` keep
-`join_operand_types` and `compile_binary`'s inline Cranelift path untouched, so nothing in Stage 5
-could regress `fib` — and nothing did.
+**Done 2026-12-15: built-in traits with members.** `Num`, `Show` and `Error` gained member
+signatures, parsed and hoisted once per process alongside `Iterable`/`Container`/`Abort`
+(`cached_iterable_container_traits`) and re-tagged as built-ins:
 
-A built-in trait can be *granted* (`provides Error`) but not implemented with a body; the error says
-why, since its behaviour is an intrinsic rather than a member.
+```frog
+trait Num   { func add(a: Self, b: Self): Self   func sub(...)   func mul(...)   func div(...)
+              func neg(a: Self): Self }
+trait Show  { func show(x: Self): Str }
+trait Error { func message(e: Self): Str }
+```
+
+Every member of a built-in is **optional** — an omitted one keeps the intrinsic behaviour — and a
+body is only accepted for a *declared* type: `provides Num for Int { ... }` is rejected, since the
+primitives' behaviour is the intrinsic. `Eq`, `Ord`, `Hash` and `Linear` still have no members and
+still say "can be granted but not implemented with a body".
+
+**Operators as members (`Num`).** `data Vec2(x: Int, y: Int) provides Num { func add(a: Vec2, b:
+Vec2): Vec2 = ... }` gives `Vec2` `+`; likewise `-`/`*`/`/` and unary `-` for `sub`/`mul`/`div`/
+`neg`. This answers the open question below: **yes, prelude operator traits admit user impls on user
+types**, but only `Num`, and only for a declared struct or nominal union. Both operands must be the
+same type (`Vec2 + 2` is an error), and using an operator whose member is missing is reported at the
+operator, naming the member. The mechanism is the Part 5 plan with the "codegen pattern-matches it
+back out" half made unnecessary: typeck keeps the `Binary`/`Unary` node
+(`join_user_num_operands` checks it), and `desugar_operator_members` — run by
+`pipeline::lower_checked` right after `monomorphize_generics`, so `<T: Num>` instantiated at `Vec2`
+is covered — rewrites it into a call to the member. Primitive operands are never touched, so the
+`fib` path is byte-for-byte what it was. Because the rewrite produces an ordinary call before
+conventions/liveness run, whether a member borrows or consumes its operands is inferred like any
+other function's; the leak oracle passes over heap-carrying operands. `v.add(w)` and
+`Num.add(v, w)` also work. Not done: `Eq`/`Ord` overrides (structural `==` stays the only `==`, and
+`<` needs an `Ordering` type first); `1.add(2)` on a primitive (no member symbol exists for it).
+
+**User `Show`.** `provides Show { func show(p: P): Str = ... }` is how `print` and interpolation
+display a type — at any depth, so `print([p])` and a struct field of type `P` use it too. **`repr`
+never does**: it is the canonical notation and stays structural, so `read(repr(x)) == x`
+(`plans/DATA.md`) is untouched. Implemented as a leaf policy on the one `build_repr` walk
+(`NotationMode`: `Repr` / `Display` / `Message`): `Display` consults the user member first at every
+declared type. `print(x)` stays codegen's `print_value` walk unless a user `show` is reachable in
+`x`'s type, in which case it prints `"${x}"` — so the two display paths cannot disagree. A user
+`show` also makes its type `Show` regardless of its fields. `x.show()` / `Show.show(x)` work with
+or without a body (falling back to the display form), including through `<T: Show>`; a free
+function named `show` still wins over the fallback unless the call is trait-qualified.
+
+**`Error.message`.** `provides Error { func message(e: E): Str = ... }` is optional; without it,
+`e.message()` is the error's display form (its user `show`, else its structural notation). It works
+on any `Error` type — including the stdlib's seeded `IndexError`/`ReadError`, which have no impl
+entry — and through `<T: Error>`. A union of errors asks each member for its own message. The `!`
+abort now ends `unwrapped an error value with '!': <message>`. The Part 5 sketch of "a structural
+default body" turned out to be the wrong shape: a real default would be re-checked per implementing
+type and could not exist for the seeded error types, so the fallback is a notation placeholder
+(`__message`) expanded after monomorphization instead.
+
+**Impls for generic types** (2026-12-15). `data Box<A>(v: A) provides Shape { func area(s: Box<A>):
+Int = ... }`, or standalone `provides Shape for Box<A> { ... }` (a generic type applied to bare
+non-type names declares the impl's binders). Each member becomes a generic `func` over the type's
+binders, written with the declaration's own names and bounds (`data Box<A: Num>` lets a member use
+`+` on an `A`), and is monomorphized per use like any other (`Box$area#n$Str`). `Self` in a trait
+signature is the type applied to its binders. A member may not pin a binder (`s: Box<Int>` is
+rejected) or add binders of its own. A call through a bound reaches such an impl because
+`monomorphize_generics` now resolves pending member callees inside its fixed-point loop, to the
+member's template symbol, so the instantiation is queued. **Left out**: a `Num`/`Show`/`Error` body
+on a generic type is rejected ("isn't supported yet") — the operator and notation rewrites that
+call those members run after monomorphization, too late to instantiate a generic member. Generic
+*unions* are still unsupported altogether (3a).
+
+**Not done**: structural `Eq`/`Ord` with explicit-override-replaces-the-impl; `Ord` as an operator
+trait; built-in bodies on generic types.
 
 ### Stage 7 — Capabilities
 
@@ -1221,8 +1281,9 @@ Not foundational; none of them constrain the above.
 - **How much bound inference?** Inferring bounds from a `func` body is what lambdas already do,
   but it means a public signature is not fully written in its header. Alternative: infer, then
   *require* the inferred bounds to be written, rustc-suggestion style.
-- **Do prelude operator traits admit user impls on user types?** `data Vec2(...) provides Num`
-  giving `+` is the obvious want and the obvious route to operator abuse.
+- ~~**Do prelude operator traits admit user impls on user types?**~~ Answered in Stage 6: yes, for
+  `Num` on declared types only (never on primitives), each member optional, both operands the same
+  type. Operator abuse is bounded by there being one arithmetic trait with fixed signatures.
 - **A display form for bounds on function types.** None exists; `[~t2:Num] -> ~t2:Num` is what
   prints today. Needed before stage 3 ships anything user-facing.
 - **Error messages for instantiation failures.** `CONCURRENCY.md` already flags the C++-template

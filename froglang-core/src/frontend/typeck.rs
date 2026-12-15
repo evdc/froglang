@@ -3779,6 +3779,7 @@ impl TypeChecker {
     /// annotations are resolved and checked for equality against the
     /// signature; anything else would let an impl silently narrow or widen
     /// the interface every call site was type-checked against.
+    #[allow(clippy::too_many_arguments)]
     fn check_impl_member(
         &mut self,
         decl: Spanned<Expression>,

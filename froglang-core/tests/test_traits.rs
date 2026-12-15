@@ -16,9 +16,10 @@
 //!   * `<T: Bound>` binders on `func` and `data`, and the requirement that
 //!     declared bounds cover the inferred ones.
 //!
-//! Deliberately *not* covered, because it isn't built (see TRAITS.md Stage 6):
-//! operators desugaring to member calls, structural `Show`, `Error::message`,
-//! and user impls of `Num`. Those keep their current intrinsic paths.
+//!   * Operators as trait members (TRAITS.md Stage 6): a declared type's
+//!     `provides Num { ... }` body gives it `+ - * /` and unary `-`, each
+//!     desugared to a call of the matching member; primitives keep their
+//!     intrinsic paths.
 
 mod common;
 use common::run;
@@ -720,4 +721,128 @@ print(f(4))
 print(g(5))
 "#;
     assert_eq!(run(src), "8\n10\n");
+}
+
+// ── Operators as Num members (TRAITS.md Stage 6) ─────────────────────────
+
+const VEC2: &str = "data Vec2(x: Int, y: Int) provides Num {
+  func add(a: Vec2, b: Vec2): Vec2 = Vec2(x = a.x + b.x, y = a.y + b.y)
+  func sub(a: Vec2, b: Vec2): Vec2 = Vec2(x = a.x - b.x, y = a.y - b.y)
+  func neg(a: Vec2): Vec2 = Vec2(x = 0 - a.x, y = 0 - a.y)
+}
+";
+
+#[test]
+fn a_declared_type_gets_operators_from_its_num_members() {
+    let src = format!("{VEC2}
+let a = Vec2(x = 1, y = 2)
+let b = Vec2(x = 10, y = 20)
+let c = a + b - a
+let d = -c
+print(\"${{c.x}} ${{c.y}} ${{d.x}} ${{(a + a).y}}\")
+");
+    assert_eq!(run(&src), "10 20 -10 4\n");
+}
+
+#[test]
+fn an_operator_is_also_callable_as_its_member() {
+    let src = format!("{VEC2}
+let a = Vec2(x = 1, y = 2)
+print(\"${{a.add(a).x}} ${{Num.add(a, a).y}}\")
+");
+    assert_eq!(run(&src), "2 4\n");
+}
+
+#[test]
+fn a_num_bound_instantiated_at_a_declared_type_uses_its_members() {
+    let src = format!("{VEC2}
+func twice<T: Num>(t: T): T = t + t
+func total<T: Num>(xs: List<T>, z: T): T = {{
+  mut acc = z
+  for x in xs do acc = acc + x
+  acc
+}}
+let v = twice(Vec2(x = 3, y = 4))
+let s = total([Vec2(x = 1, y = 1), Vec2(x = 2, y = 2)], Vec2(x = 0, y = 0))
+print(\"${{v.x}} ${{v.y}} ${{twice(5)}} ${{s.y}}\")
+");
+    assert_eq!(run(&src), "6 8 10 3\n");
+}
+
+/// Operands that own heap data: the members are ordinary functions, so
+/// whether each borrows or consumes its operands is inferred as for any
+/// call, and the leak oracle (`run` sets `FROG_LEAK_CHECK`) holds.
+#[test]
+fn operator_members_on_heap_carrying_types_do_not_leak() {
+    let src = r#"
+data Bag(items: List<Str>) provides Num {
+  func add(a: Bag, b: Bag): Bag = {
+    mut out = a.items
+    for s in b.items do out.push(s)
+    Bag(items = out)
+  }
+  func sub(a: Bag, b: Bag): Bag = a
+  func neg(a: Bag): Bag = Bag(items = [])
+}
+let p = Bag(items = ["a", "b"])
+let q = Bag(items = ["c"])
+let r = p + q + p
+let s = r - q
+let t = -(s + s)
+print("${len(r.items)} ${len(s.items)} ${len(t.items)} ${len(p.items)} ${len(q.items)}")
+"#;
+    assert_eq!(run(src), "5 5 0 2 1\n");
+}
+
+#[test]
+fn a_nominal_union_can_provide_num() {
+    let src = r#"
+data M is A(n: Int) | B(n: Int) provides Num {
+  func add(a: M, b: M): M = match a { is M.A(n) then M.B(n = n) else a }
+}
+let x: M = M.A(n = 1)
+let y: M = M.B(n = 2)
+print(if x + y is M.B then "B" else "A")
+"#;
+    assert_eq!(run(src), "B\n");
+}
+
+#[test]
+fn an_operator_whose_member_is_missing_is_reported_at_the_operator() {
+    let err = type_error(&format!("{VEC2}\nVec2(x = 1, y = 1) * Vec2(x = 1, y = 1)"));
+    assert!(err.contains("Operator '*' on Vec2 needs the Num member 'mul'"), "{err}");
+}
+
+#[test]
+fn an_operator_member_missing_in_a_generic_instantiation_is_reported() {
+    let src = format!("{VEC2}\nfunc sq<T: Num>(t: T): T = t * t\nsq(Vec2(x = 1, y = 1))");
+    let out = common::run_raw(&src);
+    assert_ne!(out.status, Some(0));
+    assert!(out.stdout.contains("needs the Num member 'mul'"), "{}", out.stdout);
+}
+
+#[test]
+fn mixed_operands_on_a_declared_num_type_are_rejected() {
+    let err = type_error(&format!("{VEC2}\nVec2(x = 1, y = 1) + 2"));
+    assert!(err.contains("requires Vec2 on both sides, got Int"), "{err}");
+}
+
+#[test]
+fn num_cannot_be_given_a_body_for_a_primitive() {
+    let err = type_error("provides Num for Int { func add(a: Int, b: Int): Int = a }\n1");
+    assert!(err.contains("'Num' is built into Int"), "{err}");
+}
+
+#[test]
+fn a_num_member_must_match_the_trait_signature() {
+    let err = type_error("data V(x: Int) provides Num { func add(a: V, b: Int): V = a }\n1");
+    assert!(err.contains("parameter 'b' of member 'add'"), "{err}");
+    let err = type_error("data V(x: Int) provides Num { func plus(a: V, b: V): V = a }\n1");
+    assert!(err.contains("'plus' is not a member of Num"), "{err}");
+}
+
+#[test]
+fn a_declared_type_without_a_num_body_still_has_no_operators() {
+    let err = type_error("data V(x: Int)\nV(x = 1) + V(x = 2)");
+    assert!(err.contains("requires Num"), "{err}");
 }

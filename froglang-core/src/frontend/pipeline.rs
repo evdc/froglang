@@ -44,6 +44,7 @@ pub fn lower_checked(
 ) -> Result<Conventions, Spanned<TypeError>> {
     tc.validate_codegen_constraints(typed)?;
     tc.monomorphize_generics(typed)?;
+    tc.desugar_operator_members(typed)?;
     tc.lower_function_values(typed)?;
     tc.desugar_notation(typed)?;
     liveness::number_nodes(typed);

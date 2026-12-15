@@ -1471,7 +1471,13 @@ impl TypeChecker {
     /// is the same result for a fraction of the cost.
     fn seed_iterable_container_traits(&mut self) {
         for def in Self::cached_iterable_container_traits() {
-            self.traits.insert(def.name.clone(), def.clone());
+            match def.builtin {
+                // A built-in operator trait keeps its `builtin` tag (the
+                // primitive intrinsics still key off it) and gains the
+                // member signatures a user type's impl is checked against.
+                Some(_) => self.traits.get_mut(&def.name).expect("seeded by initial_traits").members = def.members.clone(),
+                None => { self.traits.insert(def.name.clone(), def.clone()); }
+            }
         }
     }
 
@@ -1486,7 +1492,9 @@ impl TypeChecker {
         CACHE.get_or_init(|| {
             let src = "trait Iterable<Item> { func next(mut s: Self): Item? }\n\
                         trait Container<Item> { func has(s: Self, x: Item): Bool\nfunc len(s: Self): Int }\n\
-                        trait Abort { func abort(x: Self) }\n";
+                        trait Abort { func abort(x: Self) }\n\
+                        trait Num { func add(a: Self, b: Self): Self\nfunc sub(a: Self, b: Self): Self\n\
+                        func mul(a: Self, b: Self): Self\nfunc div(a: Self, b: Self): Self\nfunc neg(a: Self): Self }\n";
             let ast = crate::frontend::parser::Parser::parse(src)
                 .expect("builtin Iterable/Container trait source must parse");
             let stmts = match ast.item {
@@ -1494,11 +1502,21 @@ impl TypeChecker {
                 other => vec![Spanned::from(other, ast.span)],
             };
             let mut boot = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new() };
+            // `Num` is built in, so it is unregistered for the hoist (which
+            // would reject redeclaring it) and re-tagged afterward: only its
+            // member signatures are taken from this source. They are what a
+            // user type's `provides Num { ... }` is checked against
+            // (`TRAITS.md` Stage 6, operators as members).
+            boot.traits.remove("Num");
             boot.hoist_trait_names(&stmts).expect("builtin Iterable/Container trait names must hoist");
             boot.hoist_trait_members(&stmts).expect("builtin Iterable/Container trait members must hoist");
-            ["Iterable", "Container", "Abort"]
+            ["Iterable", "Container", "Abort", "Num"]
                 .iter()
-                .map(|n| boot.traits.remove(*n).expect("hoisted above"))
+                .map(|n| {
+                    let mut def = boot.traits.remove(*n).expect("hoisted above");
+                    if *n == "Num" { def.builtin = Some(Trait::Num); }
+                    def
+                })
                 .collect()
         })
     }
@@ -1666,6 +1684,13 @@ impl TypeChecker {
                     .all(|fty| matches!(fty, Type::TypeVar { .. }) || self.type_implements_rec(fty, tr, seen));
                 seen.pop();
                 ok
+            },
+            // A declared type is `Num` iff it has a `provides Num { ... }`
+            // impl — its operators desugar to those members
+            // (`desugar_operator_members`). A bare grant with no body
+            // supplies no operator, so it does not count.
+            Type::Named { name, .. } if *tr == Trait::Num => {
+                self.impls.contains_key(&("Num".to_string(), name.clone()))
             },
             _ => match tr {
                 Trait::Num    => matches!(ty, Type::Int | Type::Float),
@@ -3395,6 +3420,17 @@ impl TypeChecker {
             }
         }
 
+        // A built-in operator trait (`Num`) is an intrinsic on the
+        // primitives; a body is only meaningful for a declared type.
+        if !members.is_empty() && !matches!(self_ty, Type::Named { .. } | Type::Union(_)) {
+            if let Some(b) = defs.iter().find(|d| d.builtin.is_some()) {
+                return Err(err(format!(
+                    "'{}' is built into {}, so it can't be implemented with a body for it — only a declared type can supply '{}' members",
+                    b.name, self_ty, b.name
+                )));
+            }
+        }
+
         let mut supplied: HashMap<String, Spanned<Expression>> = HashMap::new();
         for m in members {
             let Some(name) = Self::impl_member_name(&m) else {
@@ -3407,8 +3443,8 @@ impl TypeChecker {
                 // belong to one — but if the only trait it could have been
                 // meant for is built-in, say why rather than reporting a
                 // member name that no listing could ever accept.
-                if let Some(b) = defs.iter().find(|d| d.builtin.is_some()) {
-                    if defs.iter().all(|d| d.builtin.is_some()) {
+                if let Some(b) = defs.iter().find(|d| d.builtin.is_some() && d.members.is_empty()) {
+                    if defs.iter().all(|d| d.builtin.is_some() && d.members.is_empty()) {
                         return Err(Spanned::from(TypeError {
                             msg: format!("'{}' is a built-in trait: its behaviour is a compiler intrinsic, so it can be granted but not implemented with a body", b.name)
                         }, m.span));
@@ -3487,6 +3523,10 @@ impl TypeChecker {
                     None if m.has_default() => {
                         out.push(self.specialize_default(m, &type_key, &symbol, span)?);
                     }
+                    // A built-in operator trait's members are each optional:
+                    // `Vec2` can have `+` without `/`. Using an operator
+                    // whose member is missing is reported at the operator.
+                    None if def.builtin.is_some() => continue,
                     None => {
                         return Err(err(format!(
                             "'{}' provides '{}' but doesn't implement member '{}'",
@@ -4714,6 +4754,9 @@ impl TypeChecker {
     /// type. The trait check still happens operand-by-operand in source
     /// order, so diagnostics are unchanged.
     fn join_operand_types(&mut self, op: &str, tr: Trait, args: &[(Type, Span)], span: Span) -> TypeResult {
+        if tr == Trait::Num {
+            if let Some(t) = self.join_user_num_operands(op, args)? { return Ok(t); }
+        }
         let mut arg_types: Vec<Type> = Vec::with_capacity(args.len());
         for (argt, arg_span) in args {
             let resolved = self.lookup(argt);
@@ -4754,6 +4797,92 @@ impl TypeChecker {
             if matches!(argt, Type::TypeVar { .. }) { self.unify(argt, &join); }
         }
         Ok(join)
+    }
+
+    /// The `Num` member an arithmetic operator desugars to on a declared
+    /// type (`TRAITS.md` Part 5: `a + b` ⇒ `Num.add(a, b)`).
+    pub(crate) fn num_member_for_op(op: &str) -> Option<&'static str> {
+        match op {
+            "+" => Some("add"),
+            "-" => Some("sub"),
+            "*" => Some("mul"),
+            "/" => Some("div"),
+            "<unaryminus>" => Some("neg"),
+            _ => None,
+        }
+    }
+
+    /// The name a declared type's `Num` impl is registered under, if `ty`
+    /// is a type that can have one: a declared struct, or a nominal union
+    /// (whose impl is indexed under each variant — `impl_index_keys` — so
+    /// the first variant's key finds it). `None` for primitives and the
+    /// built-in containers, whose operators stay intrinsic.
+    fn num_impl_key(&self, ty: &Type) -> Option<String> {
+        match ty {
+            Type::Named { name, .. } if name != LIST_NAME && name != DICT_NAME && name != RANGE_NAME => Some(name.clone()),
+            Type::Union(members) if self.union_names.contains_key(members) => members.first().and_then(Self::grant_key),
+            _ => None,
+        }
+    }
+
+    /// The compiled symbol of the `Num` member `member` on `ty`, if `ty`'s
+    /// `provides Num` body supplies it.
+    pub(crate) fn num_member_symbol(&self, ty: &Type, member: &str) -> Option<String> {
+        let key = self.num_impl_key(ty)?;
+        self.impls.get(&("Num".to_string(), key))?.get(member).cloned()
+    }
+
+    /// `join_operand_types` for an arithmetic operator one of whose operands
+    /// is a declared type: every operand must be that same type, and its
+    /// `provides Num` body must supply the operator's member. The node stays
+    /// a `Binary`/`Unary` through typeck and is rewritten into a call to the
+    /// member by `desugar_operator_members`, after monomorphization — so
+    /// generic code bounded `<T: Num>` gets the same rewrite once `T` is
+    /// known. `Ok(None)` if no operand is a declared type.
+    fn join_user_num_operands(&mut self, op: &str, args: &[(Type, Span)]) -> Result<Option<Type>, Spanned<TypeError>> {
+        let resolved: Vec<Type> = args.iter().map(|(t, _)| self.lookup(t)).collect();
+        let Some(user) = resolved.iter().find(|t| self.num_impl_key(t).is_some()).cloned() else {
+            // A union with a declared type among its members can't take an
+            // intrinsic operator, and there is no single member to call.
+            for (t, (_, sp)) in resolved.iter().zip(args) {
+                if let Type::Union(ms) = t {
+                    if let Some(m) = ms.iter().find(|m| self.num_impl_key(m).is_some() && self.type_implements(m, &Trait::Num)) {
+                        return Err(Spanned::from(TypeError {
+                            msg: format!("Operator '{}' can't be applied to {}: {}'s operators are its own `Num` members, so narrow the union first", op, t, m)
+                        }, *sp));
+                    }
+                }
+            }
+            return Ok(None);
+        };
+        let shown = if op == "<unaryminus>" { "-" } else { op };
+        if matches!(&user, Type::Named { name, .. } if name.contains('.')) {
+            return Err(Spanned::from(TypeError {
+                msg: format!("Operator '{}' on the variant {} — its union's `Num` members take the whole union; widen it with a type annotation first", shown, user)
+            }, args[0].1));
+        }
+        if !self.type_implements(&user, &Trait::Num) {
+            return Err(Spanned::from(TypeError {
+                msg: format!("Operator '{}' requires Num, got {} — give it a `provides Num {{ ... }}` body", shown, user)
+            }, args[0].1));
+        }
+        let member = Self::num_member_for_op(op).expect("arithmetic operator");
+        if self.num_member_symbol(&user, member).is_none() {
+            return Err(Spanned::from(TypeError {
+                msg: format!(
+                    "Operator '{}' on {} needs the Num member '{}', which its `provides Num` body doesn't define",
+                    shown, user, member
+                )
+            }, args[0].1));
+        }
+        for ((argt, sp), r) in args.iter().zip(&resolved) {
+            if !self.unify(argt, &user) {
+                return Err(Spanned::from(TypeError {
+                    msg: format!("Operator '{}' on {} requires {} on both sides, got {}", shown, user, user, r)
+                }, *sp));
+            }
+        }
+        Ok(Some(user))
     }
 
     /// Result type of a built-in operator applied to operands whose types
@@ -6992,6 +7121,58 @@ impl TypeChecker {
                 for child in Self::children_mut(expr) { Self::rename_free_vars(child, bound, map); }
             },
         }
+    }
+
+    /// Rewrite every arithmetic operator applied to a declared type into a
+    /// call to its `Num` member: `a + b` ⇒ `Vec2$add(a, b)`, `-a` ⇒
+    /// `Vec2$neg(a)` (`TRAITS.md` Part 5/Stage 6). Run by
+    /// `pipeline::lower_checked` after `monomorphize_generics`, when every
+    /// operand type is concrete — so `func twice<T: Num>(x: T) = x + x`
+    /// instantiated at `Vec2` is rewritten too — and before conventions and
+    /// liveness, which then see an ordinary call: whether the member borrows
+    /// or consumes its operands is inferred like any other function's.
+    ///
+    /// Primitive operands are left alone: their `Num` stays the inline
+    /// Cranelift intrinsic, so `fib` pays nothing for this.
+    pub fn desugar_operator_members(&self, expr: &mut Spanned<TypedExpr>) -> Result<(), Spanned<TypeError>> {
+        for child in Self::children_mut(expr) {
+            self.desugar_operator_members(child)?;
+        }
+        let (op, operand_ty) = match &expr.item.kind {
+            TypedExprKind::Binary { op, left, .. } => (format!("{}", op), self.lookup(&left.item.ty)),
+            TypedExprKind::Unary { op: Token::Minus, expr: inner } => ("<unaryminus>".to_string(), self.lookup(&inner.item.ty)),
+            _ => return Ok(()),
+        };
+        let Some(member) = Self::num_member_for_op(&op) else { return Ok(()) };
+        if self.num_impl_key(&operand_ty).is_none() { return Ok(()); }
+        let shown = if op == "<unaryminus>" { "-" } else { op.as_str() };
+        let Some(symbol) = self.num_member_symbol(&operand_ty, member) else {
+            // Reachable only through a `<T: Num>` instantiation: a direct
+            // use was already checked by `join_user_num_operands`.
+            return Err(Spanned::from(TypeError {
+                msg: format!(
+                    "Operator '{}' on {} needs the Num member '{}', which its `provides Num` body doesn't define (reached through a generic instantiation)",
+                    shown, operand_ty, member
+                )
+            }, expr.span));
+        };
+        let span = expr.span;
+        let result_ty = expr.item.ty.clone();
+        let operands: Vec<Spanned<TypedExpr>> = match std::mem::replace(&mut expr.item.kind, TypedExprKind::IntLit(0)) {
+            TypedExprKind::Binary { left, right, .. } => vec![*left, *right],
+            TypedExprKind::Unary { expr: inner, .. } => vec![*inner],
+            _ => unreachable!("matched above"),
+        };
+        let callable = Spanned::from(TypedExpr {
+            id: 0,
+            ty: Type::Function { params: operands.iter().map(|_| operand_ty.clone()).collect(), result: Box::new(result_ty) },
+            kind: TypedExprKind::Var(symbol),
+        }, span);
+        expr.item.kind = TypedExprKind::Call {
+            callable: Box::new(callable),
+            args: operands.into_iter().map(Arg::Value).collect(),
+        };
+        Ok(())
     }
 
     /// `children`, mutably. Kept as a separate inventory rather than

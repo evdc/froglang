@@ -343,6 +343,17 @@ impl<'a> Parser<'a> {
             if self.colon_suppressed && matches!(self.current_token.item, Token::Colon) {
                 break;
             }
+            // Line joining, outside brackets: `.` and `catch` have no
+            // prefix rule, so a line that *starts* with one cannot be a new
+            // statement — it continues the expression above (method
+            // chains, a `catch` on its own line). Any other token after a
+            // newline leaves the newline to end the statement.
+            if self.check(&Token::Newline)
+                && !self.peek_past_newlines_is(&Token::Dot)
+                && !self.peek_past_newlines_is(&Token::Catch)
+            {
+                break;
+            }
             let rule = Grammar::get_parse_rule(&self.current_token);
             if precedence > rule.precedence { break; }
             let token = self.advance()?;
@@ -420,6 +431,13 @@ impl<'a> Parser<'a> {
     #[inline]
     pub fn check(&mut self, expected: &Token) -> bool {
         self.current_token.item == *expected
+    }
+
+    /// Whether a line break separates the current token from the one before
+    /// it even though no `Newline` token was emitted — the lexer's
+    /// line-joining rule suppresses them inside `(`/`[` (`Lexer::brackets`).
+    pub fn current_starts_joined_line(&self) -> bool {
+        self.lexer.joined_line
     }
 
     pub fn skip_newlines(&mut self) {

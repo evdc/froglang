@@ -1255,14 +1255,68 @@ fn a_newline_after_a_required_delimiter_is_whitespace() {
     }
 }
 
-/// The complement, and the reason the fix is per-delimiter rather than
-/// "skip newlines everywhere": after a complete expression, a newline still
-/// ends the statement, so these are parse errors rather than continuations.
+/// The line-joining rule. Inside `(`/`[` the lexer emits no `Newline` at
+/// all (Python's rule), so any expression may wrap there; a nested `{`
+/// restores them, since a block's statements are newline-separated.
 #[test]
-fn a_newline_mid_expression_still_ends_the_statement() {
-    for src in ["let y = (1 +\n2)", "let y = xs\n.len()", "let y = f()\ncatch 0"] {
-        assert!(Parser::parse(src).is_err(), "{:?} should not parse as a continuation", src);
+fn newlines_inside_parens_and_brackets_join_lines() {
+    for src in [
+        "let y = (1 +\n2)",
+        "let y = (1\n+ 2)",
+        "let y = (xs\n.len())",
+        "let y = (f()\ncatch 0)",
+        "let xs = [1,\n2\n,3]",
+        "let y = f(a,\n  if c\n  then 1\n  else 2)",
+        "let y = (if c then\n  1\nelse\n  2)",
+    ] {
+        assert_eq!(stmt_count(src), 1, "{:?} should be one statement", src);
     }
+    // A block inside parens still separates its statements by newline.
+    let src = "let y = f(x -> {\n  let a = x\n  a + 1\n})";
+    match Parser::parse(src).expect("parse error").item {
+        Expression::Block(stmts) => assert_eq!(stmts.len(), 1),
+        other => panic!("expected Block, got {:?}", other),
+    }
+    assert!(Parser::parse("f({\n  let a = 1 let b = 2\n})").is_err(),
+        "a block's statements still need a separator inside parens");
+}
+
+/// Outside brackets: a newline after a binary operator joins (an
+/// expression cannot end in one), and so does a newline before `.` or
+/// `catch` (neither can start a statement).
+#[test]
+fn trailing_operators_and_leading_dot_or_catch_join_lines() {
+    for src in [
+        "let y = 1 +\n  2",
+        "let y = a and\n  b",
+        "let y = a ==\n  b",
+        "let y = xs\n  .len()",
+        "let y = xs\n  .map(x -> x)\n  .len()",
+        "let y = f()\n  catch 0",
+    ] {
+        assert_eq!(stmt_count(src), 1, "{:?} should be one statement", src);
+    }
+}
+
+/// The complement: a *leading* binary operator outside brackets does not
+/// join — `-` is also a prefix operator, so `a\n-1` is two statements.
+#[test]
+fn a_leading_operator_outside_brackets_starts_a_new_statement() {
+    assert_eq!(stmt_count("let y = a\n-1"), 2);
+    assert!(Parser::parse("let y = a\n+ 1").is_err(), "a statement cannot start with `+`");
+}
+
+/// `#ann` attachment is by line, and stays so inside a field list where
+/// the lexer emits no `Newline`: an annotation on its own line attaches
+/// forward to the next field, not backward to the previous one.
+#[test]
+fn field_annotations_keep_line_attachment_inside_parens() {
+    let src = "data P(\n  x: Int #a\n  #b\n  y: Int\n)";
+    let Expression::Block(stmts) = Parser::parse(src).expect("parse error").item else { panic!() };
+    let Expression::DataDecl(d) = &stmts[0].item else { panic!("expected a data decl, got {:?}", stmts[0].item) };
+    let names = |i: usize| d.fields[i].annotations.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(0), vec!["a".to_string()]);
+    assert_eq!(names(1), vec!["b".to_string()]);
 }
 
 /// A declaration's parameter/field list may wrap, exactly as a *call's*

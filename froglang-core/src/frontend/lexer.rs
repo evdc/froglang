@@ -61,11 +61,27 @@ pub struct Lexer<'a> {
     /// interpolation would have silently turned a class of previously
     /// readable data into a parse error.
     interpolate: bool,
+    /// The brackets currently open, innermost last: one of `(`, `[`, `{`.
+    /// A newline directly inside `(` or `[` is not a token at all — the
+    /// line-joining rule (Python's): an open paren or bracket means the
+    /// expression cannot have ended, so nothing in there needs a newline
+    /// to separate statements. A `{` re-enables them, since a block's
+    /// statements *are* newline-separated, even inside a call argument.
+    brackets: Vec<char>,
+    /// A newline was swallowed by the line-joining rule since the last token
+    /// returned. Becomes `joined_line` once the next token is produced.
+    pending_join: bool,
+    /// Whether the token most recently returned started on a new line whose
+    /// `Newline` token was suppressed (see `brackets`). Lets the parser keep
+    /// the few rules that care about *lines* rather than statements — a
+    /// trailing `#ann` must be on the same line as what it attaches to —
+    /// working inside parentheses.
+    pub joined_line: bool,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(input: &'a str) -> Self {
-        Lexer { input: input.chars().peekable(), current_line: 0, current_col: 0, interpolate: true }
+        Lexer { input: input.chars().peekable(), current_line: 0, current_col: 0, interpolate: true, brackets: Vec::new(), pending_join: false, joined_line: false }
     }
 
     /// A lexer for frog *notation* rather than frog *source*: identical
@@ -94,6 +110,10 @@ impl<'a> Lexer<'a> {
                 while self.input.peek() == Some(&'\n') {
                     self.input.next();
                     self.current_line += 1;
+                }
+                if matches!(self.brackets.last(), Some('(' | '[')) {
+                    self.pending_join = true;
+                    return self.next_token();
                 }
                 Token::Newline
             }
@@ -131,6 +151,16 @@ impl<'a> Lexer<'a> {
             },
             None => Token::EOF,
         };
+        match &token {
+            Token::LeftParen => self.brackets.push('('),
+            Token::LeftBracket => self.brackets.push('['),
+            Token::LeftBrace => self.brackets.push('{'),
+            // An unbalanced closer is the parser's to report; here it just
+            // must not underflow.
+            Token::RightParen | Token::RightBracket | Token::RightBrace => { self.brackets.pop(); }
+            _ => {}
+        }
+        self.joined_line = std::mem::take(&mut self.pending_join);
         Ok(Spanned::new(token, start, self.current_pos()))
     }
 

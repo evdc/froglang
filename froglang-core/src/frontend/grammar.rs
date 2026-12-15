@@ -66,6 +66,10 @@ impl Grammar {
     }
 
     pub fn binary(parser: &mut Parser, token: Spanned<Token>, left: Spanned<Expression>, precedence: Precedence) -> ParseResult {
+        // Line joining, outside brackets: an expression cannot end in a
+        // binary operator, so a newline after one continues the line.
+        // (Inside `(`/`[` the lexer never emits the newline at all.)
+        parser.skip_newlines();
         let right = parser.expression(precedence.next())?;
         Ok(Spanned {
             span: left.span.merge(right.span),
@@ -190,9 +194,10 @@ impl Grammar {
     /// Newlines are insignificant between the parens, for the reason
     /// `Parser::expression_list` gives for `[...]` and call arguments: the
     /// terminator is unambiguous, so nothing in here could be mistaken for
-    /// the start of a new statement. That only covers the *element*
-    /// positions, though — a newline in the middle of an expression
-    /// (`(1 +\n2)`) still ends it, the same as everywhere else.
+    /// the start of a new statement. The lexer's line-joining rule
+    /// (`Lexer::brackets`) now drops newlines inside parens altogether, so
+    /// these `skip_newlines` calls only matter for a parser built some
+    /// other way; they are kept as harmless belt-and-braces.
     pub fn grouping(parser: &mut Parser, t: Spanned<Token>) -> ParseResult {
         // Reset around a nested `(...)` group — see `Parser::colon_suppressed`'s
         // doc comment — so `["a": (x: Int)]` still parses `(x: Int)` as
@@ -1145,7 +1150,10 @@ impl Grammar {
         let hash = parser.consume(Token::Hash)?;
         let (name, name_span) = Self::dotted_name(parser)?;
         let mut end = name_span;
-        let args = if parser.check(&Token::LeftParen) {
+        // An argument list must start on the annotation's own line: a `(` on
+        // the next one (inside a field list, where the lexer emits no
+        // `Newline`) begins whatever the annotation attaches to.
+        let args = if parser.check(&Token::LeftParen) && !parser.current_starts_joined_line() {
             parser.advance()?;
             let args = if name == "deny" {
                 Self::lint_names(parser)?
@@ -1209,7 +1217,9 @@ impl Grammar {
     /// attach.
     pub fn trailing_annotations(parser: &mut Parser) -> Result<Vec<AnnotationUse>, Spanned<ParseError>> {
         let mut anns = Vec::new();
-        while parser.check(&Token::Hash) {
+        // Inside `(`/`[` the lexer joins lines without a `Newline` token,
+        // so "same line" has to be asked of the lexer there.
+        while parser.check(&Token::Hash) && !parser.current_starts_joined_line() {
             anns.push(Self::annotation_use(parser)?.item);
         }
         Ok(anns)

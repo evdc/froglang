@@ -79,18 +79,21 @@ print(alice.email)  // none
 - Type annotations: `expr : Type`
 - Comments: `// ...`
 - Statements are separated by a newline or `;`, at the top level and inside `{ }` alike
-- Multi-line expressions. A newline is whitespace in exactly two places, and a statement
-  separator everywhere else:
+- Multi-line expressions (the line-joining rule). A newline is a statement separator except:
+  - **Inside `( )` and `[ ]`**, anywhere — Python's rule. The lexer emits no newline token
+    while a paren or bracket is open, so `(1 +` ⏎ `2)`, `(a` ⏎ `+ b)` and `(xs` ⏎ `.len())`
+    all continue. A `{ }` nested inside restores newlines: a block's statements are still
+    newline-separated, even inside a call argument.
   - **After a required delimiter** — `=`, `then`, `else`, `->`, `do`, `in`, `is`, `catch`,
-    `provides` — since the grammar demands more input, so the newline can't mean "statement
-    over". Also *before* an `else` or a `do`, for the same reason (but only when one actually
-    follows: otherwise that newline is the separator ending an `else`-less `if`).
-  - **Inside `( )` and `[ ]`** — the closing bracket is an unambiguous terminator, so nothing
-    in there could start a new statement. Covers call arguments, list literals, and `func`/
-    `data` parameter and field lists.
+    `provides` — since the grammar demands more input. Also *before* an `else` or a `do` (only
+    when one actually follows: otherwise that newline ends an `else`-less `if`).
+  - **After a binary operator** (`+`, `==`, `and`, ...) — an expression cannot end in one.
+  - **Before `.` or `catch`** — neither can start a statement, so a line beginning with one
+    continues the expression above (method chains).
 
-  A newline *mid-expression* — after a binary operator, or before `.` / `catch` — still ends
-  the statement. `(1 +` ⏎ `2)` is a parse error, not a continuation.
+  A *leading* binary operator outside brackets does **not** join: `-` is also prefix negation,
+  so `a` ⏎ `-1` is two statements. Wrap the expression in parens, or end the line with the
+  operator.
 
 ## Type system
 

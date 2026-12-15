@@ -324,3 +324,105 @@ fn an_annotation_still_rejects_a_mismatched_generic_struct() {
         assert!(reported.contains("Expected"), "{}", reported);
     }
 }
+
+// ── Trait impls for generic types (TRAITS.md Stage 6 follow-up) ──────────
+//
+// An impl body on a generic type: every member is generic over the type's
+// binders (written with the declaration's own names) and monomorphized per
+// use exactly like a generic `func`.
+
+fn type_error(src: &str) -> String {
+    let out = common::run_raw(src);
+    assert_ne!(out.status, Some(0), "expected a type error, got success:\n{}", out.stdout);
+    out.stdout
+}
+
+const SHAPE: &str = "trait Shape { func area(s: Self): Int
+func name(s: Self): Str = \"shape\" }
+";
+
+#[test]
+fn an_inline_impl_for_a_generic_type_serves_every_instantiation() {
+    let src = format!("{SHAPE}
+data Box<A>(v: A, n: Int) provides Shape {{ func area(s: Box<A>): Int = s.n * 2 }}
+let b = Box(v = \"s\", n = 3)
+let c = Box(v = [1, 2], n = 5)
+print(\"${{b.area()}} ${{c.area()}} ${{b.name()}} ${{Shape.area(c)}}\")
+");
+    assert_eq!(common::run(&src), "6 10 shape 10\n");
+}
+
+#[test]
+fn a_standalone_impl_names_the_binders_on_the_type() {
+    let src = format!("{SHAPE}
+data Pair<A, B>(a: A, b: B)
+provides Shape for Pair<X, Y> {{ func area(p: Pair<X, Y>): Int = 7 }}
+print(\"${{Pair(a = 1, b = \"x\").area()}} ${{Pair(a = true, b = 2.5).area()}}\")
+");
+    assert_eq!(common::run(&src), "7 7\n");
+}
+
+#[test]
+fn a_bound_call_reaches_an_impl_for_a_generic_type() {
+    let src = format!("{SHAPE}
+data Box<A>(v: A, n: Int) provides Shape {{ func area(s: Box<A>): Int = s.n }}
+func total<T: Shape>(xs: List<T>): Int = {{
+  mut t = 0
+  for x in xs do t = t + x.area()
+  t
+}}
+print(\"${{total([Box(v = \"a\", n = 3), Box(v = \"b\", n = 5)])}} ${{total([Box(v = 1, n = 2)])}}\")
+");
+    assert_eq!(common::run(&src), "8 2\n");
+}
+
+/// `Self` in a member's signature is the type applied to its binders, and
+/// the declaration's bounds ride along: `A: Num` licenses `+` on `s.v`.
+#[test]
+fn self_and_bounds_carry_through_a_generic_impl() {
+    let src = r#"
+trait Dup { func dup(s: Self): Self }
+data Box<A: Num>(v: A) provides Dup { func dup(s) = Box(v = s.v + s.v) }
+print("${Box(v = 2).dup().v} ${Box(v = 1.5).dup().v}")
+"#;
+    assert_eq!(common::run(src), "4 3.0\n");
+}
+
+#[test]
+fn a_generic_impl_with_heap_fields_does_not_leak() {
+    let src = r#"
+trait Size { func size(s: Self): Int }
+data Bag<T>(items: List<T>, label: Str) provides Size { func size(b: Bag<T>): Int = len(b.items) }
+let a = Bag(items = ["x", "y"], label = "strs")
+let b = Bag(items = [[1], [2, 3]], label = "lists")
+print("${a.size()} ${b.size()} ${a.label}")
+"#;
+    assert_eq!(common::run(src), "2 2 strs\n");
+}
+
+#[test]
+fn a_standalone_impl_on_a_bare_generic_name_asks_for_its_binders() {
+    let err = type_error(&format!("{SHAPE}data Box<A>(v: A)\nprovides Shape for Box {{ func area(s: Box<A>): Int = 1 }}"));
+    assert!(err.contains("'Box' is generic; name its type parameters in the impl"), "{err}");
+}
+
+#[test]
+fn a_generic_impl_member_cannot_pin_the_binder() {
+    let err = type_error(&format!("{SHAPE}data Box<A>(v: A) provides Shape {{ func area(s: Box<Int>): Int = 1 }}"));
+    assert!(err.contains("must be generic over 'A', but a member fixes it to Int"), "{err}");
+}
+
+#[test]
+fn a_generic_impl_member_cannot_add_binders() {
+    let err = type_error(&format!("{SHAPE}data Box<A>(v: A) provides Shape {{ func area<T>(s: Box<A>): Int = 1 }}"));
+    assert!(err.contains("can't declare its own type parameters"), "{err}");
+}
+
+/// Left out deliberately: the operator and display rewrites that call
+/// built-in members run after monomorphization, too late to instantiate a
+/// generic member.
+#[test]
+fn a_builtin_trait_body_on_a_generic_type_is_rejected() {
+    let err = type_error("data Box<A>(v: A) provides Num { func add(a: Box<A>, b: Box<A>): Box<A> = a }\n1");
+    assert!(err.contains("a 'Num' body for the generic type 'Box' isn't supported yet"), "{err}");
+}

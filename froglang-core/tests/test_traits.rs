@@ -418,23 +418,20 @@ fn a_trait_member_must_mention_self() {
     );
 }
 
+/// Supported since Stage 6's follow-up — the full set of cases lives in
+/// `tests/test_generics_stage3.rs`.
 #[test]
-fn implementing_a_trait_for_a_generic_type_is_rejected_explicitly() {
+fn implementing_a_trait_for_a_generic_type_works() {
     let src = "\
         trait Shape { func area(s: Self): Int }\n\
         data Box<A>(v: A) provides Shape { func area(b: Box<A>): Int = 1 }\n\
-        1";
-    assert!(
-        type_error(src).contains("is generic; implementing a trait for a generic type isn't supported yet"),
-        "unexpected: {}", type_error(src)
-    );
+        print(\"${Box(v = 2).area()}\")";
+    assert_eq!(run(src), "1\n");
 }
 
 #[test]
 fn a_generic_type_may_still_be_granted_a_marker_trait() {
-    // The rejection above is about *members*, which would have to be generic
-    // over binders that aren't in scope in an impl body. A bare marker grant
-    // supplies none, so it stays legal on a generic type.
+    // A bare marker grant supplies no members, so it needs no binders.
     let src = r#"
 data Box<T>(v: T) provides Error
 print(Box(v=3).v)

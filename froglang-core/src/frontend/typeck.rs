@@ -3258,9 +3258,21 @@ impl TypeChecker {
     /// letting an impl member write `Self` itself. Legal for every type an
     /// impl can target, since `grant_key`'s answer is always a spellable
     /// type name (a declared `data` name, or a primitive's).
-    fn substitute_self_expr(ty: &mut Spanned<TypeExpr>, type_name: &str) {
-        for name in ty.item.names_mut() {
-            if name == SELF_BINDER { *name = type_name.to_string(); }
+    ///
+    /// For a generic type the replacement is the type applied to its own
+    /// binders (`Self` ⇒ `Box<A>`), which the impl's members are generic
+    /// over — see `register_impl`.
+    fn substitute_self_expr(ty: &mut Spanned<TypeExpr>, with: &TypeExpr) {
+        match &mut ty.item {
+            TypeExpr::Name(n) if n == SELF_BINDER => ty.item = with.clone(),
+            TypeExpr::Name(_) => {}
+            TypeExpr::Apply(_, args) => for a in args { Self::substitute_self_expr(a, with); },
+            TypeExpr::Union(ms) => for m in ms { Self::substitute_self_expr(m, with); },
+            TypeExpr::Optional(inner) => Self::substitute_self_expr(inner, with),
+            TypeExpr::Func(ps, r) => {
+                for p in ps { Self::substitute_self_expr(p, with); }
+                Self::substitute_self_expr(r, with);
+            }
         }
     }
 
@@ -3291,9 +3303,17 @@ impl TypeChecker {
             let span = s.span;
             match s.item {
                 Expression::ImplDecl(i) => {
-                    let self_ty = self.resolve_type_expr(&i.self_ty)?;
+                    // `provides T for Box<A>`: a generic type applied to bare
+                    // names that aren't types names the impl's binders.
+                    let binders = self.impl_binders(&i.self_ty);
+                    let self_ty = if binders.is_empty() {
+                        self.resolve_type_expr(&i.self_ty)?
+                    } else {
+                        let TypeExpr::Apply(name, _) = &i.self_ty.item else { unreachable!("impl_binders checked") };
+                        Type::strukt(name)
+                    };
                     let before = self.linear_impl_keys(&i.traits);
-                    let members = self.register_impl(&i.traits, &self_ty, i.members, span)?;
+                    let members = self.register_impl(&i.traits, &self_ty, &binders, i.members, span)?;
                     let name = i.self_ty.item.to_string();
                     self.record_linear_grants(before, &name, span, &mut linear_grants);
                     out.extend(members);
@@ -3311,6 +3331,7 @@ impl TypeChecker {
                             .unwrap_or_else(|| Type::strukt(&d.name))
                     };
                     let provides = d.provides.clone();
+                    let d_for_binders = d.type_params.clone();
                     out.push(Spanned::from(Expression::DataDecl(d), span));
                     if !provides.is_empty() {
                         let before = self.linear_impl_keys(&provides);
@@ -3318,7 +3339,8 @@ impl TypeChecker {
                             Some(Expression::DataDecl(d)) => d.name.clone(),
                             _ => unreachable!("pushed just above"),
                         };
-                        let lowered = self.register_impl(&provides, &self_ty, members, span)?;
+                        let binders = d_for_binders;
+                        let lowered = self.register_impl(&provides, &self_ty, &binders, members, span)?;
                         self.record_linear_grants(before, &name, span, &mut linear_grants);
                         out.extend(lowered);
                     }
@@ -3329,6 +3351,25 @@ impl TypeChecker {
         self.require_abort_for_linear(&linear_grants)?;
         *stmts = out;
         Ok(())
+    }
+
+    /// The binders an impl's written self type names: `Box<A, B>` where
+    /// `Box` is a generic struct and each argument is a bare name that is
+    /// not itself a type. Empty otherwise (including `Box<Int>`, which is
+    /// an instantiation, not a binder list).
+    fn impl_binders(&self, self_ty: &Spanned<TypeExpr>) -> Vec<TypeParam> {
+        let TypeExpr::Apply(name, args) = &self_ty.item else { return Vec::new() };
+        if !self.struct_type_params.get(name).is_some_and(|p| !p.is_empty()) { return Vec::new(); }
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            match &a.item {
+                TypeExpr::Name(n) if !self.struct_templates.contains_key(n) && !self.union_defs.contains_key(n)
+                    && !matches!(n.as_str(), "Int" | "Float" | "Bool" | "Str" | "None") =>
+                    out.push(TypeParam { name: n.clone(), bounds: Vec::new() }),
+                _ => return Vec::new(),
+            }
+        }
+        out
     }
 
     /// The keys `Linear` is implemented under, when `traits` is about to
@@ -3398,6 +3439,7 @@ impl TypeChecker {
         &mut self,
         traits: &[String],
         self_ty: &Type,
+        binders: &[TypeParam],
         members: Vec<Spanned<Expression>>,
         span: Span,
     ) -> Result<Vec<Spanned<Expression>>, Spanned<TypeError>> {
@@ -3415,20 +3457,84 @@ impl TypeChecker {
                 "'{}' can't implement a trait — only a declared type or a primitive can", self_ty
             )));
         };
-        if !members.is_empty()
-            && (matches!(self_ty, Type::Named { args, .. } if !args.is_empty())
-                || self.struct_type_params.get(&type_key).map(|p| !p.is_empty()).unwrap_or(false))
-        {
-            // A member of a generic type's impl would have to be generic over
-            // that type's binders, which are not in scope in an impl body and
-            // have no syntax there. Rejected explicitly rather than
-            // mistyped — the same call `hoist_data_decls` makes about generic
-            // unions (`TRAITS.md` Stage 3a). A bare marker grant supplies no
-            // members, so it has nothing to be generic over and stays legal.
-            return Err(err(format!(
-                "'{}' is generic; implementing a trait for a generic type isn't supported yet", type_key
-            )));
+        // An impl for a generic type (`data Box<A> provides Shape { ... }`,
+        // or `provides Shape for Box<A> { ... }`): every member becomes a
+        // generic function over the type's binders, written with the
+        // declaration's own binder names, and is monomorphized per use like
+        // any other generic `func` (`TRAITS.md` Stage 3b). A bare marker
+        // grant supplies no members and needs none of this.
+        let type_arity = self.struct_type_params.get(&type_key).map(|p| p.len()).unwrap_or(0);
+        let generic = !members.is_empty() && type_arity > 0;
+        if generic {
+            if binders.len() != type_arity {
+                return Err(err(format!(
+                    "'{}' is generic; name its type parameters in the impl, e.g. `provides {} for {}<{}> {{ ... }}`",
+                    type_key, traits.join(", "), type_key,
+                    (0..type_arity).map(|i| ((b'A' + i as u8) as char).to_string()).collect::<Vec<_>>().join(", ")
+                )));
+            }
+            if let Some(b) = traits.iter().find(|t| self.traits.get(*t).is_some_and(|d| d.builtin.is_some())) {
+                // The operator and notation rewrites that call these members
+                // run after monomorphization, too late to instantiate one.
+                return Err(err(format!(
+                    "a '{}' body for the generic type '{}' isn't supported yet", b, type_key
+                )));
+            }
         }
+        let binders: &[TypeParam] = if generic { binders } else { &[] };
+        // The impl's `Self`, both as a type and as source text. For a generic
+        // type, `Self` is the type applied to its binders, each a placeholder
+        // in `type_param_scope` while the members' annotations are checked,
+        // so `s: Box<A>` resolves to exactly the expected `Self`.
+        let outer_scope = self.type_param_scope.clone();
+        let (self_ty, self_expr) = if generic {
+            let mut args = Vec::with_capacity(binders.len());
+            for b in binders {
+                let bounds = self.resolve_bounds(&b.bounds, span)?;
+                let var = self.fresh_bounded_var(bounds);
+                self.type_param_scope.insert(b.name.clone(), var.clone());
+                args.push(var);
+            }
+            let expr = TypeExpr::Apply(
+                type_key.clone(),
+                binders.iter().map(|b| Spanned::from(TypeExpr::Name(b.name.clone()), span)).collect(),
+            );
+            (Type::Named { name: type_key.clone(), args }, expr)
+        } else {
+            (self_ty.clone(), TypeExpr::Name(type_key.clone()))
+        };
+        let result = self.register_impl_members(traits, &self_ty, &self_expr, binders, &type_key, members, span);
+        self.type_param_scope = outer_scope;
+        // Checking a member against `Self` unifies, so `s: Box<Int>` would
+        // quietly pin the binder: the impl must stay generic over it.
+        if let (Ok(_), Type::Named { args, .. }) = (&result, &self_ty) {
+            for (b, var) in binders.iter().zip(args) {
+                let resolved = self.lookup(var);
+                if !matches!(resolved, Type::TypeVar { .. }) {
+                    return Err(err(format!(
+                        "an impl for the generic type '{}' must be generic over '{}', but a member fixes it to {} — write `{}` where the member says {}",
+                        type_key, b.name, resolved, b.name, resolved
+                    )));
+                }
+            }
+        }
+        result
+    }
+
+    /// `register_impl`'s body, once the impl's `Self` is settled.
+    #[allow(clippy::too_many_arguments)]
+    fn register_impl_members(
+        &mut self,
+        traits: &[String],
+        self_ty: &Type,
+        self_expr: &TypeExpr,
+        binders: &[TypeParam],
+        type_key: &str,
+        members: Vec<Spanned<Expression>>,
+        span: Span,
+    ) -> Result<Vec<Spanned<Expression>>, Spanned<TypeError>> {
+        let err = |msg: String| Spanned::from(TypeError { msg }, span);
+        let type_key = type_key.to_string();
 
         // Resolve the listed traits. A built-in among them is not itself a
         // problem — it can be granted alongside a trait that does have a
@@ -3556,11 +3662,11 @@ impl TypeChecker {
                 let symbol = Self::member_symbol(&type_key, &m.name);
                 match supplied.remove(&m.name) {
                     Some(decl) => {
-                        let renamed = self.check_impl_member(decl, m, self_ty, &type_key, &symbol, &item_subst)?;
+                        let renamed = self.check_impl_member(decl, m, self_ty, self_expr, binders, &symbol, &item_subst)?;
                         out.push(renamed);
                     }
                     None if m.has_default() => {
-                        out.push(self.specialize_default(m, &type_key, &symbol, span)?);
+                        out.push(self.specialize_default(m, self_expr, binders, &symbol, span)?);
                     }
                     // A built-in operator trait's members are each optional:
                     // `Vec2` can have `+` without `/`. Using an operator
@@ -3619,7 +3725,8 @@ impl TypeChecker {
     fn specialize_default(
         &mut self,
         sig: &TraitMemberSig,
-        type_key: &str,
+        self_expr: &TypeExpr,
+        binders: &[TypeParam],
         symbol: &str,
         span: Span,
     ) -> Result<Spanned<Expression>, Spanned<TypeError>> {
@@ -3629,17 +3736,18 @@ impl TypeChecker {
             let mut ty = p.ty.clone().ok_or_else(|| Spanned::from(TypeError {
                 msg: format!("Parameter '{}' of trait member '{}' needs a type annotation", p.name, sig.name)
             }, span))?;
-            Self::substitute_self_expr(&mut ty, type_key);
+            Self::substitute_self_expr(&mut ty, self_expr);
             params.push(Parameter { name: p.name.clone(), ty: Some(ty), mutable: p.mutable });
         }
         let return_type = sig.decl.return_type.clone().map(|mut rt| {
-            Self::substitute_self_expr(&mut rt, type_key);
+            Self::substitute_self_expr(&mut rt, self_expr);
             rt
         });
-        let func = Spanned::from(
+        let mut func = Spanned::from(
             Expression::function_with_return(params, *default, return_type),
             span,
         );
+        if let Expression::Function(f) = &mut func.item { f.type_params = binders.to_vec(); }
         Ok(Spanned::from(
             Expression::assign(
                 Spanned::from(Expression::literal(Token::Identifier(symbol.to_string())), span),
@@ -3676,7 +3784,8 @@ impl TypeChecker {
         decl: Spanned<Expression>,
         sig: &TraitMemberSig,
         self_ty: &Type,
-        type_key: &str,
+        self_expr: &TypeExpr,
+        binders: &[TypeParam],
         symbol: &str,
         item_subst: &HashMap<String, Type>,
     ) -> Result<Spanned<Expression>, Spanned<TypeError>> {
@@ -3684,6 +3793,18 @@ impl TypeChecker {
         let err = |msg: String| Spanned::from(TypeError { msg }, span);
         let Expression::Assign(mut a) = decl.item else { unreachable!("checked by impl_member_name") };
         let Expression::Function(f) = &mut a.value.item else { unreachable!("checked by impl_member_name") };
+        // A member of a generic type's impl is generic over that type's
+        // binders (`Box$area<A>`), monomorphized per use like any generic
+        // `func`. Its own extra binders would need per-member schemes.
+        if !binders.is_empty() {
+            if !f.type_params.is_empty() {
+                return Err(err(format!(
+                    "member '{}' of a generic type's impl can't declare its own type parameters — it is already generic over the type's",
+                    sig.name
+                )));
+            }
+            f.type_params = binders.to_vec();
+        }
 
         if f.params.len() != sig.params.len() {
             return Err(err(format!(
@@ -3700,7 +3821,7 @@ impl TypeChecker {
             match &p.ty {
                 Some(_) => {
                     let mut ann = p.ty.clone().expect("just matched Some");
-                    Self::substitute_self_expr(&mut ann, type_key);
+                    Self::substitute_self_expr(&mut ann, self_expr);
                     let got = self.resolve_type_expr(&ann)?;
                     // `unify`, not `==`: `expected` may still carry an
                     // unbound fresh variable for one of the trait's own
@@ -3739,7 +3860,7 @@ impl TypeChecker {
                             "parameter '{}' of member '{}' needs a type annotation", p.name, sig.name
                         )));
                     };
-                    Self::substitute_self_expr(&mut ann, type_key);
+                    Self::substitute_self_expr(&mut ann, self_expr);
                     p.ty = Some(ann);
                 }
             }
@@ -3757,7 +3878,7 @@ impl TypeChecker {
         match &f.return_type {
             Some(_) => {
                 let mut ann = f.return_type.clone().expect("just matched Some");
-                Self::substitute_self_expr(&mut ann, type_key);
+                Self::substitute_self_expr(&mut ann, self_expr);
                 let got = self.resolve_type_expr(&ann)?;
                 if !self.bind_item_template(&expected_ret, &got) {
                     return Err(err(format!(
@@ -3774,7 +3895,7 @@ impl TypeChecker {
                     )));
                 }
                 if let Some(mut ann) = sig.decl.return_type.clone() {
-                    Self::substitute_self_expr(&mut ann, type_key);
+                    Self::substitute_self_expr(&mut ann, self_expr);
                     f.return_type = Some(ann);
                 }
             }
@@ -5689,6 +5810,10 @@ impl TypeChecker {
             let new_return = self.lookup(&template.return_type).substitute(&mapping);
             let mut new_body = template.body.clone();
             self.substitute_types_deep(&mut new_body, &mapping);
+            // A member call through a bound names its impl now, so that a
+            // member which is itself generic (an impl for a generic type,
+            // `Box$area<A>`) is queued for instantiation just below.
+            self.resolve_bound_members(&mut new_body, span)?;
 
             // The clone's binders are concrete now, so any generic call it
             // contains finally names a real instantiation. Queue those.
@@ -6076,7 +6201,10 @@ impl TypeChecker {
                 return;
             };
             match self.member_index.get(&(key, member.clone())) {
-                Some((owner, symbol)) if owner == &trait_name => *name = symbol.clone(),
+                // A generic member (an impl for a generic type) is named by
+                // its template symbol, so the instantiation loop finds it.
+                Some((owner, symbol)) if owner == &trait_name =>
+                    *name = self.ctx.symbol(symbol).unwrap_or(symbol).to_string(),
                 // No body for a built-in member: its built-in behaviour, as
                 // the notation placeholder `desugar_notation` expands next.
                 None if trait_name == "Show" && member == "show" => *name = Notation::Interp.callee().to_string(),

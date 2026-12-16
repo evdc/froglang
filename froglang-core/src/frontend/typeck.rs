@@ -1667,7 +1667,7 @@ impl TypeChecker {
             }
         });
         let mut stmts = stmts.clone();
-        self.hoist_declarations(&mut stmts).expect("the compiler prelude must type-check");
+        self.hoist_declarations(&mut stmts, false).expect("the compiler prelude must type-check");
     }
 
     /// `Iterable<Item>`/`Container<Item>` (`RANGES.md` Stage 2) — seeded by
@@ -4646,12 +4646,12 @@ impl TypeChecker {
     /// annotation field can be typed by a union declared beside it
     /// (`annotation deny(lints: List<Lint>)`), and an argument can name one
     /// of its variants.
-    fn hoist_declarations(&mut self, stmts: &mut Vec<Spanned<Expression>>) -> Result<(), Spanned<TypeError>> {
+    fn hoist_declarations(&mut self, stmts: &mut Vec<Spanned<Expression>>, nested: bool) -> Result<(), Spanned<TypeError>> {
         self.pending_annotations.clear();
         self.pending_consts.clear();
         self.hoisted_consts.clear();
         let result = (|| {
-            self.collect_annotations(stmts);
+            self.collect_annotations(stmts, nested);
             self.collect_consts(stmts)?;
             self.hoist_trait_names(stmts)?;
             self.hoist_data_decls(stmts)?;
@@ -4741,7 +4741,12 @@ impl TypeChecker {
     /// list only — a nested block runs its own `hoist_declarations` — so
     /// every pass downstream sees only the plain `DataDecl`/`Assign`/etc
     /// nodes it already knows how to handle.
-    fn collect_annotations(&mut self, stmts: &mut [Spanned<Expression>]) {
+    ///
+    /// `nested` is true for a block inside a function body or expression:
+    /// a function declared there is keyed by its span (its parameters by
+    /// `name@span`), so it neither replaces nor collides with the
+    /// top-level function of the same name.
+    fn collect_annotations(&mut self, stmts: &mut [Spanned<Expression>], nested: bool) {
         for s in stmts.iter_mut() {
             let mut anns = Vec::new();
             // `while`, not `if`: annotations can nest (an annotated
@@ -4755,9 +4760,16 @@ impl TypeChecker {
                 anns.extend(d.annotations);
                 s.item = d.target.item;
             }
-            let target = Self::annotation_target_of(&s.item, s.span);
-            // A redeclared function (a later REPL entry) replaces its
-            // annotations rather than accumulating them.
+            let mut target = Self::annotation_target_of(&s.item, s.span);
+            let mut param_owner = None;
+            if nested {
+                if let AnnotationTarget::Function(name) = &target {
+                    param_owner = Some(format!("{}@{:?}", name, s.span));
+                    target = AnnotationTarget::Statement(s.span);
+                }
+            }
+            // A redeclared top-level function (a later REPL entry) replaces
+            // its annotations rather than accumulating them.
             if let AnnotationTarget::Function(name) = &target {
                 let name = name.clone();
                 self.annotation_table.retain(|k, _| match k {
@@ -4769,7 +4781,7 @@ impl TypeChecker {
             for ann in anns {
                 self.pending_annotations.push(PendingAnnotation { target: target.clone(), ann, span: s.span });
             }
-            self.collect_param_annotations(&s.item, s.span);
+            self.collect_param_annotations(&s.item, s.span, param_owner.as_deref());
         }
     }
 
@@ -4788,7 +4800,7 @@ impl TypeChecker {
     /// Queue the parameter annotations of every function `item` declares:
     /// a `func`, or the members of a `trait`, an inline `provides { ... }`
     /// body, or a standalone `provides ... for T { ... }`.
-    fn collect_param_annotations(&mut self, item: &Expression, span: Span) {
+    fn collect_param_annotations(&mut self, item: &Expression, span: Span, owner_override: Option<&str>) {
         let queue = |pending: &mut Vec<PendingAnnotation>, function: &str, params: &[Parameter]| {
             for p in params {
                 for ann in &p.annotations {
@@ -4812,7 +4824,7 @@ impl TypeChecker {
         match item {
             Expression::Assign(a) => {
                 if let (Expression::Function(f), Some(name)) = (&a.value.item, a.target.item.get_identifier()) {
-                    queue(&mut self.pending_annotations, name, &f.params);
+                    queue(&mut self.pending_annotations, owner_override.unwrap_or(name), &f.params);
                 }
             }
             Expression::TraitDecl(t) => {
@@ -5236,10 +5248,12 @@ impl TypeChecker {
                     provided.push((fname.to_string(), cv));
                 }
                 Expression::Literal(LiteralExpr { token: Token::Identifier(fname) })
-                    if field_defs.iter().any(|(n, t)| n == fname && matches!(self.lookup(t), Type::Bool)) =>
+                    if field_defs.iter().any(|(n, t)| *n == Self::declared_name(fname) && matches!(self.lookup(t), Type::Bool)) =>
                 {
-                    // `#json(skip)` sugar for `skip=true`.
-                    provided.push((fname.clone(), ConstValue::Bool(true)));
+                    // `#json(skip)` sugar for `skip=true`. The module
+                    // rewrite may have mangled `skip` (the module also
+                    // declares one), so compare the source spelling.
+                    provided.push((Self::declared_name(fname), ConstValue::Bool(true)));
                 }
                 _ if ann.args.len() == 1 && field_defs.len() == 1 => {
                     // Single positional value sugar: `#rename("x")`.
@@ -5249,7 +5263,7 @@ impl TypeChecker {
                     provided.push((field_defs[0].0.clone(), cv));
                 }
                 _ => return Err(Spanned::from(TypeError {
-                    msg: format!("annotation '#{}' requires named fields, e.g. #{}(field=value)", ann.name, ann.name)
+                    msg: format!("annotation '#{}' requires named fields, e.g. #{}(field=value)", Self::declared_name(&ann.name), Self::declared_name(&ann.name))
                 }, arg.span)),
             }
         }
@@ -6273,7 +6287,7 @@ impl TypeChecker {
         let span = expr.span;
         match expr.item {
             Expression::Block(mut stmts) => {
-                self.hoist_declarations(&mut stmts)?;
+                self.hoist_declarations(&mut stmts, false)?;
                 let consts = std::mem::take(&mut self.hoisted_consts);
                 self.bind_hoisted_consts(consts);
                 let mut lowered = Vec::with_capacity(stmts.len());
@@ -11648,7 +11662,7 @@ impl TypeChecker {
     // top-level program/REPL entry goes through
     // `check_and_lower_entry` instead, which does not scope.
     fn lower_block(&mut self, mut stmts: Vec<Spanned<Expression>>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        self.hoist_declarations(&mut stmts)?;
+        self.hoist_declarations(&mut stmts, true)?;
         let consts = std::mem::take(&mut self.hoisted_consts);
         let lowered = self.in_scope(|t| -> Result<Vec<Spanned<TypedExpr>>, Spanned<TypeError>> {
             t.bind_hoisted_consts(consts);

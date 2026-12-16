@@ -364,13 +364,17 @@ Tests: `froglang-core/tests/test_comptime.rs`. Everything is in `typeck.rs` unle
 **Syntax.** `plans/SYNTAX.md` is not implemented, so the forms are spelled in today's syntax:
 `data` (not `type`), `const if C then A else B`, `const for x in E (if C) do body`. An `else if`
 chained onto a `const if` is const too. Explicit type arguments are `f<T>(...)`: `<` after a name
-is parsed speculatively (`Grammar::try_type_args`) and kept only when a complete type list is
-followed directly by `(`, so `a < b` is unaffected. `x.annotation(#a)` parses although
+is parsed speculatively (`Grammar::try_type_args`) and kept only when `<` touches the name (no
+whitespace), a complete type list follows, and `>` touches the `(`, so `a < b` and
+`[a < b, c > (a)]` stay comparisons (`f<T>(x)` must be written tight). `x.annotation(#a)` parses although
 `annotation` is a keyword.
 
 **Stage 1: annotation table.** `AnnotationTarget` (type, field, variant, function, parameter,
 other statement) → `Vec<AnnotationValue>` (name and every field's `ConstValue`, defaults filled
-in), read through `TypeChecker::annotations_on` / `annotation_table`. Uses are collected while a
+in), read through `TypeChecker::annotations_on` / `annotation_table`. Top-level functions are keyed
+by bare name (a redeclaration replaces them); a function declared in a nested block is keyed by its
+span (`Statement`), so it never clobbers a same-named top-level function. In an imported module a
+bare-Bool shorthand (`#json(skip)`) is matched by its source spelling. Uses are collected while a
 block's declarations are hoisted and validated once every `data` and `annotation` declaration of
 the block is known (`hoist_declarations`), so an annotation field may be typed by a union
 declared beside it. Field owners use `struct_templates` keys (`Shape.Circle` for a variant's

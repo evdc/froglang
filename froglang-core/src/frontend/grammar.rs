@@ -39,9 +39,12 @@ impl Grammar {
     /// (`plans/COMPTIME.md` §8). `<` after a name is ambiguous with
     /// less-than, so this is speculative: it commits only when a complete
     /// `<types>` is followed directly by `(`, and otherwise rolls back and
-    /// leaves `<` to the comparison operator.
+    /// leaves `<` to the comparison operator. To keep `[a < b, c > (a)]`
+    /// and `f(x < y, z > (w))` comparisons, both brackets must be written
+    /// tight: no whitespace between the name and `<`, nor between `>` and `(`.
     fn try_type_args(parser: &mut Parser, callee: Spanned<Expression>) -> ParseResult {
         if !parser.check(&Token::Lt) { return Ok(callee); }
+        if parser.current_token.span.start != callee.span.end { return Ok(callee); }
         let snapshot = parser.snapshot();
         let attempt = (|| -> Result<(Vec<Spanned<TypeExpr>>, Span), Spanned<ParseError>> {
             parser.advance()?;
@@ -51,7 +54,8 @@ impl Grammar {
                 args.push(Self::type_expr(parser)?);
             }
             let close = Self::expect_close_angle(parser)?;
-            if !parser.check(&Token::LeftParen) || parser.current_starts_joined_line() {
+            if !parser.check(&Token::LeftParen) || parser.current_starts_joined_line()
+                || parser.current_token.span.start != close.end {
                 return Err(Spanned::from(ParseError::ExpectedExpression, close));
             }
             Ok((args, close))

@@ -208,6 +208,18 @@ fn a_variant_argument_declared_in_an_imported_module_resolves() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n");
 }
 
+#[test]
+fn a_bare_bool_shorthand_survives_a_same_named_module_declaration() {
+    let dir = std::env::temp_dir().join(format!("frog_comptime_bool_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("lib.frog"), "annotation json(skip: Bool = false, name: Str = \"\")\nfunc skip(): Int = 1\ndata Q(a: Int #json(skip))\n").unwrap();
+    std::fs::write(dir.join("main.frog"), "import \"./lib.frog\" as lib\nprint(1)\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_froglang-core"))
+        .args(["run", dir.join("main.frog").to_str().unwrap()]).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 // ── REPL behaviour ──────────────────────────────────────────────────────────
 
 #[test]
@@ -224,6 +236,22 @@ fn a_failed_entry_records_nothing() {
     let mut st = state("annotation tool(description: Str)\n1");
     assert!(st.eval("#tool(\"t\")\nfunc f(x: Int): Int = x + \"a\"\n1").is_err());
     assert!(on(&st, AnnotationTarget::Function("f".into())).is_empty());
+}
+
+#[test]
+fn a_nested_function_does_not_clear_the_outer_functions_annotations() {
+    let st = state("annotation tag(name: Str)\n#tag(\"outer\")\nfunc helper(x: Int): Int = x + 1\nfunc g(): Int = {\n    func helper(y: Int): Int = y * 2\n    helper(3)\n}\n1");
+    let a = on(&st, AnnotationTarget::Function("helper".into()));
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].get("name"), Some(&s("outer")));
+}
+
+#[test]
+fn same_named_nested_functions_do_not_collide() {
+    let st = state("annotation tag(name: Str)\nfunc a(): Int = {\n    #tag(\"a\")\n    func h(): Int = 1\n    h()\n}\nfunc b(): Int = {\n    #tag(\"b\")\n    func h(): Int = 2\n    h()\n}\n1");
+    let tagged: Vec<_> = st.tc.annotation_table().values().flatten().filter(|v| v.name == "tag").collect();
+    assert_eq!(tagged.len(), 2);
+    assert!(on(&st, AnnotationTarget::Function("h".into())).is_empty());
 }
 
 // ── stage 2: `const` declarations and constant evaluation ───────────────────
@@ -537,6 +565,12 @@ fn explicit_type_arguments_on_an_ordinary_generic() {
 fn less_than_still_parses_as_comparison() {
     assert_eq!(out("let i = 3\nlet n = 4\nprint(i < n)\nprint(i<n)\nprint(i < n and n > i)\nfunc lt(a: Int, b: Int): Bool = a < b\nprint(lt(1, 2))"),
         "true\ntrue\ntrue\ntrue\n");
+}
+
+#[test]
+fn comparisons_in_lists_and_arguments_are_not_type_arguments() {
+    assert_eq!(out("let a = 1\nlet b = 2\nlet c = 3\nprint([a < b, c > (a)])"), "[true, true]\n");
+    assert_eq!(out("func f(p: Bool, q: Bool): Bool = p and q\nlet x = 1\nlet y = 2\nlet z = 3\nlet w = 0\nprint(f(x < y, z > (w)))"), "true\n");
 }
 
 // ── errors ──────────────────────────────────────────────────────────────────

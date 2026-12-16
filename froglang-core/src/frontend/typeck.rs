@@ -2390,6 +2390,18 @@ impl TypeChecker {
         // explicitly instead — this whole-union-to-union widening just
         // isn't implemented yet (unlike widening a single member in).
         if matches!(from, Type::Union(_)) {
+            // ...unless the union-typed value is *control flow* whose
+            // every leaf was itself just widened from a plain member —
+            // the nested `if a then E(..) else if b then F(..) else n`
+            // case, where the inner `if` joins to `Int | F` and the outer
+            // one then needs `Int | E | F`. No boxed value ever has to be
+            // re-tagged there: the widening distributes into the
+            // branches, each leaf's original `Widen` is peeled back off,
+            // and the plain member underneath is boxed straight into
+            // `target` under `target`'s own tag numbering.
+            if let Some(widened) = self.widen_into_branches(lowered, &target)? {
+                return Ok(widened);
+            }
             return Err(Spanned::from(TypeError {
                 msg: format!("widening a union-typed value ({}) into a different union ({}) is not yet supported", from, target)
             }, span));
@@ -2399,6 +2411,43 @@ impl TypeChecker {
             TypedExpr { id: 0, ty: target.clone(), kind: TypedExprKind::Widen { value: Box::new(lowered), tag: tag as u32 } },
             span,
         ))
+    }
+
+    /// `lower_widen`'s union-to-union fallback: push a widening into
+    /// `target` down through a union-typed node's control flow instead of
+    /// re-tagging the boxed value it produces. Handles exactly the node
+    /// shapes whose result is built from sub-expressions that each went
+    /// through `lower_widen` themselves:
+    ///
+    /// - `Widen { value, .. }` — the value underneath is a plain member;
+    ///   drop the old box and box it into `target` instead.
+    /// - `Conditional` with both branches (which is also what `match` and
+    ///   `if x is P then ..` desugar to) — widen each branch.
+    /// - `Block` — widen its tail expression, the block's value.
+    ///
+    /// Each recursion goes back through `lower_widen`, so a `Never` branch
+    /// stays `Never`, a branch that's a plain member is boxed directly, and
+    /// a leaf that's union-typed for any other reason (a variable, a call)
+    /// still gets the "not yet supported" rejection, naming that leaf.
+    /// `None` when `lowered` isn't one of these shapes at all.
+    fn widen_into_branches(&self, lowered: Spanned<TypedExpr>, target: &Type) -> Result<Option<Spanned<TypedExpr>>, Spanned<TypeError>> {
+        let span = lowered.span;
+        let id = lowered.item.id;
+        let kind = match lowered.item.kind {
+            TypedExprKind::Widen { value, .. } => return self.lower_widen(*value, target).map(Some),
+            TypedExprKind::Conditional { cond, true_branch, false_branch: Some(fb) } => TypedExprKind::Conditional {
+                cond,
+                true_branch:  Box::new(self.lower_widen(*true_branch, target)?),
+                false_branch: Some(Box::new(self.lower_widen(*fb, target)?)),
+            },
+            TypedExprKind::Block(mut stmts) if !stmts.is_empty() => {
+                let tail = stmts.pop().expect("checked non-empty");
+                stmts.push(self.lower_widen(tail, target)?);
+                TypedExprKind::Block(stmts)
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(Spanned::from(TypedExpr { id, ty: target.clone(), kind }, span)))
     }
 
     /// Type-check *and* lower `expr` against a known expected type — the

@@ -16,9 +16,13 @@
 //!   * `<T: Bound>` binders on `func` and `data`, and the requirement that
 //!     declared bounds cover the inferred ones.
 //!
-//! Deliberately *not* covered, because it isn't built (see TRAITS.md Stage 6):
-//! operators desugaring to member calls, structural `Show`, `Error::message`,
-//! and user impls of `Num`. Those keep their current intrinsic paths.
+//!   * Operators as trait members (TRAITS.md Stage 6): a declared type's
+//!     `provides Num { ... }` body gives it `+ - * /` and unary `-`, each
+//!     desugared to a call of the matching member; primitives keep their
+//!     intrinsic paths.
+//!   * User `Show` and `Error.message` (TRAITS.md Stage 6): a `show` body is
+//!     how `print` and interpolation display a type (never `repr`, which
+//!     stays canonical); `message` defaults to that display form.
 
 mod common;
 use common::run;
@@ -414,23 +418,20 @@ fn a_trait_member_must_mention_self() {
     );
 }
 
+/// Supported since Stage 6's follow-up — the full set of cases lives in
+/// `tests/test_generics_stage3.rs`.
 #[test]
-fn implementing_a_trait_for_a_generic_type_is_rejected_explicitly() {
+fn implementing_a_trait_for_a_generic_type_works() {
     let src = "\
         trait Shape { func area(s: Self): Int }\n\
         data Box<A>(v: A) provides Shape { func area(b: Box<A>): Int = 1 }\n\
-        1";
-    assert!(
-        type_error(src).contains("is generic; implementing a trait for a generic type isn't supported yet"),
-        "unexpected: {}", type_error(src)
-    );
+        print(\"${Box(v = 2).area()}\")";
+    assert_eq!(run(src), "1\n");
 }
 
 #[test]
 fn a_generic_type_may_still_be_granted_a_marker_trait() {
-    // The rejection above is about *members*, which would have to be generic
-    // over binders that aren't in scope in an impl body. A bare marker grant
-    // supplies none, so it stays legal on a generic type.
+    // A bare marker grant supplies no members, so it needs no binders.
     let src = r#"
 data Box<T>(v: T) provides Error
 print(Box(v=3).v)
@@ -469,7 +470,9 @@ fn truthy_stays_internal_and_says_why() {
 
 #[test]
 fn a_builtin_trait_can_be_granted_but_not_given_a_body() {
-    let src = "data E(m: Str) provides Error { func f(e: E): Int = 1 }\n1";
+    // `Eq` has no members (`Num`/`Show`/`Error` do — see the Stage 6
+    // tests below), so any body for it is rejected with the reason.
+    let src = "data E(m: Str) provides Eq { func f(e: E): Int = 1 }\n1";
     assert!(
         type_error(src).contains("can be granted but not implemented with a body"),
         "unexpected: {}", type_error(src)
@@ -720,4 +723,229 @@ print(f(4))
 print(g(5))
 "#;
     assert_eq!(run(src), "8\n10\n");
+}
+
+// ── Operators as Num members (TRAITS.md Stage 6) ─────────────────────────
+
+const VEC2: &str = "data Vec2(x: Int, y: Int) provides Num {
+  func add(a: Vec2, b: Vec2): Vec2 = Vec2(x = a.x + b.x, y = a.y + b.y)
+  func sub(a: Vec2, b: Vec2): Vec2 = Vec2(x = a.x - b.x, y = a.y - b.y)
+  func neg(a: Vec2): Vec2 = Vec2(x = 0 - a.x, y = 0 - a.y)
+}
+";
+
+#[test]
+fn a_declared_type_gets_operators_from_its_num_members() {
+    let src = format!("{VEC2}
+let a = Vec2(x = 1, y = 2)
+let b = Vec2(x = 10, y = 20)
+let c = a + b - a
+let d = -c
+print(\"${{c.x}} ${{c.y}} ${{d.x}} ${{(a + a).y}}\")
+");
+    assert_eq!(run(&src), "10 20 -10 4\n");
+}
+
+#[test]
+fn an_operator_is_also_callable_as_its_member() {
+    let src = format!("{VEC2}
+let a = Vec2(x = 1, y = 2)
+print(\"${{a.add(a).x}} ${{Num.add(a, a).y}}\")
+");
+    assert_eq!(run(&src), "2 4\n");
+}
+
+#[test]
+fn a_num_bound_instantiated_at_a_declared_type_uses_its_members() {
+    let src = format!("{VEC2}
+func twice<T: Num>(t: T): T = t + t
+func total<T: Num>(xs: List<T>, z: T): T = {{
+  mut acc = z
+  for x in xs do acc = acc + x
+  acc
+}}
+let v = twice(Vec2(x = 3, y = 4))
+let s = total([Vec2(x = 1, y = 1), Vec2(x = 2, y = 2)], Vec2(x = 0, y = 0))
+print(\"${{v.x}} ${{v.y}} ${{twice(5)}} ${{s.y}}\")
+");
+    assert_eq!(run(&src), "6 8 10 3\n");
+}
+
+/// Operands that own heap data: the members are ordinary functions, so
+/// whether each borrows or consumes its operands is inferred as for any
+/// call, and the leak oracle (`run` sets `FROG_LEAK_CHECK`) holds.
+#[test]
+fn operator_members_on_heap_carrying_types_do_not_leak() {
+    let src = r#"
+data Bag(items: List<Str>) provides Num {
+  func add(a: Bag, b: Bag): Bag = {
+    mut out = a.items
+    for s in b.items do out.push(s)
+    Bag(items = out)
+  }
+  func sub(a: Bag, b: Bag): Bag = a
+  func neg(a: Bag): Bag = Bag(items = [])
+}
+let p = Bag(items = ["a", "b"])
+let q = Bag(items = ["c"])
+let r = p + q + p
+let s = r - q
+let t = -(s + s)
+print("${len(r.items)} ${len(s.items)} ${len(t.items)} ${len(p.items)} ${len(q.items)}")
+"#;
+    assert_eq!(run(src), "5 5 0 2 1\n");
+}
+
+#[test]
+fn a_nominal_union_can_provide_num() {
+    let src = r#"
+data M is A(n: Int) | B(n: Int) provides Num {
+  func add(a: M, b: M): M = match a { is M.A(n) then M.B(n = n) else a }
+}
+let x: M = M.A(n = 1)
+let y: M = M.B(n = 2)
+print(if x + y is M.B then "B" else "A")
+"#;
+    assert_eq!(run(src), "B\n");
+}
+
+#[test]
+fn an_operator_whose_member_is_missing_is_reported_at_the_operator() {
+    let err = type_error(&format!("{VEC2}\nVec2(x = 1, y = 1) * Vec2(x = 1, y = 1)"));
+    assert!(err.contains("Operator '*' on Vec2 needs the Num member 'mul'"), "{err}");
+}
+
+#[test]
+fn an_operator_member_missing_in_a_generic_instantiation_is_reported() {
+    let src = format!("{VEC2}\nfunc sq<T: Num>(t: T): T = t * t\nsq(Vec2(x = 1, y = 1))");
+    let out = common::run_raw(&src);
+    assert_ne!(out.status, Some(0));
+    assert!(out.stdout.contains("needs the Num member 'mul'"), "{}", out.stdout);
+}
+
+#[test]
+fn mixed_operands_on_a_declared_num_type_are_rejected() {
+    let err = type_error(&format!("{VEC2}\nVec2(x = 1, y = 1) + 2"));
+    assert!(err.contains("requires Vec2 on both sides, got Int"), "{err}");
+}
+
+#[test]
+fn num_cannot_be_given_a_body_for_a_primitive() {
+    let err = type_error("provides Num for Int { func add(a: Int, b: Int): Int = a }\n1");
+    assert!(err.contains("'Num' is built into Int"), "{err}");
+}
+
+#[test]
+fn a_num_member_must_match_the_trait_signature() {
+    let err = type_error("data V(x: Int) provides Num { func add(a: V, b: Int): V = a }\n1");
+    assert!(err.contains("parameter 'b' of member 'add'"), "{err}");
+    let err = type_error("data V(x: Int) provides Num { func plus(a: V, b: V): V = a }\n1");
+    assert!(err.contains("'plus' is not a member of Num"), "{err}");
+}
+
+#[test]
+fn a_declared_type_without_a_num_body_still_has_no_operators() {
+    let err = type_error("data V(x: Int)\nV(x = 1) + V(x = 2)");
+    assert!(err.contains("requires Num"), "{err}");
+}
+
+// ── User Show and Error.message (TRAITS.md Stage 6) ──────────────────────
+
+const POINT: &str = "data P(x: Int, y: Int) provides Show { func show(p: P): Str = \"<${p.x},${p.y}>\" }
+data Q(p: P, name: Str)
+let p = P(x = 1, y = 2)
+";
+
+#[test]
+fn a_user_show_is_how_print_and_interpolation_display_a_type() {
+    let src = format!("{POINT}
+print(p)
+print(\"p is ${{p}}\")
+print([p, p])
+print(Q(p = p, name = \"q\"))
+");
+    assert_eq!(run(&src), "<1,2>\np is <1,2>\n[<1,2>, <1,2>]\nQ(p=<1,2>, name=\"q\")\n");
+}
+
+/// `repr` is canonical notation: it never calls a user `show`, so
+/// `read(repr(x)) == x` still holds (`plans/DATA.md`).
+#[test]
+fn repr_ignores_a_user_show_and_the_law_holds() {
+    let src = format!("{POINT}
+print(repr(p))
+print(repr(Q(p = p, name = \"q\")))
+let r: P | ReadError = read(repr(p))
+print(r == p)
+");
+    assert_eq!(run(&src), "P(x=1, y=2)\nQ(p=P(x=1, y=2), name=\"q\")\ntrue\n");
+}
+
+#[test]
+fn show_is_callable_as_a_member_with_or_without_a_body() {
+    let src = format!("{POINT}
+print(p.show())
+print(Show.show(p))
+print(Q(p = p, name = \"n\").show())
+func f<T: Show>(t: T): Str = t.show()
+print(f(p))
+print(f(3))
+print(f(\"s\"))
+");
+    assert_eq!(run(&src), "<1,2>\n<1,2>\nQ(p=<1,2>, name=\"n\")\n<1,2>\n3\ns\n");
+}
+
+#[test]
+fn a_free_function_named_show_still_wins_over_the_builtin() {
+    let src = "data R(n: Int)\nfunc show(r: R): Str = \"free\"\nprint(R(n = 1).show())";
+    assert_eq!(run(src), "free\n");
+}
+
+#[test]
+fn a_show_member_must_return_str() {
+    let err = type_error("data P(x: Int) provides Show { func show(p: P): Int = 1 }\n1");
+    assert!(err.contains("member 'show' returns Int, but the trait says Str"), "{err}");
+}
+
+#[test]
+fn show_cannot_be_given_a_body_for_a_primitive() {
+    let err = type_error("provides Show for Int { func show(i: Int): Str = \"i\" }\n1");
+    assert!(err.contains("'Show' is built into Int"), "{err}");
+}
+
+#[test]
+fn error_message_uses_the_body_or_falls_back_to_display() {
+    let src = r#"
+data E(code: Int) provides Error { func message(e: E): Str = "E failed with ${e.code}" }
+data F(why: Str) provides Error
+data G(n: Int) provides Show, Error { func show(g: G): Str = "G#${g.n}" }
+func f(n: Int): Int | E | F | G = {
+  if n == 0 then return E(code = 7)
+  if n == 1 then return F(why = "nope")
+  if n == 2 then return G(n = 2)
+  n
+}
+for i in [0, 1, 2] do {
+  let r = f(i)
+  let m = r catch e -> e.message()
+  if m is Str then print(m) else none
+}
+print(E(code = 1).message())
+print(Error.message(F(why = "x")))
+func describe<T: Error>(t: T): Str = t.message()
+print(describe(E(code = 2)))
+print(describe(F(why = "y")))
+let ie = [1].get(5)
+let im = ie catch x -> x.message()
+if im is Str then print(im) else none
+"#;
+    assert_eq!(run(src),
+        "E failed with 7\nF(why=\"nope\")\nG#2\nE failed with 1\nF(why=\"x\")\nE failed with 2\nF(why=\"y\")\nIndexError(index=5, len=1)\n");
+}
+
+#[test]
+fn message_is_only_for_error_types() {
+    let err = type_error("data R(n: Int)\nR(n = 1).message()");
+    assert!(!err.is_empty());
+    let err = type_error("data E(n: Int) provides Error { func message(e: E): Int = 1 }\n1");
+    assert!(err.contains("member 'message' returns Int, but the trait says Str"), "{err}");
 }

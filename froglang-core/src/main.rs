@@ -78,14 +78,22 @@ fn stdlib_checker() -> (froglang_core::frontend::typeck::TypeChecker, Vec<frogla
     }
 }
 
-fn check(src: &str, path: Option<&std::path::Path>) {
+/// A program as the CLI subcommands see it: the resolved AST, plus the
+/// filename and source text diagnostics render carets against. `label` names
+/// an inline (non-file) program, e.g. `<check>`.
+struct Program {
+    ast: froglang_core::frontend::tokens::Spanned<froglang_core::frontend::expression::Expression>,
+    filename: String,
+    source: String,
+}
+
+fn load_program(src: &str, path: Option<&std::path::Path>, label: &str) -> Program {
     use froglang_core::frontend::modules;
     use froglang_core::frontend::expression::Expression;
     use froglang_core::frontend::tokens::{Span, Spanned};
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let base = path.map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.join("<check>"));
-
+    let base = path.map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.join(label));
     let stmts = match path {
         Some(p) => modules::resolve_file(p),
         None => modules::resolve_source(src, &base),
@@ -98,40 +106,54 @@ fn check(src: &str, path: Option<&std::path::Path>) {
         (Some(first), Some(last)) => first.span.merge(last.span),
         _ => Span::new((0, 0), (0, 0)),
     };
-    let ast = Spanned::from(Expression::Block(stmts), span);
+    let (filename, source) = match path {
+        Some(p) => (p.display().to_string(), std::fs::read_to_string(p).unwrap_or_default()),
+        None => (label.to_string(), src.to_string()),
+    };
+    Program { ast: Spanned::from(Expression::Block(stmts), span), filename, source }
+}
 
+fn check(src: &str, path: Option<&std::path::Path>) {
+    let program = load_program(src, path, "<check>");
     // `check` should not accept a program `run` rejects, so it runs every
     // rejecting pass `run` does, not just type-checking.
     let (mut tc, _) = stdlib_checker();
-    let (typed, _) = lower_checked_or_exit(&mut tc, ast, &froglang_core::frontend::conventions::builtin_borrowers());
+    let (typed, _) = lower_checked_or_exit(&mut tc, program, &froglang_core::frontend::conventions::builtin_borrowers());
     println!(":: {}", typed.item.ty);
 }
 
 /// Type-check `ast` as a whole program and run `frontend::pipeline::
 /// lower_checked`, the same passes `FrogState::eval_with_base` runs. Exits
-/// the process on a type error. Returns the tree and its parameter conventions.
+/// the process on a type error, rendered with a caret against the program's
+/// source exactly as `frog run` renders it. Returns the tree and its
+/// parameter conventions.
 fn lower_checked_or_exit(
     tc: &mut froglang_core::frontend::typeck::TypeChecker,
-    ast: froglang_core::frontend::tokens::Spanned<froglang_core::frontend::expression::Expression>,
+    program: Program,
     borrowers: &std::collections::HashSet<String>,
 ) -> (
     froglang_core::frontend::tokens::Spanned<froglang_core::frontend::typed_ast::TypedExpr>,
     froglang_core::frontend::conventions::Conventions,
 ) {
+    let Program { ast, filename, source } = program;
+    let exit_with = |e: froglang_core::frontend::tokens::Spanned<froglang_core::frontend::typeck::TypeError>| -> ! {
+        println!("Type error: {}", froglang_core::diagnostics::render_span(&filename, &source, e.span, &e.item.msg));
+        process::exit(1);
+    };
     let mut typed = match tc.check_and_lower(ast) {
         Ok(typed) => typed,
-        Err(e)    => { println!("Type error: {}", e); process::exit(1); }
+        Err(e)    => exit_with(e),
     };
     match froglang_core::frontend::pipeline::lower_checked(tc, &mut typed, &Default::default(), borrowers, &Default::default()) {
         Ok(conv) => (typed, conv),
-        Err(e) => { println!("Type error: {}", e); process::exit(1); }
+        Err(e) => exit_with(e),
     }
 }
 
 /// The lowering both native paths (`build`, `check --copies`) run before
 /// object codegen: `lower_checked_or_exit`, then parameter conventions.
 fn lower_for_object(
-    ast: froglang_core::frontend::tokens::Spanned<froglang_core::frontend::expression::Expression>,
+    program: Program,
 ) -> (
     froglang_core::frontend::typeck::TypeChecker,
     froglang_core::frontend::tokens::Spanned<froglang_core::frontend::typed_ast::TypedExpr>,
@@ -147,7 +169,7 @@ fn lower_for_object(
     };
     let mut borrowers = conventions::builtin_borrowers();
     borrowers.extend(codegen.imported_callees());
-    let (typed, conv) = lower_checked_or_exit(&mut tc, ast, &borrowers);
+    let (typed, conv) = lower_checked_or_exit(&mut tc, program, &borrowers);
     conventions::publish(&conv);
     froglang_core::codegen::set_deny_copy_spans(tc.take_deny_copy_spans());
     (tc, typed, codegen)
@@ -169,35 +191,13 @@ fn exit_on_denied_copies(filename: &str, source: &str) {
 /// linking or running it) and list every implicit deep copy codegen made,
 /// the `implicit-copy` lint of `plans/NOGC.md` §1.4.
 fn check_copies(src: &str, path: Option<&std::path::Path>) {
-    use froglang_core::frontend::modules;
-    use froglang_core::frontend::expression::Expression;
-    use froglang_core::frontend::tokens::{Span, Spanned};
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let base = path.map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.join("<check>"));
-    let stmts = match path {
-        Some(p) => modules::resolve_file(p),
-        None => modules::resolve_source(src, &base),
-    };
-    let stmts = match stmts {
-        Ok(s) => s,
-        Err(e) => { println!("Module error: {}", e); process::exit(1); }
-    };
-    let span = match (stmts.first(), stmts.last()) {
-        (Some(first), Some(last)) => first.span.merge(last.span),
-        _ => Span::new((0, 0), (0, 0)),
-    };
-    let ast = Spanned::from(Expression::Block(stmts), span);
-
-    let (tc, typed, codegen) = lower_for_object(ast);
+    let program = load_program(src, path, "<check>");
+    let (filename, source) = (program.filename.clone(), program.source.clone());
+    let (tc, typed, codegen) = lower_for_object(program);
     froglang_core::codegen::start_copy_log();
     let _ = codegen.build_object(typed, tc.struct_defs(), tc.union_defs());
     let sites = froglang_core::codegen::take_copy_log();
 
-    let (filename, source) = match path {
-        Some(p) => (p.display().to_string(), std::fs::read_to_string(p).unwrap_or_default()),
-        None => ("<check>".to_string(), src.to_string()),
-    };
     exit_on_denied_copies(&filename, &source);
     for site in &sites {
         let msg = format!("implicit-copy: deep copy of a `{}` value", site.ty);
@@ -211,34 +211,11 @@ fn check_copies(src: &str, path: Option<&std::path::Path>) {
 /// (`libfroglang_core.a`), which every program needs: the emitted `main` runs
 /// the program through `frog_rt_main`.
 fn build(src: &str, path: Option<&std::path::Path>, out: &std::path::Path) {
-    use froglang_core::frontend::modules;
-    use froglang_core::frontend::expression::Expression;
-    use froglang_core::frontend::tokens::{Span, Spanned};
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let base = path.map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.join("<build>"));
-
-    let stmts = match path {
-        Some(p) => modules::resolve_file(p),
-        None => modules::resolve_source(src, &base),
-    };
-    let stmts = match stmts {
-        Ok(s) => s,
-        Err(e) => { println!("Module error: {}", e); process::exit(1); }
-    };
-    let span = match (stmts.first(), stmts.last()) {
-        (Some(first), Some(last)) => first.span.merge(last.span),
-        _ => Span::new((0, 0), (0, 0)),
-    };
-    let ast = Spanned::from(Expression::Block(stmts), span);
-
-    let (tc, typed, codegen) = lower_for_object(ast);
+    let program = load_program(src, path, "<build>");
+    let (filename, source) = (program.filename.clone(), program.source.clone());
+    let (tc, typed, codegen) = lower_for_object(program);
     let obj_bytes = codegen.build_object(typed, tc.struct_defs(), tc.union_defs());
-    let source = match path {
-        Some(p) => std::fs::read_to_string(p).unwrap_or_default(),
-        None => src.to_string(),
-    };
-    exit_on_denied_copies(&path.map(|p| p.display().to_string()).unwrap_or_else(|| "<build>".to_string()), &source);
+    exit_on_denied_copies(&filename, &source);
 
     let obj_path = out.with_extension("o");
     if let Err(e) = std::fs::write(&obj_path, &obj_bytes) {

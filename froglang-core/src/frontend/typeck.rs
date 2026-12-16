@@ -1079,6 +1079,9 @@ pub struct TypeChecker {
     /// last `take_deny_copy_spans`: codegen turns any implicit copy inside
     /// one into an error.
     deny_copy_spans: Vec<Span>,
+    /// Which formatter `build_repr` is currently expanding — see
+    /// `NotationMode`. Set by `desugar_notation` around each expansion.
+    notation_mode: NotationMode,
     /// Literal default values for `annotation_defs`' fields, keyed the same
     /// way, field name -> its evaluated `ConstValue`. Only fields that
     /// declared `= default` appear; a field absent here is required at
@@ -1252,7 +1255,20 @@ struct FnTemplate {
 /// would quote `show("hi")`'s argument and not `show(1)`'s — the choice has
 /// to be made per instantiation, which is exactly what this pass does.
 #[derive(Clone, Copy, PartialEq)]
-enum Notation { Repr, Json, Interp }
+enum Notation { Repr, Json, Interp, Message }
+
+/// The leaf policy `build_repr` applies to a declared type (`TRAITS.md`
+/// Stage 6, user `Show`):
+///
+/// * `Repr` — canonical notation, always structural. A user `show` never
+///   takes part, or `read(repr(x)) == x` (`plans/DATA.md`) would break.
+/// * `Display` — `print` and interpolation: a type with a user
+///   `provides Show { func show(...) }` formats through it, at any depth.
+/// * `Message` — `Error.message`: a type's own `message` member if it has
+///   one, else `Display`. Only the value itself (or each member of a union
+///   of errors) is asked for a message; its fields are displayed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum NotationMode { Repr, Display, Message }
 
 impl Notation {
     /// The synthetic callee name that marks a placeholder of this notation.
@@ -1262,6 +1278,7 @@ impl Notation {
             Notation::Repr   => "repr",
             Notation::Json   => "__json_to_str",
             Notation::Interp => "__interp",
+            Notation::Message => "__message",
         }
     }
 
@@ -1397,14 +1414,14 @@ impl TypeChecker {
     }
 
     pub fn empty() -> Self {
-        let mut tc = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new() };
+        let mut tc = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), notation_mode: NotationMode::Repr };
         tc.seed_iterable_container_traits();
         tc.seed_base_prelude();
         tc
     }
 
     pub fn new() -> Self {
-        let mut tc = TypeChecker { ctx: ScopeStack::new(TypeChecker::default_context()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new() };
+        let mut tc = TypeChecker { ctx: ScopeStack::new(TypeChecker::default_context()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), notation_mode: NotationMode::Repr };
         tc.seed_iterable_container_traits();
         tc.seed_base_prelude();
         tc
@@ -1471,7 +1488,13 @@ impl TypeChecker {
     /// is the same result for a fraction of the cost.
     fn seed_iterable_container_traits(&mut self) {
         for def in Self::cached_iterable_container_traits() {
-            self.traits.insert(def.name.clone(), def.clone());
+            match def.builtin {
+                // A built-in operator trait keeps its `builtin` tag (the
+                // primitive intrinsics still key off it) and gains the
+                // member signatures a user type's impl is checked against.
+                Some(_) => self.traits.get_mut(&def.name).expect("seeded by initial_traits").members = def.members.clone(),
+                None => { self.traits.insert(def.name.clone(), def.clone()); }
+            }
         }
     }
 
@@ -1486,19 +1509,40 @@ impl TypeChecker {
         CACHE.get_or_init(|| {
             let src = "trait Iterable<Item> { func next(mut s: Self): Item? }\n\
                         trait Container<Item> { func has(s: Self, x: Item): Bool\nfunc len(s: Self): Int }\n\
-                        trait Abort { func abort(x: Self) }\n";
+                        trait Abort { func abort(x: Self) }\n\
+                        trait Num { func add(a: Self, b: Self): Self\nfunc sub(a: Self, b: Self): Self\n\
+                        func mul(a: Self, b: Self): Self\nfunc div(a: Self, b: Self): Self\nfunc neg(a: Self): Self }\n\
+                        trait Show { func show(x: Self): Str }\n\
+                        trait Error { func message(e: Self): Str }\n";
             let ast = crate::frontend::parser::Parser::parse(src)
                 .expect("builtin Iterable/Container trait source must parse");
             let stmts = match ast.item {
                 Expression::Block(stmts) => stmts,
                 other => vec![Spanned::from(other, ast.span)],
             };
-            let mut boot = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new() };
+            let mut boot = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), notation_mode: NotationMode::Repr };
+            // `Num`, `Show` and `Error` are built in, so they are
+            // unregistered for the hoist (which would reject redeclaring
+            // them) and re-tagged afterward: only their member signatures
+            // are taken from this source. They are what a user type's
+            // `provides Num/Show/Error { ... }` body is checked against
+            // (`TRAITS.md` Stage 6). Each member of a built-in is optional:
+            // an omitted one keeps the intrinsic behaviour.
+            for builtin in ["Num", "Show", "Error"] { boot.traits.remove(builtin); }
             boot.hoist_trait_names(&stmts).expect("builtin Iterable/Container trait names must hoist");
             boot.hoist_trait_members(&stmts).expect("builtin Iterable/Container trait members must hoist");
-            ["Iterable", "Container", "Abort"]
+            ["Iterable", "Container", "Abort", "Num", "Show", "Error"]
                 .iter()
-                .map(|n| boot.traits.remove(*n).expect("hoisted above"))
+                .map(|n| {
+                    let mut def = boot.traits.remove(*n).expect("hoisted above");
+                    def.builtin = match *n {
+                        "Num" => Some(Trait::Num),
+                        "Show" => Some(Trait::Show),
+                        "Error" => Some(Trait::Error),
+                        _ => None,
+                    };
+                    def
+                })
                 .collect()
         })
     }
@@ -1666,6 +1710,16 @@ impl TypeChecker {
                     .all(|fty| matches!(fty, Type::TypeVar { .. }) || self.type_implements_rec(fty, tr, seen));
                 seen.pop();
                 ok
+            },
+            // A declared type is `Num` iff it has a `provides Num { ... }`
+            // impl — its operators desugar to those members
+            // (`desugar_operator_members`). A bare grant with no body
+            // supplies no operator, so it does not count.
+            // A user `show` makes a declared type displayable whatever its
+            // fields are — the body decides how it prints.
+            Type::Named { name, .. } if *tr == Trait::Show && self.user_member_symbol_by_key("Show", name, "show").is_some() => true,
+            Type::Named { name, .. } if *tr == Trait::Num => {
+                self.impls.contains_key(&("Num".to_string(), name.clone()))
             },
             _ => match tr {
                 Trait::Num    => matches!(ty, Type::Int | Type::Float),
@@ -2935,9 +2989,19 @@ impl TypeChecker {
     /// can call it directly too, not just reach it through `!`.
     fn build_unwrap_arms(&mut self, subject_ty: &Type, subject_span: Span, span: Span) -> Result<Vec<MatchArm>, Spanned<TypeError>> {
         let entries = self.error_arm_entries("!", subject_ty, subject_span, span)?;
-        Ok(Self::error_arms(entries, span, |_whole| {
+        Ok(Self::error_arms(entries, span, |whole| {
             let callee = Spanned::from(Expression::literal(Token::Identifier(UNWRAP_PANIC_NAME.to_string())), span);
-            let msg = Spanned::from(Expression::literal(Token::String("unwrapped an error value with '!'".to_string())), span);
+            // `"...: " + Error.message(whole)` — the error's own `message`
+            // if its type supplies one, else its display form.
+            let prefix = Spanned::from(Expression::literal(Token::String("unwrapped an error value with '!': ".to_string())), span);
+            let message = Spanned::from(Expression::call(
+                Spanned::from(Expression::field_access(
+                    Spanned::from(Expression::literal(Token::Identifier("Error".to_string())), span),
+                    "message".to_string(),
+                ), span),
+                vec![Spanned::from(whole, span)],
+            ), span);
+            let msg = Spanned::from(Expression::binary(Token::Plus, prefix, message), span);
             Spanned::from(Expression::call(callee, vec![msg]), span)
         }))
     }
@@ -3194,9 +3258,21 @@ impl TypeChecker {
     /// letting an impl member write `Self` itself. Legal for every type an
     /// impl can target, since `grant_key`'s answer is always a spellable
     /// type name (a declared `data` name, or a primitive's).
-    fn substitute_self_expr(ty: &mut Spanned<TypeExpr>, type_name: &str) {
-        for name in ty.item.names_mut() {
-            if name == SELF_BINDER { *name = type_name.to_string(); }
+    ///
+    /// For a generic type the replacement is the type applied to its own
+    /// binders (`Self` ⇒ `Box<A>`), which the impl's members are generic
+    /// over — see `register_impl`.
+    fn substitute_self_expr(ty: &mut Spanned<TypeExpr>, with: &TypeExpr) {
+        match &mut ty.item {
+            TypeExpr::Name(n) if n == SELF_BINDER => ty.item = with.clone(),
+            TypeExpr::Name(_) => {}
+            TypeExpr::Apply(_, args) => for a in args { Self::substitute_self_expr(a, with); },
+            TypeExpr::Union(ms) => for m in ms { Self::substitute_self_expr(m, with); },
+            TypeExpr::Optional(inner) => Self::substitute_self_expr(inner, with),
+            TypeExpr::Func(ps, r) => {
+                for p in ps { Self::substitute_self_expr(p, with); }
+                Self::substitute_self_expr(r, with);
+            }
         }
     }
 
@@ -3227,9 +3303,17 @@ impl TypeChecker {
             let span = s.span;
             match s.item {
                 Expression::ImplDecl(i) => {
-                    let self_ty = self.resolve_type_expr(&i.self_ty)?;
+                    // `provides T for Box<A>`: a generic type applied to bare
+                    // names that aren't types names the impl's binders.
+                    let binders = self.impl_binders(&i.self_ty);
+                    let self_ty = if binders.is_empty() {
+                        self.resolve_type_expr(&i.self_ty)?
+                    } else {
+                        let TypeExpr::Apply(name, _) = &i.self_ty.item else { unreachable!("impl_binders checked") };
+                        Type::strukt(name)
+                    };
                     let before = self.linear_impl_keys(&i.traits);
-                    let members = self.register_impl(&i.traits, &self_ty, i.members, span)?;
+                    let members = self.register_impl(&i.traits, &self_ty, &binders, i.members, span)?;
                     let name = i.self_ty.item.to_string();
                     self.record_linear_grants(before, &name, span, &mut linear_grants);
                     out.extend(members);
@@ -3247,6 +3331,7 @@ impl TypeChecker {
                             .unwrap_or_else(|| Type::strukt(&d.name))
                     };
                     let provides = d.provides.clone();
+                    let d_for_binders = d.type_params.clone();
                     out.push(Spanned::from(Expression::DataDecl(d), span));
                     if !provides.is_empty() {
                         let before = self.linear_impl_keys(&provides);
@@ -3254,7 +3339,8 @@ impl TypeChecker {
                             Some(Expression::DataDecl(d)) => d.name.clone(),
                             _ => unreachable!("pushed just above"),
                         };
-                        let lowered = self.register_impl(&provides, &self_ty, members, span)?;
+                        let binders = d_for_binders;
+                        let lowered = self.register_impl(&provides, &self_ty, &binders, members, span)?;
                         self.record_linear_grants(before, &name, span, &mut linear_grants);
                         out.extend(lowered);
                     }
@@ -3265,6 +3351,25 @@ impl TypeChecker {
         self.require_abort_for_linear(&linear_grants)?;
         *stmts = out;
         Ok(())
+    }
+
+    /// The binders an impl's written self type names: `Box<A, B>` where
+    /// `Box` is a generic struct and each argument is a bare name that is
+    /// not itself a type. Empty otherwise (including `Box<Int>`, which is
+    /// an instantiation, not a binder list).
+    fn impl_binders(&self, self_ty: &Spanned<TypeExpr>) -> Vec<TypeParam> {
+        let TypeExpr::Apply(name, args) = &self_ty.item else { return Vec::new() };
+        if !self.struct_type_params.get(name).is_some_and(|p| !p.is_empty()) { return Vec::new(); }
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            match &a.item {
+                TypeExpr::Name(n) if !self.struct_templates.contains_key(n) && !self.union_defs.contains_key(n)
+                    && !matches!(n.as_str(), "Int" | "Float" | "Bool" | "Str" | "None") =>
+                    out.push(TypeParam { name: n.clone(), bounds: Vec::new() }),
+                _ => return Vec::new(),
+            }
+        }
+        out
     }
 
     /// The keys `Linear` is implemented under, when `traits` is about to
@@ -3334,6 +3439,7 @@ impl TypeChecker {
         &mut self,
         traits: &[String],
         self_ty: &Type,
+        binders: &[TypeParam],
         members: Vec<Spanned<Expression>>,
         span: Span,
     ) -> Result<Vec<Spanned<Expression>>, Spanned<TypeError>> {
@@ -3351,20 +3457,84 @@ impl TypeChecker {
                 "'{}' can't implement a trait — only a declared type or a primitive can", self_ty
             )));
         };
-        if !members.is_empty()
-            && (matches!(self_ty, Type::Named { args, .. } if !args.is_empty())
-                || self.struct_type_params.get(&type_key).map(|p| !p.is_empty()).unwrap_or(false))
-        {
-            // A member of a generic type's impl would have to be generic over
-            // that type's binders, which are not in scope in an impl body and
-            // have no syntax there. Rejected explicitly rather than
-            // mistyped — the same call `hoist_data_decls` makes about generic
-            // unions (`TRAITS.md` Stage 3a). A bare marker grant supplies no
-            // members, so it has nothing to be generic over and stays legal.
-            return Err(err(format!(
-                "'{}' is generic; implementing a trait for a generic type isn't supported yet", type_key
-            )));
+        // An impl for a generic type (`data Box<A> provides Shape { ... }`,
+        // or `provides Shape for Box<A> { ... }`): every member becomes a
+        // generic function over the type's binders, written with the
+        // declaration's own binder names, and is monomorphized per use like
+        // any other generic `func` (`TRAITS.md` Stage 3b). A bare marker
+        // grant supplies no members and needs none of this.
+        let type_arity = self.struct_type_params.get(&type_key).map(|p| p.len()).unwrap_or(0);
+        let generic = !members.is_empty() && type_arity > 0;
+        if generic {
+            if binders.len() != type_arity {
+                return Err(err(format!(
+                    "'{}' is generic; name its type parameters in the impl, e.g. `provides {} for {}<{}> {{ ... }}`",
+                    type_key, traits.join(", "), type_key,
+                    (0..type_arity).map(|i| ((b'A' + i as u8) as char).to_string()).collect::<Vec<_>>().join(", ")
+                )));
+            }
+            if let Some(b) = traits.iter().find(|t| self.traits.get(*t).is_some_and(|d| d.builtin.is_some())) {
+                // The operator and notation rewrites that call these members
+                // run after monomorphization, too late to instantiate one.
+                return Err(err(format!(
+                    "a '{}' body for the generic type '{}' isn't supported yet", b, type_key
+                )));
+            }
         }
+        let binders: &[TypeParam] = if generic { binders } else { &[] };
+        // The impl's `Self`, both as a type and as source text. For a generic
+        // type, `Self` is the type applied to its binders, each a placeholder
+        // in `type_param_scope` while the members' annotations are checked,
+        // so `s: Box<A>` resolves to exactly the expected `Self`.
+        let outer_scope = self.type_param_scope.clone();
+        let (self_ty, self_expr) = if generic {
+            let mut args = Vec::with_capacity(binders.len());
+            for b in binders {
+                let bounds = self.resolve_bounds(&b.bounds, span)?;
+                let var = self.fresh_bounded_var(bounds);
+                self.type_param_scope.insert(b.name.clone(), var.clone());
+                args.push(var);
+            }
+            let expr = TypeExpr::Apply(
+                type_key.clone(),
+                binders.iter().map(|b| Spanned::from(TypeExpr::Name(b.name.clone()), span)).collect(),
+            );
+            (Type::Named { name: type_key.clone(), args }, expr)
+        } else {
+            (self_ty.clone(), TypeExpr::Name(type_key.clone()))
+        };
+        let result = self.register_impl_members(traits, &self_ty, &self_expr, binders, &type_key, members, span);
+        self.type_param_scope = outer_scope;
+        // Checking a member against `Self` unifies, so `s: Box<Int>` would
+        // quietly pin the binder: the impl must stay generic over it.
+        if let (Ok(_), Type::Named { args, .. }) = (&result, &self_ty) {
+            for (b, var) in binders.iter().zip(args) {
+                let resolved = self.lookup(var);
+                if !matches!(resolved, Type::TypeVar { .. }) {
+                    return Err(err(format!(
+                        "an impl for the generic type '{}' must be generic over '{}', but a member fixes it to {} — write `{}` where the member says {}",
+                        type_key, b.name, resolved, b.name, resolved
+                    )));
+                }
+            }
+        }
+        result
+    }
+
+    /// `register_impl`'s body, once the impl's `Self` is settled.
+    #[allow(clippy::too_many_arguments)]
+    fn register_impl_members(
+        &mut self,
+        traits: &[String],
+        self_ty: &Type,
+        self_expr: &TypeExpr,
+        binders: &[TypeParam],
+        type_key: &str,
+        members: Vec<Spanned<Expression>>,
+        span: Span,
+    ) -> Result<Vec<Spanned<Expression>>, Spanned<TypeError>> {
+        let err = |msg: String| Spanned::from(TypeError { msg }, span);
+        let type_key = type_key.to_string();
 
         // Resolve the listed traits. A built-in among them is not itself a
         // problem — it can be granted alongside a trait that does have a
@@ -3395,6 +3565,17 @@ impl TypeChecker {
             }
         }
 
+        // A built-in operator trait (`Num`) is an intrinsic on the
+        // primitives; a body is only meaningful for a declared type.
+        if !members.is_empty() && !matches!(self_ty, Type::Named { .. } | Type::Union(_)) {
+            if let Some(b) = defs.iter().find(|d| d.builtin.is_some()) {
+                return Err(err(format!(
+                    "'{}' is built into {}, so it can't be implemented with a body for it — only a declared type can supply '{}' members",
+                    b.name, self_ty, b.name
+                )));
+            }
+        }
+
         let mut supplied: HashMap<String, Spanned<Expression>> = HashMap::new();
         for m in members {
             let Some(name) = Self::impl_member_name(&m) else {
@@ -3407,8 +3588,8 @@ impl TypeChecker {
                 // belong to one — but if the only trait it could have been
                 // meant for is built-in, say why rather than reporting a
                 // member name that no listing could ever accept.
-                if let Some(b) = defs.iter().find(|d| d.builtin.is_some()) {
-                    if defs.iter().all(|d| d.builtin.is_some()) {
+                if let Some(b) = defs.iter().find(|d| d.builtin.is_some() && d.members.is_empty()) {
+                    if defs.iter().all(|d| d.builtin.is_some() && d.members.is_empty()) {
                         return Err(Spanned::from(TypeError {
                             msg: format!("'{}' is a built-in trait: its behaviour is a compiler intrinsic, so it can be granted but not implemented with a body", b.name)
                         }, m.span));
@@ -3481,12 +3662,16 @@ impl TypeChecker {
                 let symbol = Self::member_symbol(&type_key, &m.name);
                 match supplied.remove(&m.name) {
                     Some(decl) => {
-                        let renamed = self.check_impl_member(decl, m, self_ty, &type_key, &symbol, &item_subst)?;
+                        let renamed = self.check_impl_member(decl, m, self_ty, self_expr, binders, &symbol, &item_subst)?;
                         out.push(renamed);
                     }
                     None if m.has_default() => {
-                        out.push(self.specialize_default(m, &type_key, &symbol, span)?);
+                        out.push(self.specialize_default(m, self_expr, binders, &symbol, span)?);
                     }
+                    // A built-in operator trait's members are each optional:
+                    // `Vec2` can have `+` without `/`. Using an operator
+                    // whose member is missing is reported at the operator.
+                    None if def.builtin.is_some() => continue,
                     None => {
                         return Err(err(format!(
                             "'{}' provides '{}' but doesn't implement member '{}'",
@@ -3540,7 +3725,8 @@ impl TypeChecker {
     fn specialize_default(
         &mut self,
         sig: &TraitMemberSig,
-        type_key: &str,
+        self_expr: &TypeExpr,
+        binders: &[TypeParam],
         symbol: &str,
         span: Span,
     ) -> Result<Spanned<Expression>, Spanned<TypeError>> {
@@ -3550,17 +3736,18 @@ impl TypeChecker {
             let mut ty = p.ty.clone().ok_or_else(|| Spanned::from(TypeError {
                 msg: format!("Parameter '{}' of trait member '{}' needs a type annotation", p.name, sig.name)
             }, span))?;
-            Self::substitute_self_expr(&mut ty, type_key);
+            Self::substitute_self_expr(&mut ty, self_expr);
             params.push(Parameter { name: p.name.clone(), ty: Some(ty), mutable: p.mutable });
         }
         let return_type = sig.decl.return_type.clone().map(|mut rt| {
-            Self::substitute_self_expr(&mut rt, type_key);
+            Self::substitute_self_expr(&mut rt, self_expr);
             rt
         });
-        let func = Spanned::from(
+        let mut func = Spanned::from(
             Expression::function_with_return(params, *default, return_type),
             span,
         );
+        if let Expression::Function(f) = &mut func.item { f.type_params = binders.to_vec(); }
         Ok(Spanned::from(
             Expression::assign(
                 Spanned::from(Expression::literal(Token::Identifier(symbol.to_string())), span),
@@ -3592,12 +3779,14 @@ impl TypeChecker {
     /// annotations are resolved and checked for equality against the
     /// signature; anything else would let an impl silently narrow or widen
     /// the interface every call site was type-checked against.
+    #[allow(clippy::too_many_arguments)]
     fn check_impl_member(
         &mut self,
         decl: Spanned<Expression>,
         sig: &TraitMemberSig,
         self_ty: &Type,
-        type_key: &str,
+        self_expr: &TypeExpr,
+        binders: &[TypeParam],
         symbol: &str,
         item_subst: &HashMap<String, Type>,
     ) -> Result<Spanned<Expression>, Spanned<TypeError>> {
@@ -3605,6 +3794,18 @@ impl TypeChecker {
         let err = |msg: String| Spanned::from(TypeError { msg }, span);
         let Expression::Assign(mut a) = decl.item else { unreachable!("checked by impl_member_name") };
         let Expression::Function(f) = &mut a.value.item else { unreachable!("checked by impl_member_name") };
+        // A member of a generic type's impl is generic over that type's
+        // binders (`Box$area<A>`), monomorphized per use like any generic
+        // `func`. Its own extra binders would need per-member schemes.
+        if !binders.is_empty() {
+            if !f.type_params.is_empty() {
+                return Err(err(format!(
+                    "member '{}' of a generic type's impl can't declare its own type parameters — it is already generic over the type's",
+                    sig.name
+                )));
+            }
+            f.type_params = binders.to_vec();
+        }
 
         if f.params.len() != sig.params.len() {
             return Err(err(format!(
@@ -3621,7 +3822,7 @@ impl TypeChecker {
             match &p.ty {
                 Some(_) => {
                     let mut ann = p.ty.clone().expect("just matched Some");
-                    Self::substitute_self_expr(&mut ann, type_key);
+                    Self::substitute_self_expr(&mut ann, self_expr);
                     let got = self.resolve_type_expr(&ann)?;
                     // `unify`, not `==`: `expected` may still carry an
                     // unbound fresh variable for one of the trait's own
@@ -3660,7 +3861,7 @@ impl TypeChecker {
                             "parameter '{}' of member '{}' needs a type annotation", p.name, sig.name
                         )));
                     };
-                    Self::substitute_self_expr(&mut ann, type_key);
+                    Self::substitute_self_expr(&mut ann, self_expr);
                     p.ty = Some(ann);
                 }
             }
@@ -3678,7 +3879,7 @@ impl TypeChecker {
         match &f.return_type {
             Some(_) => {
                 let mut ann = f.return_type.clone().expect("just matched Some");
-                Self::substitute_self_expr(&mut ann, type_key);
+                Self::substitute_self_expr(&mut ann, self_expr);
                 let got = self.resolve_type_expr(&ann)?;
                 if !self.bind_item_template(&expected_ret, &got) {
                     return Err(err(format!(
@@ -3695,7 +3896,7 @@ impl TypeChecker {
                     )));
                 }
                 if let Some(mut ann) = sig.decl.return_type.clone() {
-                    Self::substitute_self_expr(&mut ann, type_key);
+                    Self::substitute_self_expr(&mut ann, self_expr);
                     f.return_type = Some(ann);
                 }
             }
@@ -4714,6 +4915,9 @@ impl TypeChecker {
     /// type. The trait check still happens operand-by-operand in source
     /// order, so diagnostics are unchanged.
     fn join_operand_types(&mut self, op: &str, tr: Trait, args: &[(Type, Span)], span: Span) -> TypeResult {
+        if tr == Trait::Num {
+            if let Some(t) = self.join_user_num_operands(op, args)? { return Ok(t); }
+        }
         let mut arg_types: Vec<Type> = Vec::with_capacity(args.len());
         for (argt, arg_span) in args {
             let resolved = self.lookup(argt);
@@ -4754,6 +4958,109 @@ impl TypeChecker {
             if matches!(argt, Type::TypeVar { .. }) { self.unify(argt, &join); }
         }
         Ok(join)
+    }
+
+    /// The `Num` member an arithmetic operator desugars to on a declared
+    /// type (`TRAITS.md` Part 5: `a + b` ⇒ `Num.add(a, b)`).
+    pub(crate) fn num_member_for_op(op: &str) -> Option<&'static str> {
+        match op {
+            "+" => Some("add"),
+            "-" => Some("sub"),
+            "*" => Some("mul"),
+            "/" => Some("div"),
+            "<unaryminus>" => Some("neg"),
+            _ => None,
+        }
+    }
+
+    /// The name a declared type's `Num` impl is registered under, if `ty`
+    /// is a type that can have one: a declared struct, or a nominal union
+    /// (whose impl is indexed under each variant — `impl_index_keys` — so
+    /// the first variant's key finds it). `None` for primitives and the
+    /// built-in containers, whose operators stay intrinsic.
+    fn num_impl_key(&self, ty: &Type) -> Option<String> {
+        match ty {
+            Type::Named { name, .. } if name != LIST_NAME && name != DICT_NAME && name != RANGE_NAME => Some(name.clone()),
+            Type::Union(members) if self.union_names.contains_key(members) => members.first().and_then(Self::grant_key),
+            _ => None,
+        }
+    }
+
+    /// `impls`' symbol for `trait_name.member` under `key`, if that impl
+    /// supplies it.
+    fn user_member_symbol_by_key(&self, trait_name: &str, key: &str, member: &str) -> Option<String> {
+        self.impls.get(&(trait_name.to_string(), key.to_string()))?.get(member).cloned()
+    }
+
+    /// The compiled symbol of a built-in trait's member (`Show.show`,
+    /// `Error.message`) supplied by `ty`'s own impl body. Only a declared
+    /// struct or a nominal union itself — a narrowed variant would need
+    /// widening back into its union to be passed, and keeps the structural
+    /// form instead.
+    fn user_member_symbol(&self, ty: &Type, trait_name: &str, member: &str) -> Option<String> {
+        let key = self.num_impl_key(ty)?;
+        if matches!(ty, Type::Named { name, .. } if name.contains('.')) { return None; }
+        self.user_member_symbol_by_key(trait_name, &key, member)
+    }
+
+    /// The compiled symbol of the `Num` member `member` on `ty`, if `ty`'s
+    /// `provides Num` body supplies it.
+    pub(crate) fn num_member_symbol(&self, ty: &Type, member: &str) -> Option<String> {
+        let key = self.num_impl_key(ty)?;
+        self.impls.get(&("Num".to_string(), key))?.get(member).cloned()
+    }
+
+    /// `join_operand_types` for an arithmetic operator one of whose operands
+    /// is a declared type: every operand must be that same type, and its
+    /// `provides Num` body must supply the operator's member. The node stays
+    /// a `Binary`/`Unary` through typeck and is rewritten into a call to the
+    /// member by `desugar_operator_members`, after monomorphization — so
+    /// generic code bounded `<T: Num>` gets the same rewrite once `T` is
+    /// known. `Ok(None)` if no operand is a declared type.
+    fn join_user_num_operands(&mut self, op: &str, args: &[(Type, Span)]) -> Result<Option<Type>, Spanned<TypeError>> {
+        let resolved: Vec<Type> = args.iter().map(|(t, _)| self.lookup(t)).collect();
+        let Some(user) = resolved.iter().find(|t| self.num_impl_key(t).is_some()).cloned() else {
+            // A union with a declared type among its members can't take an
+            // intrinsic operator, and there is no single member to call.
+            for (t, (_, sp)) in resolved.iter().zip(args) {
+                if let Type::Union(ms) = t {
+                    if let Some(m) = ms.iter().find(|m| self.num_impl_key(m).is_some() && self.type_implements(m, &Trait::Num)) {
+                        return Err(Spanned::from(TypeError {
+                            msg: format!("Operator '{}' can't be applied to {}: {}'s operators are its own `Num` members, so narrow the union first", op, t, m)
+                        }, *sp));
+                    }
+                }
+            }
+            return Ok(None);
+        };
+        let shown = if op == "<unaryminus>" { "-" } else { op };
+        if matches!(&user, Type::Named { name, .. } if name.contains('.')) {
+            return Err(Spanned::from(TypeError {
+                msg: format!("Operator '{}' on the variant {} — its union's `Num` members take the whole union; widen it with a type annotation first", shown, user)
+            }, args[0].1));
+        }
+        if !self.type_implements(&user, &Trait::Num) {
+            return Err(Spanned::from(TypeError {
+                msg: format!("Operator '{}' requires Num, got {} — give it a `provides Num {{ ... }}` body", shown, user)
+            }, args[0].1));
+        }
+        let member = Self::num_member_for_op(op).expect("arithmetic operator");
+        if self.num_member_symbol(&user, member).is_none() {
+            return Err(Spanned::from(TypeError {
+                msg: format!(
+                    "Operator '{}' on {} needs the Num member '{}', which its `provides Num` body doesn't define",
+                    shown, user, member
+                )
+            }, args[0].1));
+        }
+        for ((argt, sp), r) in args.iter().zip(&resolved) {
+            if !self.unify(argt, &user) {
+                return Err(Spanned::from(TypeError {
+                    msg: format!("Operator '{}' on {} requires {} on both sides, got {}", shown, user, user, r)
+                }, *sp));
+            }
+        }
+        Ok(Some(user))
     }
 
     /// Result type of a built-in operator applied to operands whose types
@@ -5504,6 +5811,10 @@ impl TypeChecker {
             let new_return = self.lookup(&template.return_type).substitute(&mapping);
             let mut new_body = template.body.clone();
             self.substitute_types_deep(&mut new_body, &mapping);
+            // A member call through a bound names its impl now, so that a
+            // member which is itself generic (an impl for a generic type,
+            // `Box$area<A>`) is queued for instantiation just below.
+            self.resolve_bound_members(&mut new_body, span)?;
 
             // The clone's binders are concrete now, so any generic call it
             // contains finally names a real instantiation. Queue those.
@@ -5891,7 +6202,14 @@ impl TypeChecker {
                 return;
             };
             match self.member_index.get(&(key, member.clone())) {
-                Some((owner, symbol)) if owner == &trait_name => *name = symbol.clone(),
+                // A generic member (an impl for a generic type) is named by
+                // its template symbol, so the instantiation loop finds it.
+                Some((owner, symbol)) if owner == &trait_name =>
+                    *name = self.ctx.symbol(symbol).unwrap_or(symbol).to_string(),
+                // No body for a built-in member: its built-in behaviour, as
+                // the notation placeholder `desugar_notation` expands next.
+                None if trait_name == "Show" && member == "show" => *name = Notation::Interp.callee().to_string(),
+                None if trait_name == "Error" && member == "message" => *name = Notation::Message.callee().to_string(),
                 Some((owner, _)) => failure = Some(format!(
                     "{} implements '{}' from trait '{}', not '{}'", self_ty, member, owner, trait_name)),
                 None => failure = Some(format!(
@@ -6992,6 +7310,58 @@ impl TypeChecker {
                 for child in Self::children_mut(expr) { Self::rename_free_vars(child, bound, map); }
             },
         }
+    }
+
+    /// Rewrite every arithmetic operator applied to a declared type into a
+    /// call to its `Num` member: `a + b` ⇒ `Vec2$add(a, b)`, `-a` ⇒
+    /// `Vec2$neg(a)` (`TRAITS.md` Part 5/Stage 6). Run by
+    /// `pipeline::lower_checked` after `monomorphize_generics`, when every
+    /// operand type is concrete — so `func twice<T: Num>(x: T) = x + x`
+    /// instantiated at `Vec2` is rewritten too — and before conventions and
+    /// liveness, which then see an ordinary call: whether the member borrows
+    /// or consumes its operands is inferred like any other function's.
+    ///
+    /// Primitive operands are left alone: their `Num` stays the inline
+    /// Cranelift intrinsic, so `fib` pays nothing for this.
+    pub fn desugar_operator_members(&self, expr: &mut Spanned<TypedExpr>) -> Result<(), Spanned<TypeError>> {
+        for child in Self::children_mut(expr) {
+            self.desugar_operator_members(child)?;
+        }
+        let (op, operand_ty) = match &expr.item.kind {
+            TypedExprKind::Binary { op, left, .. } => (format!("{}", op), self.lookup(&left.item.ty)),
+            TypedExprKind::Unary { op: Token::Minus, expr: inner } => ("<unaryminus>".to_string(), self.lookup(&inner.item.ty)),
+            _ => return Ok(()),
+        };
+        let Some(member) = Self::num_member_for_op(&op) else { return Ok(()) };
+        if self.num_impl_key(&operand_ty).is_none() { return Ok(()); }
+        let shown = if op == "<unaryminus>" { "-" } else { op.as_str() };
+        let Some(symbol) = self.num_member_symbol(&operand_ty, member) else {
+            // Reachable only through a `<T: Num>` instantiation: a direct
+            // use was already checked by `join_user_num_operands`.
+            return Err(Spanned::from(TypeError {
+                msg: format!(
+                    "Operator '{}' on {} needs the Num member '{}', which its `provides Num` body doesn't define (reached through a generic instantiation)",
+                    shown, operand_ty, member
+                )
+            }, expr.span));
+        };
+        let span = expr.span;
+        let result_ty = expr.item.ty.clone();
+        let operands: Vec<Spanned<TypedExpr>> = match std::mem::replace(&mut expr.item.kind, TypedExprKind::IntLit(0)) {
+            TypedExprKind::Binary { left, right, .. } => vec![*left, *right],
+            TypedExprKind::Unary { expr: inner, .. } => vec![*inner],
+            _ => unreachable!("matched above"),
+        };
+        let callable = Spanned::from(TypedExpr {
+            id: 0,
+            ty: Type::Function { params: operands.iter().map(|_| operand_ty.clone()).collect(), result: Box::new(result_ty) },
+            kind: TypedExprKind::Var(symbol),
+        }, span);
+        expr.item.kind = TypedExprKind::Call {
+            callable: Box::new(callable),
+            args: operands.into_iter().map(Arg::Value).collect(),
+        };
+        Ok(())
     }
 
     /// `children`, mutably. Kept as a separate inventory rather than
@@ -9786,6 +10156,27 @@ impl TypeChecker {
             }
         }
 
+        // `x.show()` / `e.message()` on a type with no body for them: the
+        // built-in behaviour, as a notation placeholder (`NotationMode`).
+        // A free function of the same name still wins unless the call is
+        // trait-qualified (`Show.show(x)`).
+        if member_hit.is_none() && rest_args.is_empty()
+            && (expect_trait.is_some() || !self.ctx.contains_key(&field))
+        {
+            let builtin = match (field.as_str(), expect_trait.as_deref()) {
+                ("show", None | Some("Show")) if !matches!(resolved, Type::TypeVar { .. })
+                    && self.type_implements(&resolved, &Trait::Show) => Some(Notation::Interp),
+                ("message", None | Some("Error")) if !matches!(resolved, Type::TypeVar { .. })
+                    && self.type_implements(&resolved, &Trait::Error) => Some(Notation::Message),
+                _ => None,
+            };
+            if let Some(notation) = builtin {
+                let mut call = self.notation_placeholder(notation, target, callee_span)?;
+                call.span = span;
+                return Ok(call);
+            }
+        }
+
         // The prefix form named a specific trait; honour it rather than
         // dispatching to whatever impl owns this member name.
         if let Some(want) = &expect_trait {
@@ -11238,6 +11629,25 @@ impl TypeChecker {
                 TypedExprKind::Var(name) if name == Notation::Repr.callee()   => Notation::Repr,
                 TypedExprKind::Var(name) if name == Notation::Json.callee()   => Notation::Json,
                 TypedExprKind::Var(name) if name == Notation::Interp.callee() => Notation::Interp,
+                TypedExprKind::Var(name) if name == Notation::Message.callee() => Notation::Message,
+                // `print(x)` stays codegen's own walk (`print_value`) unless
+                // a user `show` is reachable inside `x`'s type: then it
+                // prints `"${x}"`, so the two display paths agree.
+                TypedExprKind::Var(name) if name == "print" => {
+                    let TypedExprKind::Call { callable, args } = &mut expr.item.kind else { unreachable!() };
+                    let Some(Arg::Value(arg)) = args.first() else { return Ok(()) };
+                    let arg_ty = self.lookup(&arg.item.ty);
+                    if !self.mentions_user_show(&arg_ty, &mut Vec::new()) { return Ok(()); }
+                    let Some(Arg::Value(arg)) = args.pop() else { unreachable!() };
+                    let arg_span = arg.span;
+                    let callable_span = callable.span;
+                    let mut text = self.notation_placeholder(Notation::Interp, arg, callable_span)?;
+                    text.span = arg_span;
+                    self.desugar_notation(&mut text)?;
+                    callable.item.ty = Type::Function { params: vec![Type::Str], result: Box::new(Type::None) };
+                    args.push(Arg::Value(text));
+                    return Ok(());
+                }
                 _ => return Ok(()),
             },
             _ => return Ok(()),
@@ -11251,8 +11661,15 @@ impl TypeChecker {
         // that point (a call inside a generic function body) — this is
         // where each concrete monomorphized instantiation finally gets
         // checked, exactly once, against its own resolved type.
+        // A user `message` needs nothing else: the body is the formatter.
+        if placeholder == Notation::Message {
+            if let Some(symbol) = self.user_member_symbol(&ty, "Error", "message") {
+                *expr = Self::member_call(&symbol, ty, Type::Str, arg, span);
+                return Ok(());
+            }
+        }
         match placeholder {
-            Notation::Repr | Notation::Interp => {
+            Notation::Repr | Notation::Interp | Notation::Message => {
                 if !self.type_implements(&ty, &Trait::Show) {
                     return Err(Spanned::from(TypeError { msg: placeholder.needs_show(&ty) }, arg.span));
                 }
@@ -11274,7 +11691,17 @@ impl TypeChecker {
         );
         let temp_var = Spanned::from(TypedExpr { id: 0, ty: ty.clone(), kind: TypedExprKind::Var(temp_name) }, span);
         let body = match placeholder {
-            Notation::Repr | Notation::Interp => self.build_repr(&ty, temp_var, span)?,
+            Notation::Repr | Notation::Interp | Notation::Message => {
+                let mode = match placeholder {
+                    Notation::Repr => NotationMode::Repr,
+                    Notation::Message => NotationMode::Message,
+                    _ => NotationMode::Display,
+                };
+                let outer = std::mem::replace(&mut self.notation_mode, mode);
+                let built = self.build_repr(&ty, temp_var, span);
+                self.notation_mode = outer;
+                built?
+            }
             Notation::Json => self.build_json(&ty, temp_var, span)?,
         };
         *expr = Spanned::from(TypedExpr { id: 0, ty: Type::Str, kind: TypedExprKind::Block(vec![temp_assign, body]) }, span);
@@ -11464,6 +11891,44 @@ impl TypeChecker {
         })
     }
 
+    /// `symbol(v)` — a one-argument call to a compiled trait member.
+    fn member_call(symbol: &str, param_ty: Type, result: Type, v: Spanned<TypedExpr>, span: Span) -> Spanned<TypedExpr> {
+        let callable = Spanned::from(TypedExpr {
+            id: 0,
+            ty: Type::Function { params: vec![param_ty], result: Box::new(result.clone()) },
+            kind: TypedExprKind::Var(symbol.to_string()),
+        }, span);
+        Spanned::from(TypedExpr {
+            id: 0, ty: result,
+            kind: TypedExprKind::Call { callable: Box::new(callable), args: vec![Arg::Value(v)] },
+        }, span)
+    }
+
+    /// Whether a user `show` is reachable anywhere in a value of `ty` —
+    /// i.e. whether `print` must format through the display notation
+    /// rather than codegen's structural `print_value`.
+    fn mentions_user_show(&self, ty: &Type, seen: &mut Vec<Type>) -> bool {
+        if seen.contains(ty) { return false; }
+        if self.user_member_symbol(ty, "Show", "show").is_some() { return true; }
+        seen.push(ty.clone());
+        let found = match ty {
+            Type::Union(ms) => ms.iter().any(|m| self.mentions_user_show(m, seen)),
+            Type::Named { name, args } if name == LIST_NAME || name == DICT_NAME || name == RANGE_NAME =>
+                args.iter().any(|a| self.mentions_user_show(a, seen)),
+            Type::Named { name, args } => {
+                let mut parts: Vec<Type> = self.struct_field_types(name, args);
+                if let Some(def) = self.union_defs.get(name) {
+                    parts.extend(def.common.iter().map(|(_, t)| t.clone()));
+                    for (_, fs) in &def.variants { parts.extend(fs.iter().map(|(_, t)| t.clone())); }
+                }
+                parts.iter().any(|t| self.mentions_user_show(t, seen))
+            }
+            _ => false,
+        };
+        seen.pop();
+        found
+    }
+
     /// `Call{Var(rt_name), [v]}` — one of the allocating scalar `repr`
     /// leaves (`runtime/ffi.rs`'s `frog_{int,float,bool,str}_repr`,
     /// registered under these exact `func_ids` keys in `codegen/mod.rs`).
@@ -11500,6 +11965,32 @@ impl TypeChecker {
     /// re-resolves `v`'s own stored `.ty`, so a caller that skips that step
     /// gets whatever `TypeVar` was in `ty` back out, unhelpfully.
     fn build_repr(&mut self, ty: &Type, v: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        // User `Show`/`Error.message` bodies (`NotationMode`). Never in
+        // `Repr` mode: the canonical notation stays structural.
+        if self.notation_mode == NotationMode::Message {
+            if let Some(symbol) = self.user_member_symbol(ty, "Error", "message") {
+                return Ok(Self::member_call(&symbol, ty.clone(), Type::Str, v, span));
+            }
+        }
+        if self.notation_mode != NotationMode::Repr {
+            if let Some(symbol) = self.user_member_symbol(ty, "Show", "show") {
+                return Ok(Self::member_call(&symbol, ty.clone(), Type::Str, v, span));
+            }
+        }
+        // Only the value itself — or each member of a union of errors — is
+        // asked for a `message`; anything inside it is displayed.
+        if self.notation_mode == NotationMode::Message && !matches!(ty, Type::Union(_)) {
+            self.notation_mode = NotationMode::Display;
+            let built = self.build_repr_structural(ty, v, span);
+            self.notation_mode = NotationMode::Message;
+            return built;
+        }
+        self.build_repr_structural(ty, v, span)
+    }
+
+    /// `build_repr` past its user-member hooks: the structural per-type
+    /// dispatch.
+    fn build_repr_structural(&mut self, ty: &Type, v: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
         // `Range` first: it is structurally a 2-field struct to
         // `as_struct_name` below, exactly the ordering `print_value`
         // itself needs and explains (`codegen/mod.rs`).

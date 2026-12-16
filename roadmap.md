@@ -1,4 +1,4 @@
-## Current status — 2026-12-14
+## Current status — 2026-12-15
 
 **Where things are.** Active work is on the `nogc` branch, which is strictly ahead of `main`
 (merge is a fast-forward). `plans/NOGC.md` steps 0-6 are done: the GC is deleted, and memory is
@@ -30,9 +30,10 @@ the non-C-ABI return area is safe (`codegen/mod.rs`, regression test in `test_bu
    - no derived `abort` for unions; a `Linear` value can be taken apart from any module;
    - module-level `#deny` and a REPL setting for the copy report;
    - `Id<T>` cannot key a `Dict` (needs multi-word keys in the Dict FFI).
-3. **Near-term usability** (all five re-verified open on 2026-12-14; details under "Near-term"):
-   `frog check` diagnostics, the line-joining rule, operators as trait members, user `Show` /
-   `Error.message`, impls for generic types.
+3. ~~**Near-term usability**~~ — **done 2026-12-15** (details under "Near-term"): `frog check`
+   diagnostics, the line-joining rule, operators as `Num` members, user `Show` /
+   `Error.message`, impls for generic types. Left out deliberately: `Eq`/`Ord` overrides, and
+   `Num`/`Show`/`Error` bodies on a generic type.
 4. **Then choose: concurrency or self-hosting.** Concurrency is fully designed and now has its
    memory foundation. Self-hosting got cheaper: `plans/SELFHOST.md` G6 (GC roots for emitted C, the
    former crux) no longer exists. Its first steps, G1 `args()` and G2 `exec()`, are small and
@@ -210,22 +211,28 @@ removed rather than struck through — check `plans/*.md` git history if you wan
   already in bounds). Not done: structural (non-scalar) keys, `Set`, and `Dict` in the
   "impls for generic types" gap below (`provides` on a generic builtin still errors).
 
-### Near-term (usability + gaps most likely to bite real code)
+### Near-term (usability + gaps most likely to bite real code) — all five done 2026-12-15
 
-- **`frog check`'s own diagnostics** — it prints `Spanned<TypeError>`'s `Debug` form where
-  `run` renders a caret. One call site, `main.rs`.
-- **A real line-joining rule** — the one parse gap deliberately left open by the sweep above.
-  A newline after a binary operator (`(1 +\n2)`), or before a `.` or a `catch`, still ends the
-  statement. Every other delimited context now tolerates newlines, so this is the last
-  inconsistency, but it is the one that is genuinely ambiguous: fixing it properly means a
-  bracket-depth counter in the lexer suppressing `Newline` inside `(`/`[` (and restoring it
-  inside a nested `{`), Python-style, rather than another local `skip_newlines`. Worth doing as
-  its own change, with its own tests.
-- **Operators desugaring to member calls** — `data Vec2(...) provides Num` still can't give you
-  `+`; `join_operand_types`/`compile_binary` are hardcoded to the built-in numeric types.
-- **Structural `Show` and `Error.message`** — `provides Show for X` errors "Unknown trait 'Show'".
-- **Impls for generic types** — `data Box<A> provides Shape` errors "Unknown type 'A'" when the
-  `provides` clause references the type parameter.
+- ~~**`frog check`'s own diagnostics**~~ — `check`, `check --copies` and `build` share
+  `load_program` in `main.rs`, which keeps the filename and source, so a type error renders
+  with the same caret `run` prints (`test_build_cli.rs`).
+- ~~**A real line-joining rule**~~ — the lexer keeps a bracket stack and emits no `Newline`
+  while the innermost open bracket is `(` or `[` (Python's rule); a nested `{` restores them.
+  Outside brackets, a newline after a binary operator joins, and so does one before `.` or
+  `catch` (neither has a prefix rule, so a line starting with one can't be a statement). **A
+  leading binary operator outside brackets does not join** — `-` is also negation, so `a` ⏎
+  `-1` stays two statements; documented in README "Syntax". `#ann` attachment stays line-based
+  inside field lists via `Lexer::joined_line` (`test_parser.rs`).
+- ~~**Operators desugaring to member calls**~~ — `Num` gained optional members
+  `add`/`sub`/`mul`/`div`/`neg`; a declared struct or nominal union implementing them gets the
+  operators, rewritten into member calls after monomorphization (`desugar_operator_members`).
+  Primitives keep the inline path. `Eq`/`Ord` overrides are not done (`plans/TRAITS.md` Stage 6).
+- ~~**User `Show` and `Error.message`**~~ — a `show` body is how `print`/interpolation display a
+  type at any depth; `repr` never uses it, so the `read(repr(x)) == x` law holds.
+  `e.message()` works on every `Error` (user body, else display form) and the `!` abort uses it.
+- ~~**Impls for generic types**~~ — members become generic `func`s over the type's binders and
+  are monomorphized per use; standalone form `provides T for Box<A>`. A `Num`/`Show`/`Error`
+  body on a generic type is still rejected.
 
 ### Path to a self-hosting compiler — updated gap list
 
@@ -271,8 +278,8 @@ removed rather than struck through — check `plans/*.md` git history if you wan
 
 ### `plans/TRAITS.md` — Stage 6/7 + Deferred (still accurate, doc self-audits well)
 
-- Stage 6 (partial): operators-as-member-calls and structural `Show`/`Error.message` — see
-  "Near-term" above.
+- Stage 6 (mostly done 2026-12-15): `Num` operators as members, user `Show`, `Error.message`,
+  impls for generic types. Open: `Eq`/`Ord` overrides, built-in bodies on generic types.
 - Stage 7 (untouched): capabilities (`provides`/`can`/`without` as implicit instances) — merges
   with `plans/CONCURRENCY.md` Stage 7.
 - Deferred (by design, not urgency): associated types, blanket impls, higher-kinded parameters,

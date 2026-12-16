@@ -75,6 +75,35 @@ fn check_accepts_stdlib_prelude_types() {
     assert!(stdout.contains("IndexError"), "unexpected type: {}", stdout);
 }
 
+/// `check` renders a type error with a caret against the source, like `run`,
+/// not `Spanned<TypeError>`'s `Debug` form.
+#[test]
+fn check_renders_type_errors_with_a_caret() {
+    let check = Command::new(FROG).arg("check").arg("let a = 1\nlet x: Int = \"s\"")
+        .output().unwrap();
+    let stdout = String::from_utf8_lossy(&check.stdout);
+    assert!(!check.status.success(), "check accepted a type error: {stdout}");
+    assert!(!stdout.contains("TypeError {"), "Debug form leaked: {stdout}");
+    assert!(stdout.contains("error: Expected Int got Str"), "{stdout}");
+    assert!(stdout.contains("--> <check>:2:14"), "{stdout}");
+    assert!(stdout.contains("2 | let x: Int = \"s\""), "{stdout}");
+    assert!(stdout.contains("|              ^^^"), "{stdout}");
+}
+
+/// The same for a file argument: the caret names the file and its line.
+#[test]
+fn check_renders_type_errors_against_a_file() {
+    let dir = scratch("check_file_caret");
+    let file = dir.join("bad.frog");
+    std::fs::write(&file, "let a = 1\n\nlet y: Str = 3\n").unwrap();
+    let check = Command::new(FROG).arg("check").arg(&file).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&check.stdout);
+    assert!(!check.status.success(), "{stdout}");
+    assert!(stdout.contains(&format!("--> {}:3:14", file.display())), "{stdout}");
+    assert!(stdout.contains("3 | let y: Str = 3"), "{stdout}");
+}
+
 /// A stdlib host function links (its shim is exported under the name the
 /// object imports) and runs with the AOT `FrogCtx`.
 #[test]

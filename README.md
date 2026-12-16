@@ -79,18 +79,21 @@ print(alice.email)  // none
 - Type annotations: `expr : Type`
 - Comments: `// ...`
 - Statements are separated by a newline or `;`, at the top level and inside `{ }` alike
-- Multi-line expressions. A newline is whitespace in exactly two places, and a statement
-  separator everywhere else:
+- Multi-line expressions (the line-joining rule). A newline is a statement separator except:
+  - **Inside `( )` and `[ ]`**, anywhere — Python's rule. The lexer emits no newline token
+    while a paren or bracket is open, so `(1 +` ⏎ `2)`, `(a` ⏎ `+ b)` and `(xs` ⏎ `.len())`
+    all continue. A `{ }` nested inside restores newlines: a block's statements are still
+    newline-separated, even inside a call argument.
   - **After a required delimiter** — `=`, `then`, `else`, `->`, `do`, `in`, `is`, `catch`,
-    `provides` — since the grammar demands more input, so the newline can't mean "statement
-    over". Also *before* an `else` or a `do`, for the same reason (but only when one actually
-    follows: otherwise that newline is the separator ending an `else`-less `if`).
-  - **Inside `( )` and `[ ]`** — the closing bracket is an unambiguous terminator, so nothing
-    in there could start a new statement. Covers call arguments, list literals, and `func`/
-    `data` parameter and field lists.
+    `provides` — since the grammar demands more input. Also *before* an `else` or a `do` (only
+    when one actually follows: otherwise that newline ends an `else`-less `if`).
+  - **After a binary operator** (`+`, `==`, `and`, ...) — an expression cannot end in one.
+  - **Before `.` or `catch`** — neither can start a statement, so a line beginning with one
+    continues the expression above (method chains).
 
-  A newline *mid-expression* — after a binary operator, or before `.` / `catch` — still ends
-  the statement. `(1 +` ⏎ `2)` is a parse error, not a continuation.
+  A *leading* binary operator outside brackets does **not** join: `-` is also prefix negation,
+  so `a` ⏎ `-1` is two statements. Wrap the expression in parens, or end the line with the
+  operator.
 
 ## Type system
 
@@ -620,8 +623,10 @@ Roughly in priority order:
 ### Usability
 
 - ~~**Better error messages**~~ — **done**: span-aware, rustc-style rendered errors, with a
-  caret under the offending source (`src/diagnostics.rs`). The one place still printing a
-  raw `Debug` form is `frog check`'s own two `println!`s in `main.rs`.
+  caret under the offending source (`src/diagnostics.rs`), from `frog run`, `check` and
+  `build` alike.
+- ~~**Line joining**~~ — **done**: newlines inside `( )`/`[ ]` never end a statement, and
+  neither does one after a binary operator or before `.`/`catch` (see "Syntax" above).
 - ~~**`Dict`/`Map`**~~ — **done**, see "Types and constructs" below.
 
 ### Types and constructs
@@ -648,9 +653,12 @@ Roughly in priority order:
   `lower_match`'s guard-clause cloning, previously flagged here as exponential, is fixed.
 - ~~**User-defined traits and impls**~~ — **done, see "Traits" above** (`plans/TRAITS.md`
   Stage 5), including calling a member through a bound (`func f<T: Shape>(x: T) = x.area()`).
-  Still missing from the trait system: operators desugaring to member calls (so
-  `data Vec2 provides Num` can't give you `+`), structural `Show` and therefore
-  `Error.message`, and impls for generic types (`data Box<A> provides Shape`).
+  Since done (`plans/TRAITS.md` Stage 6): `provides Num { func add(...) ... }` gives a
+  declared type `+ - * /` and unary `-`; a user `provides Show { func show(...) }` is how
+  `print` and `"${x}"` display it (`repr` stays canonical); `e.message()` on any `Error`
+  (a user `message`, else its display form, also used by the `!` abort); and impls for
+  generic types (`data Box<A> provides Shape { func area(s: Box<A>): Int = ... }`). Still
+  missing: `Eq`/`Ord` overrides, and `Num`/`Show`/`Error` bodies on a generic type.
 - ~~**Qualified variant names in type position**~~ — **done**: `ParseError.UnexpectedEof` is
   spellable in a `TypeExpr` annotation and resolvable as an `is`/`match` pattern nested inside a
   further anonymous union.

@@ -86,9 +86,11 @@ a runtime change only — the desugar would not move.
 
 ## Not done
 
-- **`Show` as a user-implementable trait** (`TRAITS.md` Stage 6). Interpolation formats via
-  `repr`, which is compiler-intrinsic and structural; a type cannot yet choose its own
-  display. Interpolation makes this want doing far more often than `repr` alone did.
+- ~~**`Show` as a user-implementable trait**~~ — **done 2026-12-15** (`TRAITS.md` Stage 6).
+  A `provides Show { func show(...) }` body is how interpolation (and `print`) display a
+  type, at any depth; `repr` stays structural. It is a leaf policy on the same `build_repr`
+  walk (`NotationMode::Display`), chosen per instantiation in `desugar_notation` like the
+  `Str`-raw decision above.
 - **Format specifiers** (`${x:.2f}`, padding, alignment). Deliberately absent: the sigil has
   room for them, and adding them later breaks nothing, whereas guessing at a mini-language
   now would.

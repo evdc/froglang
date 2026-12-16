@@ -1014,7 +1014,7 @@ It buys exactly one thing: reflecting over a value whose type the compiler canno
 host-provided value, or `any Trait`. TRAITS.md already defers `any Trait`. **Runtime reflection
 and `any Trait` arrive together or not at all.**
 
-**Compile-time reflection is the destination**, deferred until TRAITS.md stages 2–3 (schemes,
+**Superseded by `plans/COMPTIME.md` (2026-12-15).** **Compile-time reflection is the destination**, deferred until TRAITS.md stages 2–3 (schemes,
 monomorphization) land. `reflect.fields(T)` as a compile-time constant list, the loop unrolled at
 monomorphization, `reflect.get(d, f)` becoming a static field access — Zig's `@typeInfo` +
 `inline for`, arrived at from froglang's own monomorphization pass. The roadmap's `to_json`

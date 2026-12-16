@@ -123,6 +123,14 @@ impl Grammar {
         })
     }
 
+    /// `const NAME = expr` / `const NAME: T = expr` — `plans/COMPTIME.md`
+    /// §3. Same shape as `let`; `TypeChecker` evaluates the value at
+    /// compile time and inlines it at every reference.
+    pub fn const_prefix(parser: &mut Parser, token: Spanned<Token>) -> ParseResult {
+        let name = parser.identifier()?;
+        Self::finish_declaration(parser, &token, name, Mutability::Const)
+    }
+
     pub fn let_binding(parser: &mut Parser, token: Spanned<Token>) -> ParseResult {
         // later(?) add destructuring assignment here
         let name = parser.identifier()?;

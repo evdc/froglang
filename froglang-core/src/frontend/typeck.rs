@@ -787,6 +787,10 @@ struct Binding {
     /// a reference belongs to is decided in scope, at lowering time, and
     /// stays decided.
     symbol: Option<String>,
+    /// `Some` for a `const` declaration (`plans/COMPTIME.md` §3): the
+    /// value every reference is replaced by. A const has no runtime
+    /// storage at all.
+    constant: Option<ConstValue>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -802,7 +806,7 @@ impl ScopeStack {
     /// ever introduce a mutable one.
     fn new(bindings: HashMap<String, Type>) -> Self {
         let bindings = bindings.into_iter()
-            .map(|(k, ty)| (k, Binding { ty, mutable: false, binders: Vec::new(), level: 0, symbol: None }))
+            .map(|(k, ty)| (k, Binding { ty, mutable: false, binders: Vec::new(), level: 0, symbol: None, constant: None }))
             .collect();
         ScopeStack { bindings, log: Vec::new(), depth: 0 }
     }
@@ -857,7 +861,7 @@ impl ScopeStack {
     /// As `insert`, but the caller states the binding's mutability
     /// explicitly — the declaration path in `lower_assign`.
     fn insert_mut(&mut self, name: String, ty: Type, mutable: bool) {
-        self.insert_raw(name, Binding { ty, mutable, binders: Vec::new(), level: 0, symbol: None });
+        self.insert_raw(name, Binding { ty, mutable, binders: Vec::new(), level: 0, symbol: None, constant: None });
     }
 
     /// A generalized (`TRAITS.md` Stage 2) immutable binding — a `func` or
@@ -869,7 +873,18 @@ impl ScopeStack {
     /// trivially-generalized (zero-binder) `func` is monomorphic and needs
     /// no separate identity.
     fn insert_generalized(&mut self, name: String, ty: Type, binders: Vec<(String, Vec<Trait>)>, symbol: Option<String>) {
-        self.insert_raw(name, Binding { ty, mutable: false, binders, level: 0, symbol });
+        self.insert_raw(name, Binding { ty, mutable: false, binders, level: 0, symbol, constant: None });
+    }
+
+    /// A `const` binding: immutable, typed `ty`, and replaced by `value`
+    /// wherever it's referenced.
+    fn insert_const(&mut self, name: String, ty: Type, value: ConstValue) {
+        self.insert_raw(name, Binding { ty, mutable: false, binders: Vec::new(), level: 0, symbol: None, constant: Some(value) });
+    }
+
+    /// The value of `name`'s current binding if it's a `const`.
+    fn constant(&self, name: &str) -> Option<&ConstValue> {
+        self.bindings.get(name).and_then(|b| b.constant.as_ref())
     }
 
     fn insert_raw(&mut self, name: String, mut binding: Binding) {
@@ -1015,6 +1030,16 @@ struct PendingAnnotation {
     span: Span,
 }
 
+/// A `const` declaration of the block being hoisted, evaluated on first
+/// use (an annotation argument or field default may name one declared
+/// further down) — see `TypeChecker::eval_const_name`.
+#[derive(Debug, Clone)]
+enum PendingConst {
+    Unevaluated { value: Spanned<Expression>, ty: Option<Spanned<TypeExpr>>, span: Span },
+    Evaluating,
+    Done(ConstValue, Type),
+}
+
 /// Declarations every checker starts with, written in froglang. The
 /// compiler consumes these annotations only through the annotation table,
 /// like any library would (`plans/COMPTIME.md` §5).
@@ -1140,6 +1165,13 @@ pub struct TypeChecker {
     /// Uses collected by the current `hoist_declarations` call, not yet
     /// validated. Always empty between calls.
     pending_annotations: Vec<PendingAnnotation>,
+    /// The `const` declarations of the block `hoist_declarations` is
+    /// working on, by name. Always empty between calls.
+    pending_consts: HashMap<String, PendingConst>,
+    /// The block's constants once evaluated, for the caller of
+    /// `hoist_declarations` to bind in the block's own scope
+    /// (`bind_hoisted_consts`).
+    hoisted_consts: Vec<(String, Type, ConstValue)>,
     /// Which formatter `build_repr` is currently expanding — see
     /// `NotationMode`. Set by `desugar_notation` around each expansion.
     notation_mode: NotationMode,
@@ -1479,7 +1511,7 @@ impl TypeChecker {
     /// `ctx`'s bindings — what `empty`/`new` and the trait bootstrap build
     /// on. The one place the full field list is spelled out.
     fn blank(ctx: HashMap<String, Type>) -> Self {
-        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), pending_annotations: Vec::new(), notation_mode: NotationMode::Repr }
+        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), pending_annotations: Vec::new(), pending_consts: HashMap::new(), hoisted_consts: Vec::new(), notation_mode: NotationMode::Repr }
     }
 
     pub fn empty() -> Self {
@@ -2276,6 +2308,8 @@ impl TypeChecker {
         self.struct_field_defaults = cp.struct_field_defaults;
         self.annotation_table = cp.annotation_table;
         self.pending_annotations.clear();
+        self.pending_consts.clear();
+        self.hoisted_consts.clear();
     }
 
     /// Install additional global bindings (host functions,
@@ -4509,17 +4543,90 @@ impl TypeChecker {
     /// of its variants.
     fn hoist_declarations(&mut self, stmts: &mut Vec<Spanned<Expression>>) -> Result<(), Spanned<TypeError>> {
         self.pending_annotations.clear();
+        self.pending_consts.clear();
+        self.hoisted_consts.clear();
         let result = (|| {
             self.collect_annotations(stmts);
+            self.collect_consts(stmts)?;
             self.hoist_trait_names(stmts)?;
             self.hoist_data_decls(stmts)?;
             self.hoist_annotation_decls(stmts)?;
             self.validate_pending_annotations()?;
+            self.evaluate_pending_consts()?;
             self.hoist_trait_members(stmts)?;
             self.expand_impls(stmts)
         })();
         self.pending_annotations.clear();
+        self.pending_consts.clear();
+        if result.is_err() { self.hoisted_consts.clear(); }
         result
+    }
+
+    /// Queue every `const NAME = expr` statement of the block, so a
+    /// constant can be named before its declaration in any const context
+    /// of the same block. Two in one block is an error.
+    fn collect_consts(&mut self, stmts: &[Spanned<Expression>]) -> Result<(), Spanned<TypeError>> {
+        for s in stmts {
+            let Expression::Assign(a) = &s.item else { continue };
+            if a.decl != Some(Mutability::Const) { continue; }
+            let Some(name) = a.target.item.get_identifier() else { continue };
+            if self.pending_consts.contains_key(name) {
+                return Err(Spanned::from(TypeError { msg: format!("constant '{}' is declared twice", name) }, s.span));
+            }
+            self.pending_consts.insert(name.to_string(), PendingConst::Unevaluated {
+                value: (*a.value).clone(),
+                ty: a.typ.clone(),
+                span: s.span,
+            });
+        }
+        Ok(())
+    }
+
+    /// Force every queued constant not yet demanded, and hand the results
+    /// to `hoisted_consts` in declaration-independent (name) order.
+    fn evaluate_pending_consts(&mut self) -> Result<(), Spanned<TypeError>> {
+        let mut names: Vec<String> = self.pending_consts.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            if let Some(PendingConst::Unevaluated { span, .. }) = self.pending_consts.get(&name) {
+                let span = *span;
+                self.eval_const_name(&name).map_err(|msg| Spanned::from(TypeError { msg }, span))?;
+            }
+            if let Some(PendingConst::Done(v, t)) = self.pending_consts.get(&name) {
+                self.hoisted_consts.push((name, t.clone(), v.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind the constants the last `hoist_declarations` evaluated, in the
+    /// current scope.
+    fn bind_hoisted_consts(&mut self, consts: Vec<(String, Type, ConstValue)>) {
+        for (name, ty, value) in consts {
+            self.ctx.insert_const(name, ty, value);
+        }
+    }
+
+    /// Evaluate a `const` declaration's value and check it against its
+    /// declared type, if any: `(value, the binding's type)`. An `Int`
+    /// declared `Float` is stored as the `Float`.
+    fn eval_const_decl(&mut self, value: &Spanned<Expression>, ty: Option<&Spanned<TypeExpr>>) -> Result<(ConstValue, Type), Spanned<TypeError>> {
+        let v = self.eval_const(&value.item).map_err(|msg| Spanned::from(TypeError { msg }, value.span))?;
+        match ty {
+            Some(t) => {
+                let declared = self.resolve_type_expr(t)?;
+                self.widen_const_checked(&v, &declared, value.span)?;
+                let v = match (v, self.lookup(&declared)) {
+                    (ConstValue::Int(n), Type::Float) => ConstValue::Float(n as f64),
+                    (v, _) => v,
+                };
+                Ok((v, declared))
+            }
+            None => {
+                let natural = self.const_value_to_typed(&v, value.span).item.ty;
+                Ok((v, natural))
+            }
+        }
     }
 
     /// Unwrap every `Expression::Decorated(annotations, target)` in `stmts`
@@ -4654,15 +4761,20 @@ impl TypeChecker {
         &self.annotation_table
     }
 
-    /// Evaluate `e` as a `ConstValue`, or explain why it isn't one:
-    /// literals, unary `-` over a number, list literals of constants, and
-    /// the bare name of a fieldless union variant.
-    fn eval_const(&self, e: &Expression) -> Result<ConstValue, String> {
-        const NOT_CONST: &str = "must be a constant (a literal, a list of constants, or a fieldless variant)";
+    /// Evaluate `e` as a `ConstValue`, or explain why it isn't one
+    /// (`plans/COMPTIME.md` §3's *evaluation*: literals, operators and
+    /// other constants, no function calls). Covers literals, list
+    /// literals, constant names (`const` declarations and fieldless union
+    /// variants), unary `-`/`not`, arithmetic, comparisons, `and`/`or`,
+    /// `Str + Str` and interpolated strings of constants.
+    fn eval_const(&mut self, e: &Expression) -> Result<ConstValue, String> {
+        const NOT_CONST: &str = "must be a constant: a literal, a list, a `const`, a fieldless variant, or operators over those";
         match e {
             Expression::Literal(LiteralExpr { token }) => match token {
                 Token::Int(n) => Ok(ConstValue::Int(*n)),
                 Token::Float(f) => Ok(ConstValue::Float(*f)),
+                Token::Inf => Ok(ConstValue::Float(f64::INFINITY)),
+                Token::Nan => Ok(ConstValue::Float(f64::NAN)),
                 Token::True => Ok(ConstValue::Bool(true)),
                 Token::False => Ok(ConstValue::Bool(false)),
                 Token::String(s) => Ok(ConstValue::Str(s.clone())),
@@ -4670,26 +4782,122 @@ impl TypeChecker {
                 Token::Identifier(name) => self.eval_const_name(name),
                 _ => Err(NOT_CONST.to_string()),
             },
-            Expression::Unary(UnaryExpr { op: Token::Minus, expr }) => match self.eval_const(&expr.item)? {
-                ConstValue::Int(n) => Ok(ConstValue::Int(-n)),
-                ConstValue::Float(f) => Ok(ConstValue::Float(-f)),
-                _ => Err(NOT_CONST.to_string()),
+            Expression::Unary(UnaryExpr { op, expr }) => match (op, self.eval_const(&expr.item)?) {
+                (Token::Minus, ConstValue::Int(n)) => n.checked_neg().map(ConstValue::Int).ok_or_else(|| "integer overflow in a constant".to_string()),
+                (Token::Minus, ConstValue::Float(f)) => Ok(ConstValue::Float(-f)),
+                (Token::Not, ConstValue::Bool(b)) => Ok(ConstValue::Bool(!b)),
+                (op, v) => Err(format!("can't apply `{}` to the constant {}", Self::op_text(op), v)),
             },
             Expression::Tuple(items) => items.iter().map(|it| self.eval_const(&it.item)).collect::<Result<Vec<_>, _>>().map(ConstValue::List),
-            // `#deny(implicit_copy)` was the old, dashed spelling.
+            Expression::Interp(parts) => {
+                let mut out = String::new();
+                for p in parts {
+                    match self.eval_const(&p.item)? {
+                        ConstValue::Str(s) => out.push_str(&s),
+                        ConstValue::Int(n) => out.push_str(&n.to_string()),
+                        ConstValue::Bool(b) => out.push_str(&b.to_string()),
+                        v => return Err(format!("can't interpolate the constant {} into a constant string", v)),
+                    }
+                }
+                Ok(ConstValue::Str(out))
+            }
+            // `#deny(implicit-copy)` was the old, dashed spelling.
             Expression::Binary(BinaryExpr { op: Token::Minus, left, right })
-                if left.item.get_identifier().is_some() && right.item.get_identifier().is_some() =>
+                if left.item.get_identifier().is_some() && right.item.get_identifier().is_some()
+                    && self.eval_const(&left.item).is_err() =>
             {
-                Err(format!("`{}-{}` is not a name; did you mean `{}_{}`?",
-                    left.item.get_identifier().unwrap(), right.item.get_identifier().unwrap(),
-                    left.item.get_identifier().unwrap(), right.item.get_identifier().unwrap()))
+                let (l, r) = (left.item.get_identifier().unwrap(), right.item.get_identifier().unwrap());
+                Err(format!("`{}-{}` is not a name; did you mean `{}_{}`?", l, r, l, r))
+            }
+            Expression::Binary(BinaryExpr { op, left, right }) => {
+                let l = self.eval_const(&left.item)?;
+                // `and`/`or` short-circuit, as at runtime.
+                match (op, &l) {
+                    (Token::And, ConstValue::Bool(false)) => return Ok(ConstValue::Bool(false)),
+                    (Token::Or, ConstValue::Bool(true)) => return Ok(ConstValue::Bool(true)),
+                    _ => {}
+                }
+                let r = self.eval_const(&right.item)?;
+                Self::eval_const_binary(op, l, r)
             }
             _ => Err(NOT_CONST.to_string()),
         }
     }
 
+    fn op_text(op: &Token) -> &'static str {
+        match op {
+            Token::Plus => "+", Token::Minus => "-", Token::Star => "*", Token::Slash => "/",
+            Token::EqEq => "==", Token::NotEq => "!=", Token::Lt => "<", Token::Gt => ">",
+            Token::LtEq => "<=", Token::GtEq => ">=", Token::And => "and", Token::Or => "or",
+            Token::Not => "not", _ => "this operator",
+        }
+    }
+
+    /// One binary operator over two constants, with the runtime's
+    /// semantics: `Int` op `Float` promotes, `Int / Int` truncates,
+    /// overflow and division by zero are compile errors.
+    fn eval_const_binary(op: &Token, l: ConstValue, r: ConstValue) -> Result<ConstValue, String> {
+        use ConstValue as C;
+        let overflow = || "integer overflow in a constant".to_string();
+        let as_f = |v: &C| match v { C::Int(n) => Some(*n as f64), C::Float(f) => Some(*f), _ => None };
+        let cmp = |o: std::cmp::Ordering| -> bool {
+            match op {
+                Token::Lt => o.is_lt(), Token::Gt => o.is_gt(), Token::LtEq => o.is_le(), Token::GtEq => o.is_ge(),
+                _ => unreachable!("only called for an ordering operator"),
+            }
+        };
+        match (op, &l, &r) {
+            (Token::Plus, C::Int(a), C::Int(b)) => a.checked_add(*b).map(C::Int).ok_or_else(overflow),
+            (Token::Minus, C::Int(a), C::Int(b)) => a.checked_sub(*b).map(C::Int).ok_or_else(overflow),
+            (Token::Star, C::Int(a), C::Int(b)) => a.checked_mul(*b).map(C::Int).ok_or_else(overflow),
+            (Token::Slash, C::Int(_), C::Int(0)) => Err("division by zero in a constant".to_string()),
+            (Token::Slash, C::Int(a), C::Int(b)) => a.checked_div(*b).map(C::Int).ok_or_else(overflow),
+            (Token::Plus | Token::Minus | Token::Star | Token::Slash, _, _) if as_f(&l).is_some() && as_f(&r).is_some() => {
+                let (a, b) = (as_f(&l).unwrap(), as_f(&r).unwrap());
+                Ok(C::Float(match op { Token::Plus => a + b, Token::Minus => a - b, Token::Star => a * b, _ => a / b }))
+            }
+            (Token::Plus, C::Str(a), C::Str(b)) => Ok(C::Str(format!("{}{}", a, b))),
+            (Token::Plus, C::List(a), C::List(b)) => Ok(C::List(a.iter().chain(b.iter()).cloned().collect())),
+            (Token::EqEq, _, _) => Ok(C::Bool(l == r)),
+            (Token::NotEq, _, _) => Ok(C::Bool(l != r)),
+            (Token::Lt | Token::Gt | Token::LtEq | Token::GtEq, C::Str(a), C::Str(b)) => Ok(C::Bool(cmp(a.cmp(b)))),
+            (Token::Lt | Token::Gt | Token::LtEq | Token::GtEq, _, _) if as_f(&l).is_some() && as_f(&r).is_some() => {
+                let o = match (&l, &r) {
+                    (C::Int(a), C::Int(b)) => a.cmp(b),
+                    _ => as_f(&l).unwrap().partial_cmp(&as_f(&r).unwrap()).ok_or_else(|| "comparison with nan in a constant".to_string())?,
+                };
+                Ok(C::Bool(cmp(o)))
+            }
+            (Token::And, C::Bool(_), C::Bool(b)) | (Token::Or, C::Bool(_), C::Bool(b)) => Ok(C::Bool(*b)),
+            _ => Err(format!("can't apply `{}` to the constants {} and {}", Self::op_text(op), l, r)),
+        }
+    }
+
     /// A bare name in a constant: a fieldless variant of exactly one union.
-    fn eval_const_name(&self, name: &str) -> Result<ConstValue, String> {
+    fn eval_const_name(&mut self, name: &str) -> Result<ConstValue, String> {
+        // A `const` of the block being hoisted (innermost), evaluated on
+        // first use; then one already in scope.
+        match self.pending_consts.get(name) {
+            Some(PendingConst::Done(v, _)) => return Ok(v.clone()),
+            Some(PendingConst::Evaluating) => return Err(format!("constant '{}' depends on itself", name)),
+            Some(PendingConst::Unevaluated { .. }) => {
+                let Some(PendingConst::Unevaluated { value, ty, span: _ }) = self.pending_consts.insert(name.to_string(), PendingConst::Evaluating) else {
+                    unreachable!("just matched")
+                };
+                return match self.eval_const_decl(&value, ty.as_ref()) {
+                    Ok((v, t)) => {
+                        self.pending_consts.insert(name.to_string(), PendingConst::Done(v.clone(), t));
+                        Ok(v)
+                    }
+                    Err(e) => Err(e.item.msg),
+                };
+            }
+            None => {}
+        }
+        if let Some(v) = self.ctx.constant(name) { return Ok(v.clone()); }
+        if self.ctx.contains_key(name) {
+            return Err(format!("'{}' is not a constant (declare it with `const` to use it here)", name));
+        }
         let owners = self.variant_owners.get(name).cloned().unwrap_or_default();
         match owners.as_slice() {
             [union] => {
@@ -5796,6 +6004,8 @@ impl TypeChecker {
         match expr.item {
             Expression::Block(mut stmts) => {
                 self.hoist_declarations(&mut stmts)?;
+                let consts = std::mem::take(&mut self.hoisted_consts);
+                self.bind_hoisted_consts(consts);
                 let mut lowered = Vec::with_capacity(stmts.len());
                 let mut ty = Type::None;
                 for s in stmts {
@@ -8210,6 +8420,10 @@ impl TypeChecker {
             // nullary enum variant used without call syntax (`Red` for
             // `data Color is Red | ...`) — see `infer_bare_variant`.
             Token::Identifier(nm) => match self.ctx.get(&nm).cloned() {
+                Some(bound) if self.ctx.constant(&nm).is_some() => {
+                    let value = self.ctx.constant(&nm).cloned().expect("just checked");
+                    return self.widen_const_checked(&value, &bound, span);
+                },
                 Some(bound) => {
                     // Instantiate the scheme (`TRAITS.md` Stage 2) before
                     // resolving substitutions — a generalized binding's
@@ -8690,6 +8904,15 @@ impl TypeChecker {
             let name = a.target.item.get_identifier()
                 .expect("assignment target must be identifier").to_string();
             match a.decl {
+                // `const NAME = ...`: evaluated now, bound in scope, and
+                // inlined at each reference; nothing is emitted. Usually
+                // already bound by `hoist_declarations`; binding it again
+                // here covers a `const` outside a block's statement list.
+                Some(Mutability::Const) => {
+                    let (value, ty) = self.eval_const_decl(&a.value, a.typ.as_ref())?;
+                    self.ctx.insert_const(name, ty, value);
+                    return Ok(Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::NoneLit }, span));
+                }
                 // `let name = ...` / `mut name = ...` — a fresh
                 // declaration, shadowing any binding of the same name
                 // already in scope. `mutability` decides whether the
@@ -9041,6 +9264,9 @@ impl TypeChecker {
                     match self.ctx.is_mutable(&name) {
                         None => return Err(Spanned::from(TypeError {
                             msg: format!("'{}' is not declared — did you mean 'let {} = ...' or 'mut {} = ...'?", name, name, name)
+                        }, span)),
+                        Some(false) if self.ctx.constant(&name).is_some() => return Err(Spanned::from(TypeError {
+                            msg: format!("'{}' is a constant and can't be reassigned", name)
                         }, span)),
                         Some(false) => return Err(Spanned::from(TypeError {
                             msg: format!("'{}' is not mutable — declare it with 'mut {} = ...' to allow reassignment", name, name)
@@ -10775,7 +11001,9 @@ impl TypeChecker {
     // `check_and_lower_entry` instead, which does not scope.
     fn lower_block(&mut self, mut stmts: Vec<Spanned<Expression>>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
         self.hoist_declarations(&mut stmts)?;
+        let consts = std::mem::take(&mut self.hoisted_consts);
         let lowered = self.in_scope(|t| -> Result<Vec<Spanned<TypedExpr>>, Spanned<TypeError>> {
+            t.bind_hoisted_consts(consts);
             let mut lowered = Vec::with_capacity(stmts.len());
             for s in stmts {
                 if matches!(s.item, Expression::DataDecl(_) | Expression::TraitDecl(_) | Expression::AnnotationDecl(_)) { continue; }

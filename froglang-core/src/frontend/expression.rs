@@ -45,6 +45,9 @@ pub struct ConditionalExpr {
 pub enum Mutability {
     Immutable,
     Mutable,
+    /// `const NAME = expr`: known at compile time, never stored —
+    /// `plans/COMPTIME.md` §3. A reference is replaced by the value.
+    Const,
 }
 
 #[derive(Debug, Clone, PartialEq)]

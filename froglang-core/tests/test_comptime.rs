@@ -225,3 +225,124 @@ fn a_failed_entry_records_nothing() {
     assert!(st.eval("#tool(\"t\")\nfunc f(x: Int): Int = x + \"a\"\n1").is_err());
     assert!(on(&st, AnnotationTarget::Function("f".into())).is_empty());
 }
+
+// ── stage 2: `const` declarations and constant evaluation ───────────────────
+
+fn out(src: &str) -> String {
+    let o = run_raw(src);
+    assert_eq!(o.status, Some(0), "{src}\n=> {}", o.stdout);
+    o.stdout
+}
+
+fn err(src: &str) -> String {
+    let o = run_raw(src);
+    assert_ne!(o.status, Some(0), "{src} should fail\n=> {}", o.stdout);
+    o.stdout
+}
+
+#[test]
+fn a_const_is_usable_anywhere_a_value_is() {
+    assert_eq!(out("const LIMIT = 10 * 1024\nfunc f(x: Int): Int = x + LIMIT\nprint(LIMIT)\nprint(f(1))\nprint([LIMIT, 2])"),
+        "10240\n10241\n[10240, 2]\n");
+}
+
+#[test]
+fn const_arithmetic_follows_runtime_semantics() {
+    assert_eq!(out("const A = 7 / 2\nconst B = 7 / 2.0\nconst C = -(3 - 5) * 2\nprint(A)\nprint(B)\nprint(C)"), "3\n3.5\n4\n");
+}
+
+#[test]
+fn const_strings_comparisons_and_logic() {
+    assert_eq!(out(r#"
+const P = "app_"
+const NAME = P + "users"
+const BIG = 3 > 2 and not (1 == 2)
+const LABEL = "${P}${10 * 2}"
+print(NAME)
+print(BIG)
+print(LABEL)
+"#), "app_users\ntrue\napp_20\n");
+}
+
+#[test]
+fn consts_can_be_declared_in_any_order_within_a_block() {
+    assert_eq!(out("const B = A + 1\nconst A = 1\nprint(B)"), "2\n");
+}
+
+#[test]
+fn a_declared_type_is_checked_and_widens() {
+    assert_eq!(out("const F: Float = 2\nconst O: Int? = 3\nprint(F)\nprint(O)"), "2.0\n3\n");
+    assert!(err("const S: Str = 1\n1").contains("expected Str, got Int"));
+}
+
+#[test]
+fn a_const_can_be_a_list_or_a_variant() {
+    assert_eq!(out("data Case is snake | camel\nconst C = camel\nconst XS = [1, 2] + [3]\nprint(C)\nprint(XS)"),
+        "Case.camel()\n[1, 2, 3]\n");
+}
+
+#[test]
+fn a_const_names_an_annotation_argument_and_a_field_default() {
+    let st = state(r#"
+const PREFIX = "app_"
+annotation column(name: Str)
+data P(id: Int #column(PREFIX + "id"), n: Int = LIMIT - 1)
+const LIMIT = 100
+1
+"#);
+    assert_eq!(on(&st, AnnotationTarget::Field { owner: "P".into(), field: "id".into() })[0].get("name"), Some(&s("app_id")));
+    assert_eq!(out("const LIMIT = 100\ndata P(n: Int = LIMIT - 1)\nprint(P().n)"), "99\n");
+}
+
+#[test]
+fn a_function_local_const_is_scoped_to_its_body() {
+    assert_eq!(out("func f(x: Int): Int = {\n    const STEP = 3\n    x * STEP\n}\nprint(f(2))"), "6\n");
+    assert!(err("func f(): Int = {\n    const STEP = 3\n    STEP\n}\nprint(STEP)").contains("Unbound variable STEP"));
+}
+
+#[test]
+fn a_parameter_shadows_a_const() {
+    assert_eq!(out("const X = 1\nfunc f(X: Int): Int = X * 10\nprint(f(5))\nprint(X)"), "50\n1\n");
+}
+
+#[test]
+fn a_const_is_not_reassignable() {
+    assert!(err("const X = 1\nX = 2\n1").contains("'X' is a constant and can't be reassigned"));
+}
+
+#[test]
+fn a_const_cannot_use_a_runtime_value_or_call_a_function() {
+    assert!(err("let x = 3\nconst Y = x + 1\n1").contains("'x' is not a constant"));
+    assert!(err("func f(): Int = 1\nconst Y = f()\n1").contains("must be a constant"));
+}
+
+#[test]
+fn const_evaluation_errors() {
+    assert!(err("const A = B + 1\nconst B = A\n1").contains("constant 'A' depends on itself"));
+    assert!(err("const D = 1 / 0\n1").contains("division by zero in a constant"));
+    assert!(err("const O = 9223372036854775807 + 1\n1").contains("integer overflow in a constant"));
+    assert!(err("const M = 1 + \"a\"\n1").contains("can't apply `+` to the constants 1 and \"a\""));
+    assert!(err("const X = 1\nconst X = 2\n1").contains("constant 'X' is declared twice"));
+}
+
+#[test]
+fn a_const_persists_across_repl_entries() {
+    let mut st = state("const LIMIT = 41\n1");
+    let (v, _) = st.eval("LIMIT + 1").unwrap();
+    assert_eq!(v.display_str(), "42");
+    let (v, _) = st.eval("const MORE = LIMIT * 2\nMORE").unwrap();
+    assert_eq!(v.display_str(), "82");
+}
+
+#[test]
+fn a_const_is_importable() {
+    let dir = std::env::temp_dir().join(format!("frog_comptime_const_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("lib.frog"), "const LIMIT = 40\nconst PREFIX = \"p_\"\nfunc lim(): Int = LIMIT + 2\n").unwrap();
+    std::fs::write(dir.join("main.frog"),
+        "import \"./lib.frog\" { LIMIT, lim }\nimport \"./lib.frog\" as l\nconst MORE = LIMIT + 1\nprint(LIMIT)\nprint(lim())\nprint(l.PREFIX)\nprint(MORE)\n").unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_froglang-core"))
+        .args(["run", dir.join("main.frog").to_str().unwrap()]).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "40\n42\np_\n41\n");
+}

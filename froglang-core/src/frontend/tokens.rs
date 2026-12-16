@@ -101,6 +101,12 @@ pub enum Token {
     #[prefix(Grammar::mut_prefix, Precedence::Assign)]
     Mut,
 
+    /// `const NAME = expr` — a compile-time constant
+    /// (`plans/COMPTIME.md` §3). `Grammar::const_prefix`.
+    #[lex("const")]
+    #[prefix(Grammar::const_prefix, Precedence::Assign)]
+    Const,
+
     #[infix(Grammar::assign, Precedence::Assign)]
     #[lex("=")]
     Assign,

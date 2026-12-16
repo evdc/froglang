@@ -460,13 +460,18 @@ impl<'a> Parser<'a> {
     /// `restore` — a general one-token(-or-more)-of-lookahead-with-rollback
     /// primitive, e.g. for `Grammar::field_list`'s "was that identifier a
     /// field name or the start of a bare positional type?" check.
-    pub fn snapshot(&self) -> (Lexer<'a>, Spanned<Token>) {
-        (self.lexer.clone(), self.current_token.clone())
+    /// Parser state to `restore` to, for speculative parsing — including
+    /// how many errors were recorded, since `consume`/`identifier` record
+    /// one as well as returning it, and a rolled-back attempt's errors
+    /// must not outlive it.
+    pub fn snapshot(&self) -> (Lexer<'a>, Spanned<Token>, usize) {
+        (self.lexer.clone(), self.current_token.clone(), self.errors.len())
     }
 
-    pub fn restore(&mut self, snapshot: (Lexer<'a>, Spanned<Token>)) {
+    pub fn restore(&mut self, snapshot: (Lexer<'a>, Spanned<Token>, usize)) {
         self.lexer = snapshot.0;
         self.current_token = snapshot.1;
+        self.errors.truncate(snapshot.2);
     }
 
     /// Look past any newlines to see whether `expected` follows, without

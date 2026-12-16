@@ -174,7 +174,13 @@ fn check_no_nested_imports(stmts: &[Spanned<Expression>], path: &Path) -> Result
             Expression::Try(inner) | Expression::Unwrap(inner) | Expression::Arena(inner) => walk(&inner.item, path),
             Expression::Catch { value, handler } => { walk(&value.item, path)?; walk(&handler.item, path) }
             Expression::MutArg(name) => walk(&name.item, path),
-            Expression::DataDecl(_) | Expression::AnnotationDecl(_) | Expression::Literal(_) => Ok(()),
+            Expression::DataDecl(_) | Expression::AnnotationDecl(_) | Expression::Literal(_)
+            | Expression::AnnotationRef(_) => Ok(()),
+            Expression::ConstIf(_) | Expression::ConstFor(_) | Expression::StaticField { .. }
+            | Expression::TypeArgs { .. } => {
+                for c in expr.children() { walk(&c.item, path)?; }
+                Ok(())
+            }
             Expression::Decorated(d) => {
                 for a in &d.annotations {
                     for arg in &a.args { walk(&arg.item, path)?; }
@@ -602,6 +608,22 @@ fn rewrite_name(
     }
 }
 
+/// One annotation name, at a use (`#name(...)`) or a reference (`#name`):
+/// the whole (possibly dotted) name if this module declares or imports it,
+/// else `alias.member` through a qualified import (`#db.table` with
+/// `import "./db.frog" as db`).
+fn rewrite_annotation_name(name: &mut String, subst: &HashMap<String, String>, qualified: &ImportTables) {
+    if let Some(mangled) = subst.get(name.as_str()) {
+        *name = mangled.clone();
+        return;
+    }
+    if let Some((alias, member)) = name.split_once('.') {
+        if let Some(mangled) = qualified.qualified.get(alias).and_then(|m| m.names.get(member)) {
+            *name = mangled.clone();
+        }
+    }
+}
+
 /// Rewrite every `#name(...)` use's own name (never its dotted arguments'
 /// field names, which live in a different, per-annotation namespace) —
 /// `plans/DATA.md` Stage 6. Deliberately *not* `rewrite_name`: an
@@ -617,9 +639,7 @@ fn rewrite_name(
 /// own, so only its value is rewritten.
 fn rewrite_annotation_uses(anns: &mut [AnnotationUse], subst: &HashMap<String, String>, qualified: &ImportTables) {
     for a in anns {
-        if let Some(mangled) = subst.get(&a.name) {
-            a.name = mangled.clone();
-        }
+        rewrite_annotation_name(&mut a.name, subst, qualified);
         for arg in &mut a.args {
             let mut shadow = HashSet::new();
             match &mut arg.item {
@@ -791,6 +811,41 @@ fn rewrite(
 
         Expression::Comprehension(inner) => {
             rewrite(&mut inner.item, subst, qualified, shadow, track_let_shadow);
+        }
+
+        Expression::ConstIf(c) => {
+            rewrite(&mut c.cond.item, subst, qualified, shadow, track_let_shadow);
+            rewrite(&mut c.true_branch.item, subst, qualified, shadow, track_let_shadow);
+            if let Some(fb) = &mut c.false_branch {
+                rewrite(&mut fb.item, subst, qualified, shadow, track_let_shadow);
+            }
+        }
+
+        Expression::ConstFor(fl) => {
+            rewrite(&mut fl.iterable.item, subst, qualified, shadow, track_let_shadow);
+            let already_shadowed = shadow.contains(&fl.var);
+            shadow.insert(fl.var.clone());
+            if let Some(cond) = &mut fl.cond {
+                rewrite(&mut cond.item, subst, qualified, shadow, track_let_shadow);
+            }
+            rewrite(&mut fl.body.item, subst, qualified, shadow, track_let_shadow);
+            if !already_shadowed {
+                shadow.remove(&fl.var);
+            }
+        }
+
+        Expression::StaticField { target, field } => {
+            rewrite(&mut target.item, subst, qualified, shadow, track_let_shadow);
+            rewrite(&mut field.item, subst, qualified, shadow, track_let_shadow);
+        }
+
+        // `#name` lives in the annotation namespace, mangled exactly like
+        // a `#name(...)` use (`rewrite_annotation_uses`).
+        Expression::AnnotationRef(name) => rewrite_annotation_name(name, subst, qualified),
+
+        Expression::TypeArgs { target, args } => {
+            rewrite(&mut target.item, subst, qualified, shadow, track_let_shadow);
+            for a in args { rewrite_type_expr(a, subst, qualified); }
         }
 
         Expression::DataDecl(d) => {

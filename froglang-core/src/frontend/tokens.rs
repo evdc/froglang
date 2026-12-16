@@ -269,6 +269,7 @@ pub enum Token {
     /// for it before falling into ordinary expression parsing (never as
     /// part of the general Pratt table).
     #[lex("#")]
+    #[prefix(Grammar::annotation_ref)]
     Hash,
 
     /// `with Arena { body }` — see `Grammar::with_expr`.

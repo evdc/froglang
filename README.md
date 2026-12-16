@@ -225,6 +225,36 @@ Escaping closures — a real `(code pointer, captured environment)` value, owned
 are deliberately unbuilt. See `tests/test_closures.rs`, whose rejection cases pin that
 boundary.
 
+## Compile-time code
+
+`const` binds a value known at compile time; `const if`/`const for` expand code per type, reading
+a type's fields and annotations (`plans/COMPTIME.md`). No macros, no quoting:
+
+```
+annotation primary_key
+annotation column(name: Str)
+data Person(id: Int #primary_key, first: Str #column(name = "first_name"), age: Int)
+
+const PREFIX = "app_"
+
+func columns<T>(): List<Str> = {
+    mut cols: List<Str> = []
+    const for f in fields(T) if not f.has(#primary_key) do {
+        const if f.has(#column) then cols.push(PREFIX + f.annotation(#column).name)
+        else cols.push(PREFIX + f.name)
+    }
+    cols
+}
+
+columns<Person>()   // ["app_first_name", "app_age"]
+```
+
+A generic function that uses these is checked once per instantiation, so only the `const if`
+branch chosen for `T` has to type-check. `row.[f]` reads the field `f` statically, and `f.type`
+works in type positions (`show<f.type>(row.[f])`). Annotations are typed declarations
+(`annotation name(field: Type = default)`) attached to types, fields, variants, functions and
+parameters; `#deny(implicit_copy)` is one of them.
+
 ## Traits
 
 See `plans/TRAITS.md`. Members are plain functions with an explicit `Self` parameter — not

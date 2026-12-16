@@ -313,7 +313,7 @@ fn a_const_is_not_reassignable() {
 #[test]
 fn a_const_cannot_use_a_runtime_value_or_call_a_function() {
     assert!(err("let x = 3\nconst Y = x + 1\n1").contains("'x' is not a constant"));
-    assert!(err("func f(): Int = 1\nconst Y = f()\n1").contains("must be a constant"));
+    assert!(err("func f(): Int = 1\nconst Y = f()\n1").contains("function calls are not evaluated at compile time"));
 }
 
 #[test]
@@ -345,4 +345,322 @@ fn a_const_is_importable() {
         .args(["run", dir.join("main.frog").to_str().unwrap()]).output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(String::from_utf8_lossy(&o.stdout), "40\n42\np_\n41\n");
+}
+
+// ── stage 3: `const if` / `const for`, reflection, `.[f]`, templates ────────
+
+const PERSON: &str = r#"
+annotation primary_key
+annotation column(name: Str)
+data Person(id: Int #primary_key, first: Str #column(name = "first_name"), age: Int)
+"#;
+
+fn with_person(src: &str) -> String { format!("{PERSON}{src}") }
+
+#[test]
+fn const_for_unrolls_over_fields_with_static_access() {
+    assert_eq!(out(&with_person(r#"
+func describe<T>(row: T): Str = {
+    mut out = "${T.name}:"
+    const for f in fields(T) do {
+        const if f.has(#primary_key) then { out = out + " [pk]" } else { out = out + " ${f.name}=${row.[f]}" }
+    }
+    out
+}
+print(describe(Person(id = 1, first = "Ada", age = 36)))
+"#)), "Person: [pk] first=Ada age=36\n");
+}
+
+#[test]
+fn a_const_for_filter_and_annotation_values() {
+    assert_eq!(out(&with_person(r#"
+func column_name<T>(): List<Str> = {
+    mut cols: List<Str> = []
+    const for f in fields(T) if not f.has(#primary_key) do {
+        const if f.has(#column) then cols.push(f.annotation(#column).name) else cols.push(f.name)
+    }
+    cols
+}
+print(column_name<Person>())
+"#)), "[\"first_name\", \"age\"]\n");
+}
+
+#[test]
+fn only_the_chosen_const_if_branch_is_type_checked() {
+    // `row.[f] + 1` would not type-check for the `Str` field, and
+    // `.len()` would not for the `Int` one.
+    assert_eq!(out(r#"
+data P(n: Int, s: Str, xs: List<Int>, o: Int?)
+func kinds<T>(row: T): List<Str> = {
+    mut out: List<Str> = []
+    const for f in fields(T) do {
+        const if f.type is Int then out.push("${f.name}: ${row.[f] + 1}")
+        else if f.type is Str then out.push("${f.name}: ${row.[f].len()}")
+        else if f.type is List then out.push("${f.name}: list")
+        else out.push("${f.name}: other")
+    }
+    out
+}
+print(kinds(P(n = 1, s = "abc", xs = [], o = none)))
+"#), "[\"n: 2\", \"s: 3\", \"xs: list\", \"o: other\"]\n");
+}
+
+#[test]
+fn a_type_parameter_is_usable_in_type_positions_and_const_if() {
+    assert_eq!(out(r#"
+func zero_of<T>(): T = {
+    let z: T = const if T is Int then 0 else ""
+    z
+}
+print(zero_of<Int>() + 5)
+print(zero_of<Str>() + "x")
+"#), "5\nx\n");
+}
+
+#[test]
+fn a_field_type_is_usable_as_a_type_argument() {
+    // `show<f.type>(...)` instantiates a different instance per field type;
+    // `T.name` is the declared name.
+    assert_eq!(out(r#"
+data Inner(a: Int, b: Str)
+data Outer(name: Str, inner: Inner, count: Int)
+func show<T>(x: T): Str = {
+    const if T is Int then "${x}"
+    else if T is Str then "\"${x}\""
+    else {
+        mut parts: List<Str> = []
+        const for f in fields(T) do parts.push("${f.name}=${show<f.type>(x.[f])}")
+        "${T.name}(${parts.join(", ")})"
+    }
+}
+print(show(Outer(name = "o", inner = Inner(a = 1, b = "x"), count = 3)))
+"#), "Outer(name=\"o\", inner=Inner(a=1, b=\"x\"), count=3)\n");
+}
+
+#[test]
+fn recursion_calls_the_instance_instead_of_expanding_again() {
+    assert_eq!(out(r#"
+data Node(v: Int, next: Node?)
+func depth<T>(x: T): Int = {
+    mut d = 1
+    const for f in fields(T) do {
+        const if f.name == "next" then {
+            let n = x.[f]
+            if n is Node then { d = d + depth(n) } else { d = d }
+        }
+    }
+    d
+}
+print(depth(Node(v = 1, next = Node(v = 2, next = Node(v = 3, next = none)))))
+"#), "3\n");
+}
+
+#[test]
+fn variants_reflects_a_nominal_union() {
+    assert_eq!(out(r#"
+annotation tag(name: Str)
+data Shape is #tag("round") Circle(r: Float) | Rect(w: Int, h: Int) | Empty
+func describe<T>(): List<Str> = {
+    mut out: List<Str> = []
+    const for v in variants(T) do {
+        let tag = const if v.has(#tag) then v.annotation(#tag).name else "-"
+        out.push("${v.name}/${fields(v.type).len}/${tag}")
+    }
+    out
+}
+print(describe<Shape>())
+"#), "[\"Circle/1/round\", \"Rect/2/-\", \"Empty/0/-\"]\n");
+}
+
+#[test]
+fn field_defaults_and_type_annotations_reflect() {
+    assert_eq!(out(r#"
+annotation table(name: Str)
+#table("people")
+data P(a: Int = 7, b: Str)
+data Q(x: Int)
+func table<T>(): Str = const if T.has(#table) then T.annotation(#table).name else T.name
+func defaults<T>(): List<Int?> = {
+    mut out: List<Int?> = []
+    const for f in fields(T) do {
+        const if f.type is Int then out.push(f.default) else out.push(none)
+    }
+    out
+}
+print(table<P>())
+print(table<Q>())
+print(defaults<P>())
+"#), "people\nQ\n[7, none]\n");
+}
+
+#[test]
+fn const_for_works_outside_a_template_on_a_concrete_type() {
+    assert_eq!(out("data P(a: Int, b: Str)\nconst for f in fields(P) do print(f.name)\nfunc names(): List<Str> = {\n    mut out: List<Str> = []\n    const for f in fields(P) do out.push(f.name)\n    out\n}\nprint(names())"),
+        "a\nb\n[\"a\", \"b\"]\n");
+}
+
+#[test]
+fn const_for_over_a_constant_list() {
+    assert_eq!(out("const SIZES = [1, 2, 3]\nmut total = 0\nconst for n in SIZES if n > 1 do { total = total + n * 10 }\nprint(total)"), "50\n");
+}
+
+#[test]
+fn a_schema_builder_in_the_style_of_the_tool_harness() {
+    assert_eq!(out(r#"
+annotation describe(text: Str)
+data ReadArgs(path: Str #describe("file to read"), limit: Int)
+func json_type<T>(): Str = const if T is Int then "integer" else if T is Str then "string" else "object"
+func schema<T>(): Dict<Str, Str> = {
+    mut props: Dict<Str, Str> = [:]
+    const for f in fields(T) do {
+        props[f.name] = json_type<f.type>() + ": " + (const if f.has(#describe) then f.annotation(#describe).text else "")
+    }
+    props
+}
+let s = schema<ReadArgs>()
+print(s["path"])
+print(s["limit"])
+"#), "string: file to read\ninteger: \n");
+}
+
+// ── explicit type arguments ─────────────────────────────────────────────────
+
+#[test]
+fn explicit_type_arguments_on_an_ordinary_generic() {
+    assert_eq!(out("func id<T>(x: T): T = x\nprint(id<Int>(3))\nprint(id<Str>(\"s\"))"), "3\ns\n");
+    assert!(err("func id<T>(x: T): T = x\nprint(id<Str>(3))").contains("type argument Str for 'T' of 'id' doesn't match this call, which uses Int"));
+    assert!(err("func id<T>(x: T): T = x\nprint(id<Int, Str>(3))").contains("'id' takes 1 type argument(s), got 2"));
+    assert!(err("func f(x: Int): Int = x\nprint(f<Int>(3))").contains("'f' declares no type parameters"));
+}
+
+#[test]
+fn less_than_still_parses_as_comparison() {
+    assert_eq!(out("let i = 3\nlet n = 4\nprint(i < n)\nprint(i<n)\nprint(i < n and n > i)\nfunc lt(a: Int, b: Int): Bool = a < b\nprint(lt(1, 2))"),
+        "true\ntrue\ntrue\ntrue\n");
+}
+
+// ── errors ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn an_error_inside_an_expansion_names_the_instance_and_the_field() {
+    let e = err(r#"
+data P(n: Int, s: Str)
+func total<T>(row: T): Int = {
+    mut t = 0
+    const for f in fields(T) do {
+        t = t + row.[f]
+    }
+    t
+}
+print(total(P(n = 1, s = "a")))
+"#);
+    assert!(e.contains("in `total<P>`, expansion for field `s`: Operator '+' requires Num, got Str"), "{e}");
+    // The span is the source line inside the loop.
+    assert!(e.contains(":6:"), "{e}");
+}
+
+#[test]
+fn a_template_needs_a_declared_signature() {
+    assert!(err("data P(a: Int)\nfunc n<T>(x): Int = fields(T).len\nprint(n<P>(1))").contains("so its parameters need types — 'x' has none"));
+    assert!(err("data P(a: Int)\nfunc n<T>() = fields(T).len\nprint(n<P>())").contains("needs a declared return type"));
+}
+
+#[test]
+fn an_uninferable_type_parameter_must_be_passed() {
+    assert!(err("data P(a: Int)\nfunc n<T>(): Int = fields(T).len\nprint(n())").contains("can't tell which type 'T' of 'n' is at this call; pass it explicitly"));
+}
+
+#[test]
+fn a_template_cannot_be_used_as_a_value() {
+    let e = err("data P(a: Int)\nfunc n<T>(x: T): Int = fields(T).len\nfunc apply(f, x) = f(x)\nprint(apply(n, P(a=1)))");
+    assert!(e.contains("can only be called directly"), "{e}");
+}
+
+#[test]
+fn descriptors_have_no_runtime_value() {
+    assert!(err("data P(a: Int)\nlet fs = fields(P)\n1").contains("exists only at compile time"));
+    assert!(err("data P(a: Int)\nfunc f<T>(x: T): Int = { let t = T\n 1 }\nprint(f(P(a=1)))").contains("'T' is a type parameter"));
+}
+
+#[test]
+fn const_if_and_const_for_need_constants() {
+    assert!(err("func k<T>(): Int = const if 1 then 1 else 2\nprint(k<Int>())").contains("`const if` needs a constant Bool, not 1"));
+    assert!(err("let xs = [1]\nconst for x in xs do print(x)").contains("`const for` needs a constant list: 'xs' is not a constant"));
+    assert!(err("data P(a: Int)\nfunc k<T>(x: T): Int = x.[1]\nprint(k(P(a=1)))").contains("`.[f]` needs a field descriptor"));
+}
+
+#[test]
+fn an_unknown_annotation_in_has_is_an_error() {
+    assert!(err("data P(a: Int)\nfunc k<T>(): Int = const if T.has(#nope) then 1 else 2\nprint(k<P>())").contains("unknown annotation '#nope'"));
+}
+
+#[test]
+fn reading_an_absent_annotation_is_an_error() {
+    assert!(err("annotation t(name: Str)\ndata P(a: Int)\nfunc k<T>(): Str = T.annotation(#t).name\nprint(k<P>())").contains("can't read '.name' of none"));
+}
+
+#[test]
+fn fields_of_a_non_struct_is_an_error() {
+    assert!(err("func k<T>(): Int = fields(T).len\nprint(k<Int>())").contains("fields(T) needs a struct type"));
+    assert!(err("data S is A | B\nfunc k<T>(): Int = fields(T).len\nprint(k<S>())").contains("it's a union: use variants(T)"));
+}
+
+#[test]
+fn a_user_function_named_fields_shadows_reflection() {
+    assert_eq!(out("func fields(x: Int): Int = x * 2\nprint(fields(21))"), "42\n");
+}
+
+// ── modules and the REPL ────────────────────────────────────────────────────
+
+#[test]
+fn a_template_and_its_annotations_work_across_modules() {
+    let dir = std::env::temp_dir().join(format!("frog_comptime_tpl_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("db.frog"), r#"
+annotation table(name: Str)
+annotation primary_key
+func table_name<T>(): Str = const if T.has(#table) then T.annotation(#table).name else T.name
+func columns<T>(): List<Str> = {
+    mut out: List<Str> = []
+    const for f in fields(T) if not f.has(#primary_key) do out.push(f.name)
+    out
+}
+data Local(x: Int)
+"#).unwrap();
+    std::fs::write(dir.join("main.frog"), r#"
+import "./db.frog" as db
+import "./db.frog" { table_name, Local }
+#db.table("people")
+data Person(id: Int #db.primary_key, name: Str)
+print(table_name<Person>())
+print(db.table_name<Local>())
+print(db.columns<Person>())
+"#).unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_froglang-core"))
+        .args(["run", dir.join("main.frog").to_str().unwrap()]).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    // `T.name` is the declared name, not the module-mangled one.
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "people\nLocal\n[\"name\"]\n");
+}
+
+#[test]
+fn a_template_instance_is_reused_across_repl_entries() {
+    let mut st = state(&with_person(r#"
+func count<T>(): Int = fields(T).len
+count<Person>()
+"#));
+    let (v, _) = st.eval("count<Person>() + 1").unwrap();
+    assert_eq!(v.display_str(), "4");
+    st.eval("data Q(a: Int)\n1").unwrap();
+    let (v, _) = st.eval("count<Q>()").unwrap();
+    assert_eq!(v.display_str(), "1");
+}
+
+#[test]
+fn a_failed_instantiation_leaves_the_repl_usable() {
+    let mut st = state("data P(n: Int, s: Str)\nfunc total<T>(row: T): Int = {\n    mut t = 0\n    const for f in fields(T) do { t = t + row.[f] }\n    t\n}\n1");
+    assert!(st.eval("total(P(n = 1, s = \"a\"))").is_err());
+    st.eval("data Q(a: Int, b: Int)\n1").unwrap();
+    let (v, _) = st.eval("total(Q(a = 1, b = 2))").unwrap();
+    assert_eq!(v.display_str(), "3");
 }

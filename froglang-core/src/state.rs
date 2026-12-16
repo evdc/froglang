@@ -386,7 +386,7 @@ impl FrogState {
                 return Err(FrogError::Codegen(panic_message(&*panic_payload)));
             }
         };
-        // `#deny(implicit-copy)`: a copy inside a denied span rejects the
+        // `#deny(implicit_copy)`: a copy inside a denied span rejects the
         // entry. Its functions are already defined in the JIT module, so the
         // entry id (which names them) is spent rather than reused, and the
         // source map keeps their entries; nothing can reach them.

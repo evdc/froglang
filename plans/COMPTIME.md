@@ -312,6 +312,21 @@ for building schemas. It's an ordinary recursive union in the prelude, not a com
 
 ## 8. Open questions
 
+**Decisions (2026-12-16):**
+
+- **Q1 → `construct<T>(…)`.** No `const for` in ordinary argument lists; a reflective
+  constructor carries the per-field values.
+- **Q2/Q6 → everything compile-time goes in `<…>`.** Descriptors are type-level arguments
+  (`column_name<f>()`), not a new `const` parameter kind; explicit type arguments are spelled
+  `schema<ReadArgs>()`, and the parser disambiguates `<` after a callee name.
+- **Expansion re-checks per instantiation.** Generic bodies are normally type-checked once
+  against abstract binders and the *typed* tree is cloned per instantiation. A function that uses
+  `const if`/`const for`/reflection instead keeps its untyped AST as a template, and each
+  instantiation is expanded and type-checked from scratch (Zig-style). Such functions need fully
+  explicit signatures. Every other generic keeps the check-once path.
+- **Scope of the first implementation:** §9 stages 1–3, then review.
+
+
 1. **Constructing values reflectively:** `const for` in argument position, or `construct<T>`
    (§7)?
 2. **`const` parameters:** are they a new parameter kind, or do descriptors become type-level

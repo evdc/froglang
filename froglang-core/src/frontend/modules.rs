@@ -610,10 +610,22 @@ fn rewrite_name(
 /// `resolve_module`'s `self_prefix`, not an `alias.Member` qualified-import
 /// reference — `rewrite_name`'s dot-splitting would look "db" up as an
 /// import alias and silently fail to rewrite it.
-fn rewrite_annotation_uses(anns: &mut [AnnotationUse], subst: &HashMap<String, String>) {
+///
+/// Arguments are rewritten too: since `plans/COMPTIME.md` §5 they are const
+/// expressions, which can name a `const` or a fieldless variant declared in
+/// the module. A `field = value` argument's field name is the annotation's
+/// own, so only its value is rewritten.
+fn rewrite_annotation_uses(anns: &mut [AnnotationUse], subst: &HashMap<String, String>, qualified: &ImportTables) {
     for a in anns {
         if let Some(mangled) = subst.get(&a.name) {
             a.name = mangled.clone();
+        }
+        for arg in &mut a.args {
+            let mut shadow = HashSet::new();
+            match &mut arg.item {
+                Expression::Assign(assign) => rewrite(&mut assign.value.item, subst, qualified, &mut shadow, false),
+                other => rewrite(other, subst, qualified, &mut shadow, false),
+            }
         }
     }
 }
@@ -704,6 +716,7 @@ fn rewrite(
                 if let Some(ty) = &mut p.ty {
                     rewrite_type_expr(ty, subst, qualified);
                 }
+                rewrite_annotation_uses(&mut p.annotations, subst, qualified);
             }
             if let Some(rt) = &mut func.return_type {
                 rewrite_type_expr(rt, subst, qualified);
@@ -793,12 +806,13 @@ fn rewrite(
             }
             for p in &mut d.fields {
                 rewrite_type_expr(&mut p.ty, subst, qualified);
-                rewrite_annotation_uses(&mut p.annotations, subst);
+                rewrite_annotation_uses(&mut p.annotations, subst, qualified);
             }
             for v in &mut d.variants {
+                rewrite_annotation_uses(&mut v.annotations, subst, qualified);
                 for p in &mut v.fields {
                     rewrite_type_expr(&mut p.ty, subst, qualified);
-                    rewrite_annotation_uses(&mut p.annotations, subst);
+                    rewrite_annotation_uses(&mut p.annotations, subst, qualified);
                 }
             }
             // A `provides` clause names traits, which are module-scoped
@@ -913,7 +927,7 @@ fn rewrite(
             }
         }
 
-        // Stripped by `TypeChecker::strip_and_validate_annotations` before
+        // Stripped by `TypeChecker::collect_annotations` before
         // any of this runs in practice — module rewriting happens earlier,
         // on the raw parsed AST, so a `Decorated` node can still reach
         // here. Its annotation arguments are literal constants (no
@@ -921,7 +935,7 @@ fn rewrite(
         // `annotation`-namespace reference, mangled the same way its
         // declaration site is above) and the wrapped declaration need it.
         Expression::Decorated(d) => {
-            rewrite_annotation_uses(&mut d.annotations, subst);
+            rewrite_annotation_uses(&mut d.annotations, subst, qualified);
             rewrite(&mut d.target.item, subst, qualified, shadow, track_let_shadow)
         }
     }

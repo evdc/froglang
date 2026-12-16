@@ -923,49 +923,103 @@ impl ScopeStack {
     }
 }
 
-/// A compile-time-constant scalar — `DATA.md` Stage 6's "annotations are
-/// typed values, not raw strings" restricted to literals: an annotation
+/// A compile-time constant (`plans/COMPTIME.md` §5): an annotation
 /// field's value, an annotation field's own `= default`, and an ordinary
 /// struct field's `= default` are all one of these, never an arbitrary
-/// expression. Never itself a union or struct — `eval_const_expr` only
-/// ever produces one of these five shapes, and matching it against a wider
-/// declared type (`T?`, an anonymous union) is `lower_widen`'s job once
-/// it's lifted into a `TypedExpr` via `TypeChecker::const_value_to_typed`.
+/// expression. `TypeChecker::eval_const` produces them; matching one
+/// against a wider declared type (`T?`, an anonymous union) is
+/// `lower_widen`'s job once it's lifted into a `TypedExpr` via
+/// `TypeChecker::const_value_to_typed`.
 #[derive(Debug, Clone, PartialEq)]
-enum ConstValue {
+pub enum ConstValue {
     Int(i64),
     Float(f64),
     Bool(bool),
     Str(String),
     None,
+    /// `[a, b]` — every element itself a constant.
+    List(Vec<ConstValue>),
+    /// A fieldless variant of a nominal union (`implicit_copy` of
+    /// `data Lint is implicit_copy`), so an annotation can take an
+    /// enum-like argument.
+    Variant { union: String, variant: String },
 }
 
-/// Evaluate `e` as a `ConstValue`, or explain why it isn't one. Deliberately
-/// narrow — a literal, or unary `-` over a numeric literal — not a general
-/// const-evaluator: `DATA.md` Stage 6 states this restriction explicitly
-/// ("Fields must be literals; const-eval is restricted to literals
-/// initially"), and it's what lets an annotation/default value be validated
-/// with no dependency on scope, evaluation order, or codegen at all.
-fn eval_const_expr(e: &Expression) -> Result<ConstValue, String> {
-    const NOT_CONST: &str = "must be a literal constant (a number, string, true, false, or none)";
-    match e {
-        Expression::Literal(LiteralExpr { token }) => match token {
-            Token::Int(n) => Ok(ConstValue::Int(*n)),
-            Token::Float(f) => Ok(ConstValue::Float(*f)),
-            Token::True => Ok(ConstValue::Bool(true)),
-            Token::False => Ok(ConstValue::Bool(false)),
-            Token::String(s) => Ok(ConstValue::Str(s.clone())),
-            Token::None => Ok(ConstValue::None),
-            _ => Err(NOT_CONST.to_string()),
-        },
-        Expression::Unary(UnaryExpr { op: Token::Minus, expr }) => match &expr.item {
-            Expression::Literal(LiteralExpr { token: Token::Int(n) }) => Ok(ConstValue::Int(-n)),
-            Expression::Literal(LiteralExpr { token: Token::Float(f) }) => Ok(ConstValue::Float(-f)),
-            _ => Err(NOT_CONST.to_string()),
-        },
-        _ => Err(NOT_CONST.to_string()),
+impl Display for ConstValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConstValue::Int(n) => write!(f, "{}", n),
+            ConstValue::Float(x) => write!(f, "{:?}", x),
+            ConstValue::Bool(b) => write!(f, "{}", b),
+            ConstValue::Str(st) => write!(f, "{:?}", st),
+            ConstValue::None => write!(f, "none"),
+            ConstValue::List(items) => {
+                write!(f, "[")?;
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", it)?;
+                }
+                write!(f, "]")
+            }
+            ConstValue::Variant { union, variant } => write!(f, "{}.{}", union, variant),
+        }
     }
 }
+
+/// What a validated annotation is attached to — the key of the annotation
+/// table (`plans/COMPTIME.md` §5). Field and variant owners use the same
+/// keys `struct_templates` does: a struct's own name, or `Union.Variant`
+/// for a variant's fields (common fields first, then its own).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AnnotationTarget {
+    /// A `data`/`error` declaration.
+    Type(String),
+    /// One field of a struct, or of a union variant (`owner` is
+    /// `Union.Variant`).
+    Field { owner: String, field: String },
+    /// A whole union variant: `data S is #a Circle(...) | ...`.
+    Variant { union: String, variant: String },
+    /// A `func` declaration, by its declared name.
+    Function(String),
+    /// One parameter of a `func` declaration, or of a trait/impl member
+    /// (`function` is then `Trait.member` / `Type.member`).
+    Param { function: String, param: String },
+    /// Any other statement (`let`, a block, an `annotation`/`trait`
+    /// declaration), by its span.
+    Statement(Span),
+}
+
+/// One validated annotation use: its declared name and every field's value
+/// (defaults filled in), in declared field order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationValue {
+    pub name: String,
+    pub fields: Vec<(String, ConstValue)>,
+}
+
+impl AnnotationValue {
+    pub fn get(&self, field: &str) -> Option<&ConstValue> {
+        self.fields.iter().find(|(n, _)| n == field).map(|(_, v)| v)
+    }
+}
+
+/// An annotation use collected while a block's declarations are hoisted,
+/// validated once every declaration it could name is registered — see
+/// `TypeChecker::hoist_declarations`.
+#[derive(Debug, Clone)]
+struct PendingAnnotation {
+    target: AnnotationTarget,
+    ann: AnnotationUse,
+    /// The annotated declaration's span: where errors point, and what
+    /// `#deny` covers.
+    span: Span,
+}
+
+/// Declarations every checker starts with, written in froglang. The
+/// compiler consumes these annotations only through the annotation table,
+/// like any library would (`plans/COMPTIME.md` §5).
+const COMPILER_PRELUDE: &str = "data Lint is implicit_copy\n\
+                                annotation deny(lints: List<Lint>)\n";
 
 pub struct TypeChecker {
     /// Variable (value level) name -> Type, lexically scoped.
@@ -1075,10 +1129,17 @@ pub struct TypeChecker {
     /// declarations — name -> its field list, in declared order. Consulted
     /// by `validate_annotation_use` to typecheck a `#name(...)` use.
     annotation_defs: HashMap<String, Vec<(String, Type)>>,
-    /// Spans of the statements annotated `#deny(implicit-copy)` since the
+    /// Spans of the statements annotated `#deny(implicit_copy)` since the
     /// last `take_deny_copy_spans`: codegen turns any implicit copy inside
     /// one into an error.
     deny_copy_spans: Vec<Span>,
+    /// Every validated annotation use, by what it's attached to —
+    /// `plans/COMPTIME.md` §5. Reflection and the compiler's own consumers
+    /// (`#deny`) read it; nothing reads an annotation any other way.
+    annotation_table: HashMap<AnnotationTarget, Vec<AnnotationValue>>,
+    /// Uses collected by the current `hoist_declarations` call, not yet
+    /// validated. Always empty between calls.
+    pending_annotations: Vec<PendingAnnotation>,
     /// Which formatter `build_repr` is currently expanding — see
     /// `NotationMode`. Set by `desugar_notation` around each expansion.
     notation_mode: NotationMode,
@@ -1318,6 +1379,7 @@ pub struct TypeCheckerCheckpoint {
     annotation_defs: HashMap<String, Vec<(String, Type)>>,
     annotation_defaults: HashMap<String, HashMap<String, ConstValue>>,
     struct_field_defaults: HashMap<String, HashMap<String, ConstValue>>,
+    annotation_table: HashMap<AnnotationTarget, Vec<AnnotationValue>>,
 }
 
 impl Default for TypeChecker {
@@ -1413,15 +1475,22 @@ impl TypeChecker {
         Err(format!("Unknown trait '{}'", name))
     }
 
+    /// A checker with nothing registered but the built-in tables and
+    /// `ctx`'s bindings — what `empty`/`new` and the trait bootstrap build
+    /// on. The one place the full field list is spelled out.
+    fn blank(ctx: HashMap<String, Type>) -> Self {
+        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), pending_annotations: Vec::new(), notation_mode: NotationMode::Repr }
+    }
+
     pub fn empty() -> Self {
-        let mut tc = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), notation_mode: NotationMode::Repr };
+        let mut tc = TypeChecker::blank(HashMap::new());
         tc.seed_iterable_container_traits();
         tc.seed_base_prelude();
         tc
     }
 
     pub fn new() -> Self {
-        let mut tc = TypeChecker { ctx: ScopeStack::new(TypeChecker::default_context()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), notation_mode: NotationMode::Repr };
+        let mut tc = TypeChecker::blank(TypeChecker::default_context());
         tc.seed_iterable_container_traits();
         tc.seed_base_prelude();
         tc
@@ -1458,6 +1527,7 @@ impl TypeChecker {
     /// making that name cost a second import would be ceremony with
     /// nothing behind it.
     fn seed_base_prelude(&mut self) {
+        self.seed_compiler_prelude();
         // Same two fields, same meaning, deliberately not the same type:
         // `T | ReadError` and `T | JsonError` are different failures and a
         // `catch` should be able to tell them apart.
@@ -1467,6 +1537,23 @@ impl TypeChecker {
             self.struct_defs.insert(Type::strukt(name), fields);
             self.provides.insert(name.to_string(), vec![Trait::Error]);
         }
+    }
+
+    /// Register `COMPILER_PRELUDE`'s declarations (`#deny` and its `Lint`
+    /// type). Parsed once per process; hoisted per checker, like any
+    /// block's declarations. They lower to nothing, so nothing is emitted.
+    fn seed_compiler_prelude(&mut self) {
+        static CACHE: std::sync::OnceLock<Vec<Spanned<Expression>>> = std::sync::OnceLock::new();
+        let stmts = CACHE.get_or_init(|| {
+            let ast = crate::frontend::parser::Parser::parse(COMPILER_PRELUDE)
+                .expect("the compiler prelude must parse");
+            match ast.item {
+                Expression::Block(stmts) => stmts,
+                other => vec![Spanned::from(other, ast.span)],
+            }
+        });
+        let mut stmts = stmts.clone();
+        self.hoist_declarations(&mut stmts).expect("the compiler prelude must type-check");
     }
 
     /// `Iterable<Item>`/`Container<Item>` (`RANGES.md` Stage 2) — seeded by
@@ -1520,7 +1607,7 @@ impl TypeChecker {
                 Expression::Block(stmts) => stmts,
                 other => vec![Spanned::from(other, ast.span)],
             };
-            let mut boot = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), notation_mode: NotationMode::Repr };
+            let mut boot = TypeChecker::blank(HashMap::new());
             // `Num`, `Show` and `Error` are built in, so they are
             // unregistered for the hoist (which would reject redeclaring
             // them) and re-tagged afterward: only their member signatures
@@ -2156,6 +2243,7 @@ impl TypeChecker {
             annotation_defs: self.annotation_defs.clone(),
             annotation_defaults: self.annotation_defaults.clone(),
             struct_field_defaults: self.struct_field_defaults.clone(),
+            annotation_table: self.annotation_table.clone(),
         }
     }
 
@@ -2186,6 +2274,8 @@ impl TypeChecker {
         self.annotation_defs = cp.annotation_defs;
         self.annotation_defaults = cp.annotation_defaults;
         self.struct_field_defaults = cp.struct_field_defaults;
+        self.annotation_table = cp.annotation_table;
+        self.pending_annotations.clear();
     }
 
     /// Install additional global bindings (host functions,
@@ -3786,7 +3876,7 @@ impl TypeChecker {
                 msg: format!("Parameter '{}' of trait member '{}' needs a type annotation", p.name, sig.name)
             }, span))?;
             Self::substitute_self_expr(&mut ty, self_expr);
-            params.push(Parameter { name: p.name.clone(), ty: Some(ty), mutable: p.mutable });
+            params.push(Parameter { name: p.name.clone(), ty: Some(ty), mutable: p.mutable, annotations: p.annotations.clone() });
         }
         let return_type = sig.decl.return_type.clone().map(|mut rt| {
             Self::substitute_self_expr(&mut rt, self_expr);
@@ -4195,6 +4285,13 @@ impl TypeChecker {
                             }, s.span));
                         }
                         seen_variants.insert(v.name.clone(), s.span);
+                        for ann in &v.annotations {
+                            self.pending_annotations.push(PendingAnnotation {
+                                target: AnnotationTarget::Variant { union: d.name.clone(), variant: v.name.clone() },
+                                ann: ann.clone(),
+                                span: s.span,
+                            });
+                        }
                         let mut vfields: Vec<(String, Type)> = Vec::with_capacity(v.fields.len());
                         for (i, p) in v.fields.iter().enumerate() {
                             let ty = self.resolve_type_expr(&p.ty)?;
@@ -4302,7 +4399,11 @@ impl TypeChecker {
     fn register_field_extras(&mut self, kind_name: &str, raw_fields: &[FieldDecl], resolved: &[(String, Type)]) -> Result<(), Spanned<TypeError>> {
         for (p, (fname, fty)) in raw_fields.iter().zip(resolved.iter()) {
             for ann in &p.annotations {
-                self.validate_annotation_use(ann, p.ty.span)?;
+                self.pending_annotations.push(PendingAnnotation {
+                    target: AnnotationTarget::Field { owner: kind_name.to_string(), field: fname.clone() },
+                    ann: ann.clone(),
+                    span: p.ty.span,
+                });
             }
             if let Some(default_expr) = &p.default {
                 // A field whose declared type is (or contains) one of the
@@ -4322,7 +4423,7 @@ impl TypeChecker {
                         msg: format!("field '{}' of {} has a generic type, so it cannot have a default value", fname, kind_name)
                     }, default_expr.span));
                 }
-                let cv = eval_const_expr(&default_expr.item).map_err(|msg| Spanned::from(TypeError {
+                let cv = self.eval_const(&default_expr.item).map_err(|msg| Spanned::from(TypeError {
                     msg: format!("default value for field '{}' of {}: {}", fname, kind_name, msg)
                 }, default_expr.span))?;
                 self.widen_const_checked(&cv, fty, default_expr.span).map_err(|e| Spanned::from(TypeError {
@@ -4339,12 +4440,12 @@ impl TypeChecker {
     /// `annotation_defaults`, so a `#name(...)` use anywhere in the same
     /// block — including one that appears *before* its declaration,
     /// exactly like `data` — resolves. Must run before
-    /// `strip_and_validate_annotations`, which is what actually validates
+    /// `collect_annotations`, which is what actually validates
     /// uses against what's registered here.
     fn hoist_annotation_decls(&mut self, stmts: &[Spanned<Expression>]) -> Result<(), Spanned<TypeError>> {
         for s in stmts {
             // Look through any `#ann` wrapper: this pass runs *before*
-            // `strip_and_validate_annotations` (it has to — that pass
+            // `collect_annotations` (it has to — that pass
             // validates uses against what this one registers), so an
             // `annotation` declaration that itself carries an annotation
             // is still wrapped in `Decorated` here. Missing it would
@@ -4378,7 +4479,7 @@ impl TypeChecker {
                     }
                     let ty = self.resolve_type_expr(&f.ty)?;
                     if let Some(default_expr) = &f.default {
-                        let cv = eval_const_expr(&default_expr.item).map_err(|msg| Spanned::from(TypeError {
+                        let cv = self.eval_const(&default_expr.item).map_err(|msg| Spanned::from(TypeError {
                             msg: format!("default value for annotation field '{}': {}", fname, msg)
                         }, default_expr.span))?;
                         self.widen_const_checked(&cv, &ty, default_expr.span).map_err(|e| Spanned::from(TypeError {
@@ -4395,58 +4496,215 @@ impl TypeChecker {
         Ok(())
     }
 
-    /// Second pass: unwrap every `Expression::Decorated(annotations,
-    /// target)` in `stmts` back into its bare `target`, validating each
-    /// annotation against `annotation_defs` on the way. Runs once,
-    /// directly on the block's own top-level statement list (never
-    /// recurses into nested blocks — `check_and_lower_entry`/`lower_block`
-    /// call this and `hoist_annotation_decls` at their own level, same as
-    /// `hoist_data_decls`), so every hoist/lower pass downstream sees only
-    /// the plain `DataDecl`/`Assign`/etc nodes it already knows how to
-    /// handle — no call site anywhere else needs to know `Decorated`
-    /// exists.
-    fn strip_and_validate_annotations(&mut self, stmts: &mut [Spanned<Expression>]) -> Result<(), Spanned<TypeError>> {
+    /// Register everything a block declares, in the order the
+    /// declarations can depend on each other, before any statement of it is
+    /// lowered — shared by `check_and_lower_entry` and `lower_block`.
+    ///
+    /// Annotation uses are only *collected* while types are hoisted
+    /// (`collect_annotations`, `register_field_extras`, the variant loop of
+    /// `hoist_data_decls`) and validated at the end, once both every `data`
+    /// type and every `annotation` declaration of the block is known: an
+    /// annotation field can be typed by a union declared beside it
+    /// (`annotation deny(lints: List<Lint>)`), and an argument can name one
+    /// of its variants.
+    fn hoist_declarations(&mut self, stmts: &mut Vec<Spanned<Expression>>) -> Result<(), Spanned<TypeError>> {
+        self.pending_annotations.clear();
+        let result = (|| {
+            self.collect_annotations(stmts);
+            self.hoist_trait_names(stmts)?;
+            self.hoist_data_decls(stmts)?;
+            self.hoist_annotation_decls(stmts)?;
+            self.validate_pending_annotations()?;
+            self.hoist_trait_members(stmts)?;
+            self.expand_impls(stmts)
+        })();
+        self.pending_annotations.clear();
+        result
+    }
+
+    /// Unwrap every `Expression::Decorated(annotations, target)` in `stmts`
+    /// back into its bare `target`, queueing each use (and each annotated
+    /// parameter of a declared function or trait/impl member) onto
+    /// `pending_annotations`. Runs over the block's own top-level statement
+    /// list only — a nested block runs its own `hoist_declarations` — so
+    /// every pass downstream sees only the plain `DataDecl`/`Assign`/etc
+    /// nodes it already knows how to handle.
+    fn collect_annotations(&mut self, stmts: &mut [Spanned<Expression>]) {
         for s in stmts.iter_mut() {
+            let mut anns = Vec::new();
             // `while`, not `if`: annotations can nest (an annotated
             // `annotation` declaration, most concretely), and every layer
-            // has to be validated and unwrapped for the passes downstream
-            // to see the plain node.
+            // has to be unwrapped for the passes downstream to see the
+            // plain node.
             while matches!(s.item, Expression::Decorated(_)) {
                 let placeholder = Expression::Literal(LiteralExpr { token: Token::None });
                 let taken = std::mem::replace(&mut s.item, placeholder);
                 let Expression::Decorated(d) = taken else { unreachable!("just checked above") };
-                for ann in &d.annotations {
-                    if ann.name == "deny" {
-                        self.validate_deny(ann, s.span)?;
-                    } else {
-                        self.validate_annotation_use(ann, s.span)?;
-                    }
-                }
+                anns.extend(d.annotations);
                 s.item = d.target.item;
             }
-        }
-        Ok(())
-    }
-
-    /// `#deny(lint)` — the one built-in annotation. The only lint is
-    /// `implicit-copy`; the statement it decorates is recorded in
-    /// `deny_copy_spans`.
-    fn validate_deny(&mut self, ann: &AnnotationUse, span: Span) -> Result<(), Spanned<TypeError>> {
-        if ann.args.is_empty() {
-            return Err(Spanned::from(TypeError { msg: "#deny needs a lint name, e.g. #deny(implicit-copy)".to_string() }, span));
-        }
-        for arg in &ann.args {
-            match arg.item.get_identifier() {
-                Some("implicit-copy") => self.deny_copy_spans.push(span),
-                _ => return Err(Spanned::from(TypeError {
-                    msg: "unknown lint in #deny(...); the only lint is `implicit-copy`".to_string()
-                }, arg.span)),
+            let target = Self::annotation_target_of(&s.item, s.span);
+            // A redeclared function (a later REPL entry) replaces its
+            // annotations rather than accumulating them.
+            if let AnnotationTarget::Function(name) = &target {
+                let name = name.clone();
+                self.annotation_table.retain(|k, _| match k {
+                    AnnotationTarget::Function(f) => *f != name,
+                    AnnotationTarget::Param { function, .. } => *function != name,
+                    _ => true,
+                });
             }
+            for ann in anns {
+                self.pending_annotations.push(PendingAnnotation { target: target.clone(), ann, span: s.span });
+            }
+            self.collect_param_annotations(&s.item, s.span);
+        }
+    }
+
+    /// The table key for an annotation on statement `item`.
+    fn annotation_target_of(item: &Expression, span: Span) -> AnnotationTarget {
+        match item {
+            Expression::DataDecl(d) => AnnotationTarget::Type(d.name.clone()),
+            Expression::Assign(a) if matches!(a.value.item, Expression::Function(_)) => match a.target.item.get_identifier() {
+                Some(name) => AnnotationTarget::Function(name.to_string()),
+                None => AnnotationTarget::Statement(span),
+            },
+            _ => AnnotationTarget::Statement(span),
+        }
+    }
+
+    /// Queue the parameter annotations of every function `item` declares:
+    /// a `func`, or the members of a `trait`, an inline `provides { ... }`
+    /// body, or a standalone `provides ... for T { ... }`.
+    fn collect_param_annotations(&mut self, item: &Expression, span: Span) {
+        let queue = |pending: &mut Vec<PendingAnnotation>, function: &str, params: &[Parameter]| {
+            for p in params {
+                for ann in &p.annotations {
+                    pending.push(PendingAnnotation {
+                        target: AnnotationTarget::Param { function: function.to_string(), param: p.name.clone() },
+                        ann: ann.clone(),
+                        span,
+                    });
+                }
+            }
+        };
+        let member_fns = |members: &[Spanned<Expression>]| -> Vec<(String, Vec<Parameter>)> {
+            members.iter().filter_map(|m| match &m.item {
+                Expression::Assign(a) => match (&a.value.item, a.target.item.get_identifier()) {
+                    (Expression::Function(f), Some(n)) => Some((n.to_string(), f.params.clone())),
+                    _ => None,
+                },
+                _ => None,
+            }).collect()
+        };
+        match item {
+            Expression::Assign(a) => {
+                if let (Expression::Function(f), Some(name)) = (&a.value.item, a.target.item.get_identifier()) {
+                    queue(&mut self.pending_annotations, name, &f.params);
+                }
+            }
+            Expression::TraitDecl(t) => {
+                for m in &t.members {
+                    queue(&mut self.pending_annotations, &format!("{}.{}", t.name, m.name), &m.params);
+                }
+            }
+            Expression::DataDecl(d) => {
+                for (n, params) in member_fns(&d.members) {
+                    queue(&mut self.pending_annotations, &format!("{}.{}", d.name, n), &params);
+                }
+            }
+            Expression::ImplDecl(i) => {
+                let owner = i.self_ty.item.to_string();
+                for (n, params) in member_fns(&i.members) {
+                    queue(&mut self.pending_annotations, &format!("{}.{}", owner, n), &params);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Validate every queued use against its declaration and record it in
+    /// `annotation_table`. The compiler's own consumer, `#deny`, reads the
+    /// recorded value here: a `lints` list holding `implicit_copy` marks
+    /// the annotated declaration's span.
+    fn validate_pending_annotations(&mut self) -> Result<(), Spanned<TypeError>> {
+        let pending = std::mem::take(&mut self.pending_annotations);
+        for p in pending {
+            let value = self.validate_annotation_use(&p.ann, p.span)?;
+            if value.name == "deny" {
+                if let Some(ConstValue::List(lints)) = value.get("lints") {
+                    if lints.iter().any(|l| matches!(l, ConstValue::Variant { variant, .. } if variant == "implicit_copy")) {
+                        self.deny_copy_spans.push(p.span);
+                    }
+                }
+            }
+            self.annotation_table.entry(p.target).or_default().push(value);
         }
         Ok(())
     }
 
-    /// The spans `#deny(implicit-copy)` has covered since the last call.
+    /// Every annotation recorded on `target`, in source order.
+    pub fn annotations_on(&self, target: &AnnotationTarget) -> &[AnnotationValue] {
+        self.annotation_table.get(target).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The whole annotation table (`plans/DATA.md` stage 7's host exposure
+    /// reads this).
+    pub fn annotation_table(&self) -> &HashMap<AnnotationTarget, Vec<AnnotationValue>> {
+        &self.annotation_table
+    }
+
+    /// Evaluate `e` as a `ConstValue`, or explain why it isn't one:
+    /// literals, unary `-` over a number, list literals of constants, and
+    /// the bare name of a fieldless union variant.
+    fn eval_const(&self, e: &Expression) -> Result<ConstValue, String> {
+        const NOT_CONST: &str = "must be a constant (a literal, a list of constants, or a fieldless variant)";
+        match e {
+            Expression::Literal(LiteralExpr { token }) => match token {
+                Token::Int(n) => Ok(ConstValue::Int(*n)),
+                Token::Float(f) => Ok(ConstValue::Float(*f)),
+                Token::True => Ok(ConstValue::Bool(true)),
+                Token::False => Ok(ConstValue::Bool(false)),
+                Token::String(s) => Ok(ConstValue::Str(s.clone())),
+                Token::None => Ok(ConstValue::None),
+                Token::Identifier(name) => self.eval_const_name(name),
+                _ => Err(NOT_CONST.to_string()),
+            },
+            Expression::Unary(UnaryExpr { op: Token::Minus, expr }) => match self.eval_const(&expr.item)? {
+                ConstValue::Int(n) => Ok(ConstValue::Int(-n)),
+                ConstValue::Float(f) => Ok(ConstValue::Float(-f)),
+                _ => Err(NOT_CONST.to_string()),
+            },
+            Expression::Tuple(items) => items.iter().map(|it| self.eval_const(&it.item)).collect::<Result<Vec<_>, _>>().map(ConstValue::List),
+            // `#deny(implicit_copy)` was the old, dashed spelling.
+            Expression::Binary(BinaryExpr { op: Token::Minus, left, right })
+                if left.item.get_identifier().is_some() && right.item.get_identifier().is_some() =>
+            {
+                Err(format!("`{}-{}` is not a name; did you mean `{}_{}`?",
+                    left.item.get_identifier().unwrap(), right.item.get_identifier().unwrap(),
+                    left.item.get_identifier().unwrap(), right.item.get_identifier().unwrap()))
+            }
+            _ => Err(NOT_CONST.to_string()),
+        }
+    }
+
+    /// A bare name in a constant: a fieldless variant of exactly one union.
+    fn eval_const_name(&self, name: &str) -> Result<ConstValue, String> {
+        let owners = self.variant_owners.get(name).cloned().unwrap_or_default();
+        match owners.as_slice() {
+            [union] => {
+                let def = self.union_defs.get(union).expect("variant_owners only names registered unions");
+                match def.variants.iter().find(|(n, _)| n == name) {
+                    Some((_, fields)) if fields.is_empty() => Ok(ConstValue::Variant { union: union.clone(), variant: name.to_string() }),
+                    _ => Err(format!("variant '{}' has fields, so it is not a constant", name)),
+                }
+            }
+            [] => Err(format!("'{}' is not a constant", name)),
+            _ => Err(format!("'{}' is a variant of more than one union ({}), so it is ambiguous here", name, owners.join(", "))),
+        }
+    }
+
+    /// The spans `#deny(implicit_copy)` has covered since the last call.
     pub fn take_deny_copy_spans(&mut self) -> Vec<Span> {
         std::mem::take(&mut self.deny_copy_spans)
     }
@@ -4459,14 +4717,34 @@ impl TypeChecker {
     /// declared `Bool` field (`#json(skip)` ≡ `skip=true`), and — only
     /// when the annotation has exactly one field — a single positional
     /// value (`#rename("x")` ≡ `name="x"`).
-    fn validate_annotation_use(&mut self, ann: &AnnotationUse, span: Span) -> Result<(), Spanned<TypeError>> {
+    fn validate_annotation_use(&mut self, ann: &AnnotationUse, span: Span) -> Result<AnnotationValue, Spanned<TypeError>> {
         let field_defs = self.annotation_defs.get(&ann.name).cloned().ok_or_else(|| Spanned::from(TypeError {
             msg: format!("unknown annotation '#{}' — no `annotation {}(...)` is declared", ann.name, ann.name)
         }, span))?;
         let defaults = self.annotation_defaults.get(&ann.name).cloned().unwrap_or_default();
 
         let mut provided: Vec<(String, ConstValue)> = Vec::with_capacity(ann.args.len());
-        for arg in &ann.args {
+        // List sugar: an annotation whose one field is a list takes its
+        // elements positionally — `#deny(implicit_copy)` ≡
+        // `#deny(lints = [implicit_copy])`. A single list literal is still
+        // the list itself.
+        let list_field = match field_defs.as_slice() {
+            [(fname, fty)] if self.lookup(fty).as_list_elem().is_some() => Some(fname.clone()),
+            _ => None,
+        };
+        let all_positional = ann.args.iter().all(|a| !matches!(a.item, Expression::Assign(_)));
+        let one_list_literal = matches!(ann.args.as_slice(), [a] if matches!(a.item, Expression::Tuple(_)));
+        let list_sugar = list_field.is_some() && all_positional && !one_list_literal && !ann.args.is_empty();
+        if let (Some(fname), true) = (&list_field, list_sugar) {
+            let mut items = Vec::with_capacity(ann.args.len());
+            for arg in &ann.args {
+                items.push(self.eval_const(&arg.item).map_err(|msg| Spanned::from(TypeError {
+                    msg: format!("annotation '{}': {}", ann.name, msg)
+                }, arg.span))?);
+            }
+            provided.push((fname.clone(), ConstValue::List(items)));
+        }
+        for arg in ann.args.iter().filter(|_| !list_sugar) {
             match &arg.item {
                 Expression::Assign(a) => {
                     let Some(fname) = a.target.item.get_identifier() else {
@@ -4474,7 +4752,7 @@ impl TypeChecker {
                             msg: "annotation field name must be a plain identifier".to_string()
                         }, arg.span));
                     };
-                    let cv = eval_const_expr(&a.value.item).map_err(|msg| Spanned::from(TypeError {
+                    let cv = self.eval_const(&a.value.item).map_err(|msg| Spanned::from(TypeError {
                         msg: format!("annotation field '{}': {}", fname, msg)
                     }, a.value.span))?;
                     provided.push((fname.to_string(), cv));
@@ -4487,7 +4765,7 @@ impl TypeChecker {
                 }
                 _ if ann.args.len() == 1 && field_defs.len() == 1 => {
                     // Single positional value sugar: `#rename("x")`.
-                    let cv = eval_const_expr(&arg.item).map_err(|msg| Spanned::from(TypeError {
+                    let cv = self.eval_const(&arg.item).map_err(|msg| Spanned::from(TypeError {
                         msg: format!("annotation '{}': {}", ann.name, msg)
                     }, arg.span))?;
                     provided.push((field_defs[0].0.clone(), cv));
@@ -4512,6 +4790,7 @@ impl TypeChecker {
             }
         }
 
+        let mut fields = Vec::with_capacity(field_defs.len());
         for (fname, fty) in &field_defs {
             let value = provided.iter().find(|(n, _)| n == fname).map(|(_, v)| v.clone())
                 .or_else(|| defaults.get(fname).cloned());
@@ -4523,8 +4802,9 @@ impl TypeChecker {
             self.widen_const_checked(&value, fty, span).map_err(|e| Spanned::from(TypeError {
                 msg: format!("annotation '#{}' field '{}': {}", ann.name, fname, e.item.msg)
             }, span))?;
+            fields.push((fname.clone(), value));
         }
-        Ok(())
+        Ok(AnnotationValue { name: ann.name.clone(), fields })
     }
 
     /// DFS over the struct field-type graph, following only direct
@@ -4635,7 +4915,7 @@ impl TypeChecker {
                 // type-checked against `fty` when it was registered — see
                 // `register_field_extras`) rather than erroring.
                 None => match self.struct_field_defaults.get(kind_name).and_then(|m| m.get(fname)).cloned() {
-                    Some(default) => Box::new(self.lower_widen(Self::const_value_to_typed(&default, span), fty)?),
+                    Some(default) => { let t = self.const_value_to_typed(&default, span); Box::new(self.lower_widen(t, fty)?) },
                     None => return Err(Spanned::from(TypeError {
                         msg: format!("Missing field '{}' in construction of {}", fname, kind_name)
                     }, span)),
@@ -5515,12 +5795,7 @@ impl TypeChecker {
         let span = expr.span;
         match expr.item {
             Expression::Block(mut stmts) => {
-                self.hoist_annotation_decls(&stmts)?;
-                self.strip_and_validate_annotations(&mut stmts)?;
-                self.hoist_trait_names(&stmts)?;
-                self.hoist_data_decls(&stmts)?;
-                self.hoist_trait_members(&stmts)?;
-                self.expand_impls(&mut stmts)?;
+                self.hoist_declarations(&mut stmts)?;
                 let mut lowered = Vec::with_capacity(stmts.len());
                 let mut ty = Type::None;
                 for s in stmts {
@@ -7786,11 +8061,11 @@ impl TypeChecker {
             Expression::DataDecl(_) => Ok(Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::IntLit(0) }, span)),
             // Handled entirely by `hoist_annotation_decls` — never reaches codegen.
             Expression::AnnotationDecl(_) => Ok(Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::IntLit(0) }, span)),
-            // Always stripped by `strip_and_validate_annotations` (run in
+            // Always stripped by `collect_annotations` (run in
             // `check_and_lower_entry`/`lower_block`, before any statement
             // reaches this match) — never actually seen here.
             Expression::Decorated(_) => unreachable!(
-                "Expression::Decorated is stripped by TypeChecker::strip_and_validate_annotations before any statement is lowered"
+                "Expression::Decorated is stripped by TypeChecker::collect_annotations before any statement is lowered"
             ),
             // Likewise handled entirely by `hoist_trait_names`/
             // `hoist_trait_members`. A trait declaration is a fact about the
@@ -9005,7 +9280,7 @@ impl TypeChecker {
         // system for a monomorphic binding to express that).
         // `copy(x)` — an explicit deep copy (`plans/NOGC.md` §1.4 item 5), the
         // way to say a copy is deliberate: codegen does not log it as an
-        // `implicit-copy`, so `#deny(implicit-copy)` accepts it.
+        // `implicit-copy`, so `#deny(implicit_copy)` accepts it.
         let is_copy = matches!(
             &c.callable.item,
             Expression::Literal(LiteralExpr { token: Token::Identifier(name) }) if name == "copy"
@@ -10499,12 +10774,7 @@ impl TypeChecker {
     // top-level program/REPL entry goes through
     // `check_and_lower_entry` instead, which does not scope.
     fn lower_block(&mut self, mut stmts: Vec<Spanned<Expression>>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        self.hoist_annotation_decls(&stmts)?;
-        self.strip_and_validate_annotations(&mut stmts)?;
-        self.hoist_trait_names(&stmts)?;
-        self.hoist_data_decls(&stmts)?;
-        self.hoist_trait_members(&stmts)?;
-        self.expand_impls(&mut stmts)?;
+        self.hoist_declarations(&mut stmts)?;
         let lowered = self.in_scope(|t| -> Result<Vec<Spanned<TypedExpr>>, Spanned<TypeError>> {
             let mut lowered = Vec::with_capacity(stmts.len());
             for s in stmts {
@@ -11863,13 +12133,29 @@ impl TypeChecker {
     /// the value in a wider slot (an annotation/struct field typed `T?`, a
     /// union member) route it through `lower_widen` afterward, exactly like
     /// an ordinary construction argument.
-    fn const_value_to_typed(v: &ConstValue, span: Span) -> Spanned<TypedExpr> {
+    fn const_value_to_typed(&mut self, v: &ConstValue, span: Span) -> Spanned<TypedExpr> {
         let (ty, kind) = match v {
             ConstValue::Int(n) => (Type::Int, TypedExprKind::IntLit(*n)),
             ConstValue::Float(f) => (Type::Float, TypedExprKind::FloatLit(*f)),
             ConstValue::Bool(b) => (Type::Bool, TypedExprKind::BoolLit(*b)),
             ConstValue::Str(s) => (Type::Str, TypedExprKind::StrLit(s.clone())),
             ConstValue::None => (Type::None, TypedExprKind::NoneLit),
+            ConstValue::List(items) => {
+                let elems: Vec<Spanned<TypedExpr>> = items.iter().map(|it| self.const_value_to_typed(it, span)).collect();
+                // Elements of a constant list share one type or the list
+                // is rejected where it's checked against its declared type;
+                // an empty one takes its element type from there.
+                let elem_ty = match elems.first() {
+                    Some(first) => first.item.ty.clone(),
+                    None => self.fresh_var(),
+                };
+                (Type::list(elem_ty), TypedExprKind::List(elems))
+            }
+            ConstValue::Variant { union, variant } => {
+                let def = self.union_defs.get(union).expect("a constant variant names a registered union");
+                let tag = def.variant_index(variant).expect("a constant variant names a registered variant") as u32;
+                (def.ty.clone(), TypedExprKind::VariantInit { enum_name: union.clone(), variant: variant.clone(), tag, fields: Vec::new() })
+            }
         };
         Spanned::from(TypedExpr { id: 0, ty, kind }, span)
     }
@@ -11887,7 +12173,7 @@ impl TypeChecker {
     /// `lower_widen` directly, or a mismatched literal (`#json(name=5)`
     /// against a `Str` field) would validate silently.
     fn widen_const_checked(&mut self, v: &ConstValue, target: &Type, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let base = Self::const_value_to_typed(v, span);
+        let base = self.const_value_to_typed(v, span);
         let resolved_value_ty = self.lookup(&base.item.ty);
         let resolved_target_ty = self.lookup(target);
         // `unify`/`unify_with_one_union_member` are used here as

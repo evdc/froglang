@@ -149,7 +149,7 @@ data Person(name: Str, age: Int = zero())
 print("unreachable")
 "#);
     assert_ne!(out.status, Some(0));
-    assert!(out.stdout.contains("literal constant"), "stdout: {}", out.stdout);
+    assert!(out.stdout.contains("must be a constant"), "stdout: {}", out.stdout);
 }
 
 #[test]

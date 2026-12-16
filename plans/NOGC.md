@@ -2,7 +2,7 @@
 
 Status: **steps 0-6 implemented** (updated 2026-12-14, branch `nogc`). The GC is deleted and
 ownership is the only memory model (step 3); `with Arena` (4), `Pool<T>`/`Id<T>` (5), `Abort` and
-`?`, the `implicit-copy` report, `#deny(implicit-copy)` and `copy()` (6) all ship. Step 7 (the `with`
+`?`, the `implicit-copy` report, `#deny(implicit_copy)` and `copy()` (6) all ship. Step 7 (the `with`
 protocol, handles, cleanup stack and resource table) is next; see §6 for each step's as-built notes
 and what each left open. Begun 2026-11-05 as a brainstorm; §§1-5 are the design as proposed, kept
 for the reasoning, and §6 says where the build diverged. It touches `MUTABILITY.md` (stage 7 COW is retired), `RUNTIME.md` Part 2
@@ -162,7 +162,7 @@ range. Otherwise it is a copy. Liveness already computes everything this needs.
    copies stay implicit, and a lint reports them.** Each residual deep copy of a heap value is a
    lint diagnostic (`implicit-copy`), off by default in the REPL. `frog check --copies` lists
    them all. The lint can be raised to an error per function or per module with an annotation
-   (`#deny(implicit-copy)`). No explicit `copy()` is required. A `copy(x)` builtin exists only to
+   (`#deny(implicit_copy)`). No explicit `copy()` is required. A `copy(x)` builtin exists only to
    silence the lint at a site where the copy is intended.
 
 ### 1.5 What it costs, honestly
@@ -1162,9 +1162,11 @@ That is the dynamic ownership bookkeeping this design exists to avoid. Panics ar
      `build` and `check --copies` now share `lower_for_object` in `main.rs`.
    - **`#deny(implicit-copy)` and `copy(x)` (2026-11-12).** `#deny(implicit-copy)` on a statement
      (a `func` declaration, or any other decorated statement) makes every `CopySite` whose keeper
-     expression lies inside that statement's span an error, with the report's file:line:col and type. It is
-     built in (no `annotation deny` declaration; `#deny(...)` takes dashed lint names, parsed by
-     `Grammar::lint_names`, and `implicit-copy` is the only one). Typeck records the spans
+     expression lies inside that statement's span an error, with the report's file:line:col and type.
+     *Since 2026-12-16 (COMPTIME.md §5) it is no longer built in:* the compiler prelude declares
+     `annotation deny(lints: List<Lint>)` with `data Lint is implicit_copy`, so it is spelled
+     `#deny(implicit_copy)`, validated like any annotation, and read back from the annotation table
+     (`validate_pending_annotations`). Typeck records the spans
      (`take_deny_copy_spans`); codegen matches them in `own_vals` (`set_deny_copy_spans` /
      `take_denied_copies`, thread-local like the copy log, so it is on in every pipeline): `check --copies`
      and `build` exit 1, and `FrogState::eval` rejects the entry. A denied JIT entry has already defined

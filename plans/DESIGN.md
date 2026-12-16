@@ -265,7 +265,7 @@ func do_stuff(urls: list[str], path: str): str can fs.Write, http.Request, Suspe
 or
 ```
 func do_stuff(urls: list[str], path: str): str {
-    with Scope(errors=#collect) {
+    with Scope(all) {
         results = for url in urls {
             spawn http.Get(url)
         }
@@ -278,7 +278,7 @@ func do_stuff(urls: list[str], path: str): str {
 or even
 ```
 func do_stuff(urls: list[str], path: str): str = {
-    let results = with Scope(errors=#collect) {
+    let results = with Scope(all) {
         for url in urls {
             spawn http.Get(url)
         }

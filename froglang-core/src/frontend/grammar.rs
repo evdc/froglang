@@ -1,4 +1,4 @@
-use crate::frontend::{expression::{AnnotationDeclExpr, AnnotationUse, DataDeclExpr, Expression, FieldDecl, ImportExpr, LiteralExpr, ImportKind, ImplDeclExpr, MatchArm, MatchExpr, Mutability, Parameter, Pattern, TraitDeclExpr, TraitMemberDecl, TypeParam, VariantDecl}, parser::{ParseError, ParseResult, Parser, Precedence}, tokens::{Span, Spanned, StrPart, Token}, type_expr::TypeExpr};
+use crate::frontend::{expression::{AnnotationDeclExpr, AnnotationUse, DataDeclExpr, Expression, FieldDecl, ImportExpr, ImportKind, ImplDeclExpr, MatchArm, MatchExpr, Mutability, Parameter, Pattern, TraitDeclExpr, TraitMemberDecl, TypeParam, VariantDecl}, parser::{ParseError, ParseResult, Parser, Precedence}, tokens::{Span, Spanned, StrPart, Token}, type_expr::TypeExpr};
 
 /// Result of parsing a type annotation. Parallel to `ParseResult`, but over
 /// the type grammar (`crate::frontend::type_expr`) rather than `Expression`.
@@ -302,7 +302,7 @@ impl Grammar {
         // A lone statement is normally handed back unwrapped — `{ e }` and
         // `e` mean the same thing. A *decorated* one can't be: its
         // `Decorated` wrapper is only ever stripped by
-        // `TypeChecker::strip_and_validate_annotations`, which runs over a
+        // `TypeChecker::collect_annotations`, which runs over a
         // block's statement list, so unwrapping here would let it escape
         // into expression position, where nothing knows what to do with it.
         //
@@ -407,6 +407,10 @@ impl Grammar {
         // call. Only the declaration side was missing it.
         parser.skip_newlines();
         while !parser.check(&Token::RightParen) && !parser.check(&Token::EOF) {
+            // `#a x: Int` — leading parameter annotations
+            // (`plans/COMPTIME.md` §5). Newlines are insignificant inside
+            // the parens, so one per line reads the same.
+            let mut annotations = Self::leading_annotations(parser)?;
             // `mut name: T` — see `MUTABILITY.md`. `mut` binds the
             // parameter, not the type, matching a `mut`
             // declaration one level up.
@@ -427,7 +431,8 @@ impl Grammar {
             } else {
                 None
             };
-            params.push(Parameter { name: param_name, ty, mutable });
+            annotations.extend(Self::trailing_annotations(parser)?);
+            params.push(Parameter { name: param_name, ty, mutable, annotations });
             parser.skip_newlines();
             if parser.check(&Token::Comma) {
                 parser.advance()?;
@@ -572,7 +577,7 @@ impl Grammar {
                 return Err(left.to(ParseError::Other(msg)))
             }
         };
-        let params = params.iter().map(|name| Parameter { name: name.to_string(), ty: None, mutable: false }).collect();
+        let params = params.iter().map(|name| Parameter { name: name.to_string(), ty: None, mutable: false, annotations: Vec::new() }).collect();
         // `->` is a *required* delimiter: an expression must follow it, so a
         // newline here can never mean "the statement ended" and is always a
         // continuation. Same rule as `=`, `then`, `else` and `is`, which
@@ -1155,11 +1160,7 @@ impl Grammar {
         // `Newline`) begins whatever the annotation attaches to.
         let args = if parser.check(&Token::LeftParen) && !parser.current_starts_joined_line() {
             parser.advance()?;
-            let args = if name == "deny" {
-                Self::lint_names(parser)?
-            } else {
-                parser.expression_list(&Token::Comma, &Token::RightParen)
-            };
+            let args = parser.expression_list(&Token::Comma, &Token::RightParen);
             let closing = parser.consume(Token::RightParen)?;
             end = closing.span;
             args
@@ -1167,30 +1168,6 @@ impl Grammar {
             Vec::new()
         };
         Ok(Spanned::from(AnnotationUse { name, args }, hash.span.merge(end)))
-    }
-
-    /// The arguments of `#deny(...)`: comma-separated lint names, which are
-    /// dashed (`implicit-copy`) and so not expressions. Each comes back as a
-    /// single identifier literal holding the dashed name.
-    fn lint_names(parser: &mut Parser) -> Result<Vec<Spanned<Expression>>, Spanned<ParseError>> {
-        let mut out = Vec::new();
-        parser.skip_newlines();
-        while !parser.check(&Token::RightParen) && !parser.check(&Token::EOF) {
-            let first = parser.identifier()?;
-            let mut name = match &first.item { Token::Identifier(s) => s.clone(), _ => unreachable!() };
-            let mut span = first.span;
-            while parser.check(&Token::Minus) {
-                parser.advance()?;
-                let part = parser.identifier()?;
-                name.push('-');
-                match &part.item { Token::Identifier(s) => name.push_str(s), _ => unreachable!() };
-                span = span.merge(part.span);
-            }
-            out.push(Spanned::from(Expression::Literal(LiteralExpr { token: Token::Identifier(name) }), span));
-            parser.skip_newlines();
-            if parser.check(&Token::Comma) { parser.advance()?; parser.skip_newlines(); } else { break; }
-        }
-        Ok(out)
     }
 
     /// A run of `#ann` annotations, each on its own line, forward-attaching
@@ -1290,6 +1267,14 @@ impl Grammar {
             parser.advance()?;
             parser.skip_newlines();
             loop {
+                // `#a Circle(...)` — a whole-variant annotation
+                // (`plans/COMPTIME.md` §5), leading only: after a variant
+                // a `#` would read as the start of the next statement.
+                let mut variant_annotations = Vec::new();
+                while parser.check(&Token::Hash) {
+                    variant_annotations.push(Self::annotation_use(parser)?.item);
+                    parser.skip_newlines();
+                }
                 let variant_name_tok = parser.identifier()?;
                 let variant_name = match &variant_name_tok.item {
                     Token::Identifier(s) => s.clone(),
@@ -1303,7 +1288,7 @@ impl Grammar {
                 } else {
                     Vec::new()
                 };
-                variants.push(VariantDecl { name: variant_name, fields: variant_fields });
+                variants.push(VariantDecl { name: variant_name, fields: variant_fields, annotations: variant_annotations });
 
                 if parser.peek_past_newlines_is(&Token::Pipe) {
                     parser.advance()?;

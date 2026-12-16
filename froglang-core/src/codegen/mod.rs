@@ -215,13 +215,13 @@ thread_local! {
 }
 
 thread_local! {
-    /// Spans under `#deny(implicit-copy)` for the compile in progress, and the
+    /// Spans under `#deny(implicit_copy)` for the compile in progress, and the
     /// implicit copies found inside them. A copy site is denied when the
     /// expression that kept the value lies within one of the spans.
     static DENY_COPY: std::cell::RefCell<(Vec<Span>, Vec<CopySite>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
-/// Set the `#deny(implicit-copy)` spans (`TypeChecker::take_deny_copy_spans`)
+/// Set the `#deny(implicit_copy)` spans (`TypeChecker::take_deny_copy_spans`)
 /// the next compile on this thread checks, and clear earlier findings.
 pub fn set_deny_copy_spans(spans: Vec<Span>) {
     DENY_COPY.with(|d| *d.borrow_mut() = (spans, Vec::new()));

@@ -66,6 +66,10 @@ pub struct Parameter {
     /// `MUTABILITY.md`. Never set by lambda parameter syntax, which has
     /// no room for a `mut` marker.
     pub mutable: bool,
+    /// `func f(#a x: Int)` / `func f(x: Int #a)` — `plans/COMPTIME.md` §5's
+    /// parameter placement. Validated and recorded in the annotation table
+    /// by `TypeChecker::record_param_annotations`.
+    pub annotations: Vec<AnnotationUse>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -195,7 +199,7 @@ pub struct AnnotationDeclExpr {
 /// One or more `#name(...)` annotations attached to `target` — the
 /// backward/forward attachment `plans/DATA.md` Stage 6 specifies, applied
 /// to any top-level (or block-level) statement. Stripped entirely by
-/// `TypeChecker::strip_and_validate_annotations` before hoisting/lowering
+/// `TypeChecker::collect_annotations` before hoisting/lowering
 /// ever sees `target`; never reaches `check_and_lower` in practice, but the
 /// match there must still be exhaustive.
 #[derive(Debug, Clone, PartialEq)]
@@ -211,6 +215,8 @@ pub struct DecoratedExpr {
 pub struct VariantDecl {
     pub name:   String,
     pub fields: Vec<FieldDecl>,
+    /// `#a Circle(...)` — a whole-variant annotation (`plans/COMPTIME.md` §5).
+    pub annotations: Vec<AnnotationUse>,
 }
 
 /// `data Name(field: Type, ...)` for a struct, or
@@ -428,7 +434,7 @@ pub enum Expression {
     /// anything else is checked, and lowers to nothing, same as `DataDecl`.
     AnnotationDecl(AnnotationDeclExpr),
     /// One or more `#name(...)` attached to `target`. Always stripped by
-    /// `TypeChecker::strip_and_validate_annotations` before lowering
+    /// `TypeChecker::collect_annotations` before lowering
     /// begins — see `DecoratedExpr`.
     Decorated(DecoratedExpr),
     /// `trait Name { ... }` — `TRAITS.md` Stage 5. Hoisted and registered by
@@ -566,7 +572,7 @@ impl Expression {
     /// `Parser::statement`'s trailing ones can both apply to the same
     /// statement (as can `Grammar::block_expr`'s two, the same pair inside
     /// `{ }`), and a flat `annotations` list is what
-    /// `TypeChecker::strip_and_validate_annotations` expects. `anns` is
+    /// `TypeChecker::collect_annotations` expects. `anns` is
     /// prepended, since `block` calls this with whatever `statement`
     /// already collected as trailing.
     pub fn decorate(anns: Vec<AnnotationUse>, target: Spanned<Expression>) -> Spanned<Expression> {

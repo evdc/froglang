@@ -6,7 +6,7 @@ unique ownership with inferred borrow/consume conventions and statically placed 
 a leak oracle (`FROG_LEAK_CHECK=1`, which replaced `FROG_GC_STRESS`). On top of that, `with Arena`,
 `Pool<T>`/`Id<T>`, the `Abort` trait and `?`, full `Linear` checking (containment, `match`
 consumption, moving out of containers via `pop`/`remove`/`replace`), `frog check --copies`,
-`#deny(implicit-copy)` and `copy()` all ship. Everything dated before 2026-11 below predates this:
+`#deny(implicit_copy)` and `copy()` all ship. Everything dated before 2026-11 below predates this:
 mentions of GC stress, stack maps and copy-on-write are history.
 
 **Fixed 2026-12-14: the build was broken on x86_64 Linux** (it was only ever exercised on

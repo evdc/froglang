@@ -296,7 +296,7 @@ impl std::fmt::Display for Token {
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 pub struct Position {
     pub line: u32,
     pub col: u32
@@ -308,7 +308,7 @@ impl Display for Position {
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 pub struct Span {
     pub start: Position,
     pub end: Position

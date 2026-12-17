@@ -718,3 +718,190 @@ fn constant_equality_follows_runtime_typing() {
     st.eval("const C = 1 == 1\nconst D = \"a\" != \"b\"\nconst E = none == none\n1").unwrap();
     st.eval("data Q(b: Int)\nfunc g<T>(x: T): Int = {\n  const if T == Int then 1 else 2\n}\ng(1)").unwrap();
 }
+
+// ── stage 4: `functions(module, #a)`, descriptor calls, descriptor type
+// arguments, `construct<T>` ─────────────────────────────────────────────────
+
+fn in_dir(name: &str, files: &[(&str, &str)]) -> String {
+    let dir = std::env::temp_dir().join(format!("frog_comptime_{}_{}", name, std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (f, src) in files { std::fs::write(dir.join(f), src).unwrap(); }
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_froglang-core"))
+        .args(["run", dir.join("main.frog").to_str().unwrap()]).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+const TOOLS: &str = r#"
+annotation tool(description: Str)
+annotation describe(text: Str)
+
+data AddArgs(a: Int #describe("left operand"), b: Int)
+data EchoArgs(text: Str)
+
+#tool("Add two numbers")
+func add(args: AddArgs): Int = args.a + args.b
+
+func helper(x: Int): Int = x
+
+#tool("Echo text")
+func echo(args: EchoArgs): Str = args.text
+
+func own_tools(): List<Str> = {
+    mut out: List<Str> = []
+    const for g in functions(#tool) do out.push(g.name)
+    out
+}
+"#;
+
+#[test]
+fn functions_lists_a_modules_annotated_functions_in_order() {
+    let main = r#"
+import "./tools.frog" as tools
+func names(): List<Str> = {
+    mut out: List<Str> = []
+    const for g in tools.functions(#tools.tool) do out.push("${g.name}: ${g.annotation(#tools.tool).description}")
+    out
+}
+print(names())
+print(tools.own_tools())
+"#;
+    assert_eq!(in_dir("fns", &[("tools.frog", TOOLS), ("main.frog", main)]),
+        "[\"add: Add two numbers\", \"echo: Echo text\"]\n[\"add\", \"echo\"]\n");
+}
+
+#[test]
+fn functions_takes_the_module_as_an_argument_too() {
+    let main = r#"
+import "./tools.frog" as tools
+const for g in functions(tools, #tools.tool) do print(g.name)
+"#;
+    assert_eq!(in_dir("fns_arg", &[("tools.frog", TOOLS), ("main.frog", main)]), "add\necho\n");
+}
+
+#[test]
+fn a_function_descriptor_is_called_directly() {
+    let main = r#"
+import "./tools.frog" as tools
+func dispatch(name: Str, a: Int, b: Int): Str = {
+    mut res = "unknown tool ${name}"
+    const for g in tools.functions(#tools.tool) do {
+        const if g.name == "add" then { if name == g.name then res = "${g(tools.AddArgs(a = a, b = b))}" }
+    }
+    res
+}
+print(dispatch("add", 2, 40))
+print(dispatch("nope", 1, 1))
+"#;
+    assert_eq!(in_dir("dispatch", &[("tools.frog", TOOLS), ("main.frog", main)]), "42\nunknown tool nope\n");
+}
+
+#[test]
+fn function_descriptors_expose_params_and_return_type() {
+    assert_eq!(out(r#"
+annotation tool
+annotation doc(text: Str)
+data Args(x: Int)
+#tool
+func f(#doc("the args") args: Args, n: Int): Str = "${args.x + n}"
+const for g in functions(#tool) do {
+    print(g.params.len)
+    const for p in g.params do print(p.name)
+    print(g.params[0].annotation(#doc).text)
+    print(g.params[1].has(#doc))
+    let r: g.returns = g(Args(x = 1), 2)
+    print(r)
+    print(fields(g.params[0].type).len)
+}
+"#), "2\nargs\nn\nthe args\nfalse\n3\n1\n");
+}
+
+#[test]
+fn an_indexed_descriptor_path_works_in_type_positions() {
+    assert_eq!(out(r#"
+annotation tool
+data Args(x: Int, y: Str)
+#tool
+func f(args: Args): Int = args.x
+func count<T>(): Int = fields(T).len
+const for g in functions(#tool) do print(count<g.params[0].type>())
+"#), "2\n");
+}
+
+#[test]
+fn a_descriptor_is_a_type_level_argument_to_a_template() {
+    assert_eq!(out(&with_person(r#"
+func column_name<f>(): Str = const if f.has(#column) then f.annotation(#column).name else f.name
+func columns<T>(): List<Str> = {
+    mut out: List<Str> = []
+    const for f in fields(T) do out.push(column_name<f>())
+    out
+}
+print(columns<Person>())
+"#)), "[\"id\", \"first_name\", \"age\"]\n");
+}
+
+#[test]
+fn a_descriptor_argument_to_an_ordinary_generic_is_an_error() {
+    let e = err("data P(a: Int)\nfunc id<T>(x: T): T = x\nconst for f in fields(P) do print(id<f>(1))");
+    assert!(e.contains("is a compile-time value, not a type"), "{e}");
+}
+
+#[test]
+fn a_listed_function_declared_later_is_an_error() {
+    let e = err("annotation tool\n#tool\nfunc a(x: Int): Int = x\nconst for g in functions(#tool) do print(g(1))\n#tool\nfunc b(x: Int): Int = x");
+    assert!(e.contains("'b' carries #tool but is declared after this point"), "{e}");
+}
+
+#[test]
+fn functions_needs_a_declared_annotation() {
+    let e = err("const for g in functions(#nope) do print(1)");
+    assert!(e.contains("unknown annotation '#nope'"), "{e}");
+}
+
+#[test]
+fn a_constant_list_index_out_of_range_is_an_error() {
+    let e = err("annotation tool\n#tool\nfunc a(x: Int): Int = x\nconst for g in functions(#tool) do print(g.params[3].name)");
+    assert!(e.contains("index 3 is out of range"), "{e}");
+}
+
+#[test]
+fn construct_builds_a_value_one_field_at_a_time() {
+    assert_eq!(out(r#"
+data Row(vals: Dict<Str, Int>)
+error Missing(col: Str)
+func col(r: Row, k: Str): Int | Missing = if k in r.vals then r.vals[k] else Missing(col = k)
+data P(a: Int, b: Int)
+data Shape is Circle(r: Int) | Sq(side: Int)
+data Box<T>(item: T)
+func load<T>(r: Row): T | Missing = construct<T>(f -> col(r, f.name)?)
+print(load<P>(Row(vals = ["a": 1, "b": 2])))
+print(load<P>(Row(vals = ["a": 1])))
+print(construct<Shape.Circle>(f -> 5))
+print(construct<Box<Int>>(f -> 7))
+"#), "P(a=1, b=2)\nMissing(col=\"b\")\nShape.Circle(r=5)\nBox(item=7)\n");
+}
+
+#[test]
+fn construct_reads_annotations_through_the_field_descriptor() {
+    assert_eq!(out(&with_person(r#"
+func defaults<T>(): T = construct<T>(f -> const if f.type is Int then 0 else const if f.has(#column) then f.annotation(#column).name else "?")
+print(defaults<Person>())
+"#)), "Person(id=0, first=\"first_name\", age=0)\n");
+}
+
+#[test]
+fn construct_errors_name_the_field() {
+    let e = err("data P(a: Int, b: Str)\nprint(construct<P>(f -> 1))");
+    assert!(e.contains("in `construct<P>`, expansion for field `b`: Field 'b' of P expects Str, got Int"), "{e}");
+    let e = err("data P(a: Int)\nprint(construct<P>(1))");
+    assert!(e.contains("construct takes one type and a one-parameter lambda"), "{e}");
+}
+
+#[test]
+fn functions_in_the_repl_sees_earlier_entries() {
+    let mut st = state("annotation tool\n#tool\nfunc a(x: Int): Int = x + 1\n1");
+    st.eval("#tool\nfunc b(x: Int): Int = x * 2\n1").unwrap();
+    let (v, _) = st.eval("func run_all(n: Int): Int = {\n  mut t = 0\n  const for g in functions(#tool) do { t = t + g(n) }\n  t\n}\nrun_all(10)").unwrap();
+    assert_eq!(v.display_str(), "31");
+}

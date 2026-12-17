@@ -903,14 +903,33 @@ impl Grammar {
         // type checking) and, later, `Shape.Circle`. Resolution treats the
         // whole dotted string as the name.
         let mut name_span = name_tok.span;
-        while parser.check(&Token::Dot) {
-            parser.advance()?;
-            let part = parser.identifier()?;
-            match &part.item {
-                Token::Identifier(s) => { name.push('.'); name.push_str(s); }
-                _ => unreachable!("Parser::identifier only returns Token::Identifier"),
+        loop {
+            if parser.check(&Token::Dot) {
+                parser.advance()?;
+                let part = parser.identifier()?;
+                match &part.item {
+                    Token::Identifier(s) => { name.push('.'); name.push_str(s); }
+                    _ => unreachable!("Parser::identifier only returns Token::Identifier"),
+                }
+                name_span = name_span.merge(part.span);
+            } else if parser.check(&Token::LeftBracket) && name.contains('.')
+                && parser.current_token.span.start == name_span.end
+            {
+                // A compile-time descriptor path in a type position
+                // (`plans/COMPTIME.md` §7): `g.params[0].type`. Only a
+                // dotted name, with `[` touching it, so nothing that parsed
+                // before changes meaning.
+                parser.advance()?;
+                let idx = parser.advance()?;
+                let Token::Int(n) = idx.item else {
+                    return Err(Spanned::from(ParseError::Other("expected an integer index in a type path, e.g. g.params[0].type".to_string()), idx.span));
+                };
+                let close = parser.consume(Token::RightBracket)?;
+                name.push_str(&format!("[{}]", n));
+                name_span = name_span.merge(close.span);
+            } else {
+                break;
             }
-            name_span = name_span.merge(part.span);
         }
         if parser.check(&Token::Lt) {
             parser.advance()?;

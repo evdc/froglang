@@ -1,6 +1,6 @@
 # Compile-time code: `const`, reflection, and annotation consumers
 
-Status: **§9 stages 1–3 implemented (2026-12-16); stages 4–6 open.** See §10 for what was built
+Status: **§9 stages 1–3 implemented (2026-12-16), stage 4 (2026-12-17); stages 5–6 open.** See §10–§11 for what was built
 and where it differs from the design below. Written 2026-12-15. Supersedes `plans/DATA.md`
 §Reflection (whose stated blocker, TRAITS.md stages 2–3, has shipped) and completes DATA.md
 stage 6, whose annotations are validated and then discarded. Uses the syntax in `plans/SYNTAX.md`
@@ -438,7 +438,39 @@ There are no function calls.
   (`show<f.type>(x.[f])`).
 - Errors name the expansion and point at the line inside the loop: *"in `total<P>`, expansion
   for field `s`: ..."*.
-- **Not done (stage 4+):** `construct<T>(...)`, descriptor-valued type arguments
-  (`column_name<f>()`), `functions(module, #ann)` and descriptor calls, the code-size report
-  (§8 Q4), and the `benches/` measurement (§6), which belongs with porting `json`.
+- **Not done in stage 3:** `construct<T>(...)`, descriptor-valued type arguments
+  (`column_name<f>()`), `functions(module, #ann)` and descriptor calls (all stage 4, below), the
+  code-size report (§8 Q4), and the `benches/` measurement (§6), which belongs with porting `json`.
+
+## 11. Implementation notes (stage 4, 2026-12-17)
+
+Tests: the stage-4 section of `froglang-core/tests/test_comptime.rs`.
+
+- **`functions`.** `functions(#a)` lists the functions of the module it's written in;
+  `functions(m, #a)` and `m.functions(#a)` list those of an import alias `m`. All three give the
+  top-level `func`s carrying `#a`, in declaration order (`TypeChecker::declared_functions`).
+  `frontend::modules` makes this work by rewriting an alias used as a value into its module's
+  declaration prefix (`__mod3__`), which the checker reads as `ConstValue::Module`. Inside a
+  module, it also adds that prefix to a one-argument `functions(#a)`.
+  - A listed function declared *after* the expansion point is an error, not silently skipped:
+    froglang is declare-before-use, and a registry that quietly misses a tool would be worse.
+  - A template sees the functions declared before the template itself (its scope is the
+    declaration's).
+- **Function descriptors** (`ConstValue::Func`): `g.name`, `g.params` (parameter descriptors
+  with `.name`, `.type`, `.has`/`.annotation`), `g.returns`, `g.has(#a)`/`g.annotation(#a)`.
+  `g(args)` is rewritten into a direct call by name, so defunctionalization sees an ordinary
+  call. Constant lists can be indexed (`g.params[0]`).
+- **Descriptor paths in types.** A type position accepts an indexed path rooted at a constant:
+  `schema<g.params[0].type>()`, `let r: g.returns = g(x)`. The type grammar accepts `[N]` only
+  touching a dotted name.
+- **Descriptors as type-level arguments** (§8 Q2): `column_name<f>()` passes the field
+  descriptor `f`. Inside the template instance `f` is a `const` binding instead of a type.
+  Instances are cached per descriptor identity, as for types. Passing a descriptor to an
+  ordinary (non-template) generic is an error.
+- **`construct<T>(f -> value)`** (§8 Q1): `value` is expanded once per field of `T` with `f`
+  bound to the field descriptor, and the results become the constructor's arguments. `T` may be
+  a struct (generic ones too, at concrete arguments) or a union variant (`Shape.Circle`, typed
+  as the union like any variant constructor). It's an expansion, not a closure, so `?` and
+  `return` in `value` act on the enclosing function. That is what `query<T>` in §7 needs:
+  `construct<T>(f -> r.get(column_name<f>())?)`.
 

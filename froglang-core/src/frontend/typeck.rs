@@ -970,6 +970,15 @@ pub enum ConstValue {
     VariantDesc { union: String, variant: String },
     /// `x.annotation(#a)` when present: the recorded value.
     Annotation(AnnotationValue),
+    /// One function, from `functions(module, #a)`: `name` is its binding
+    /// (module-mangled) name, so calling the descriptor is a direct call.
+    Func { name: String },
+    /// One parameter of a function descriptor, from `g.params`.
+    Param { function: String, name: String, ty: Type },
+    /// A module, for `functions(module, #a)`: the `__modN__` prefix its
+    /// declarations carry (empty for the entry file). Produced by
+    /// `frontend::modules` from an import alias (`tools`).
+    Module(String),
 }
 
 impl ConstValue {
@@ -982,7 +991,8 @@ impl ConstValue {
             | ConstValue::None | ConstValue::Variant { .. } => true,
             ConstValue::List(items) => items.iter().all(ConstValue::is_runtime),
             ConstValue::Type(_) | ConstValue::Field { .. } | ConstValue::VariantDesc { .. }
-            | ConstValue::Annotation(_) => false,
+            | ConstValue::Annotation(_) | ConstValue::Func { .. } | ConstValue::Param { .. }
+            | ConstValue::Module(_) => false,
         }
     }
 
@@ -993,6 +1003,8 @@ impl ConstValue {
             ConstValue::Field { name, .. } => format!("field `{}`", name),
             ConstValue::VariantDesc { variant, .. } => format!("variant `{}`", variant),
             ConstValue::Type(t) => format!("type `{}`", t),
+            ConstValue::Func { name } => format!("function `{}`", TypeChecker::declared_name(name)),
+            ConstValue::Param { name, .. } => format!("parameter `{}`", name),
             other => format!("`{}`", other),
         }
     }
@@ -1019,6 +1031,9 @@ impl Display for ConstValue {
             ConstValue::Field { owner, name, .. } => write!(f, "{}.{}", owner, name),
             ConstValue::VariantDesc { union, variant } => write!(f, "{}.{}", union, variant),
             ConstValue::Annotation(a) => write!(f, "#{}", a.name),
+            ConstValue::Func { name } => write!(f, "{}", TypeChecker::declared_name(name)),
+            ConstValue::Param { function, name, .. } => write!(f, "{}.{}", TypeChecker::declared_name(function), name),
+            ConstValue::Module(prefix) => write!(f, "module {}", if prefix.is_empty() { "<main>" } else { prefix.as_str() }),
         }
     }
 }
@@ -1226,6 +1241,10 @@ pub struct TypeChecker {
     /// `plans/COMPTIME.md` §5. Reflection and the compiler's own consumers
     /// (`#deny`) read it; nothing reads an annotation any other way.
     annotation_table: HashMap<AnnotationTarget, Vec<AnnotationValue>>,
+    /// Every top-level `func`, in declaration order, with its parameter
+    /// names: what `functions(module, #a)` lists (`plans/COMPTIME.md` §4).
+    /// A redeclaration (REPL) keeps its first position.
+    declared_functions: Vec<(String, Vec<String>)>,
     /// Uses collected by the current `hoist_declarations` call, not yet
     /// validated. Always empty between calls.
     pending_annotations: Vec<PendingAnnotation>,
@@ -1496,6 +1515,7 @@ pub struct TypeCheckerCheckpoint {
     annotation_defaults: HashMap<String, HashMap<String, ConstValue>>,
     struct_field_defaults: HashMap<String, HashMap<String, ConstValue>>,
     annotation_table: HashMap<AnnotationTarget, Vec<AnnotationValue>>,
+    declared_functions: Vec<(String, Vec<String>)>,
     comptime_templates: HashMap<String, Rc<ComptimeTemplate>>,
     annotated_templates: std::collections::HashSet<String>,
     comptime_instances: HashMap<String, String>,
@@ -1600,7 +1620,7 @@ impl TypeChecker {
     /// `ctx`'s bindings — what `empty`/`new` and the trait bootstrap build
     /// on. The one place the full field list is spelled out.
     fn blank(ctx: HashMap<String, Type>) -> Self {
-        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), pending_annotations: Vec::new(), pending_consts: HashMap::new(), hoisted_consts: Vec::new(), comptime_templates: HashMap::new(), annotated_templates: std::collections::HashSet::new(), skip_annotation_record: false, comptime_instances: HashMap::new(), pending_instances: Vec::new(), declared_binder_vars: HashMap::new(), declared_binder_names: HashMap::new(), notation_mode: NotationMode::Repr }
+        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), declared_functions: Vec::new(), pending_annotations: Vec::new(), pending_consts: HashMap::new(), hoisted_consts: Vec::new(), comptime_templates: HashMap::new(), annotated_templates: std::collections::HashSet::new(), skip_annotation_record: false, comptime_instances: HashMap::new(), pending_instances: Vec::new(), declared_binder_vars: HashMap::new(), declared_binder_names: HashMap::new(), notation_mode: NotationMode::Repr }
     }
 
     pub fn empty() -> Self {
@@ -2365,6 +2385,7 @@ impl TypeChecker {
             annotation_defaults: self.annotation_defaults.clone(),
             struct_field_defaults: self.struct_field_defaults.clone(),
             annotation_table: self.annotation_table.clone(),
+            declared_functions: self.declared_functions.clone(),
             comptime_templates: self.comptime_templates.clone(),
             annotated_templates: self.annotated_templates.clone(),
             comptime_instances: self.comptime_instances.clone(),
@@ -2401,6 +2422,7 @@ impl TypeChecker {
         self.annotation_defaults = cp.annotation_defaults;
         self.struct_field_defaults = cp.struct_field_defaults;
         self.annotation_table = cp.annotation_table;
+        self.declared_functions = cp.declared_functions;
         self.pending_annotations.clear();
         self.pending_consts.clear();
         self.hoisted_consts.clear();
@@ -2504,6 +2526,34 @@ impl TypeChecker {
         None
     }
 
+    /// A type position's dotted name read as a path from a `const`
+    /// binding (`f.type`, `g.params[0].type`, a descriptor `f` itself):
+    /// `None` when its root isn't a constant.
+    fn eval_const_path(&self, name: &str) -> Option<Result<ConstValue, String>> {
+        let root_end = name.find(['.', '[']).unwrap_or(name.len());
+        let mut v = self.ctx.constant(&name[..root_end])?.clone();
+        let mut rest = &name[root_end..];
+        while !rest.is_empty() {
+            let step = if let Some(r) = rest.strip_prefix('.') {
+                let end = r.find(['.', '[']).unwrap_or(r.len());
+                let member = &r[..end];
+                rest = &r[end..];
+                self.const_member(&v, member)
+            } else if let Some(r) = rest.strip_prefix('[') {
+                let Some((idx, r)) = r.split_once(']') else { return Some(Err(format!("malformed path '{}'", name))) };
+                rest = r;
+                match idx.parse::<i64>() {
+                    Ok(i) => Self::const_index(&v, &ConstValue::Int(i)),
+                    Err(_) => Err(format!("malformed index in '{}'", name)),
+                }
+            } else {
+                return Some(Err(format!("malformed path '{}'", name)));
+            };
+            match step { Ok(next) => v = next, Err(e) => return Some(Err(e)) }
+        }
+        Some(Ok(v))
+    }
+
     /// Resolve a bare type *name* — a builtin, a registered struct, or a
     /// registered nominal union — to a `Type`. Shared by `resolve_type_expr`
     /// (a full `TypeExpr::Name`) and by pattern resolution (`is <Name>` on
@@ -2517,16 +2567,8 @@ impl TypeChecker {
         // A compile-time type in a type position (`plans/COMPTIME.md` §4):
         // a `const` holding one, or a descriptor's member (`f.type`,
         // `v.type`).
-        if let Some(v) = self.ctx.constant(name) {
-            return match v { ConstValue::Type(t) => Some(t.clone()), _ => None };
-        }
-        if let Some((root, path)) = name.split_once('.') {
-            if let Some(mut v) = self.ctx.constant(root).cloned() {
-                for member in path.split('.') {
-                    v = self.const_member(&v, member).ok()?;
-                }
-                return match v { ConstValue::Type(t) => Some(t), _ => None };
-            }
+        if let Some(v) = self.eval_const_path(name) {
+            return match v { Ok(ConstValue::Type(t)) => Some(t), _ => None };
         }
         match name {
             "Int"   => Some(Type::Int),
@@ -4782,6 +4824,17 @@ impl TypeChecker {
             // its annotations rather than accumulating them.
             if let AnnotationTarget::Function(name) = &target {
                 let name = name.clone();
+                if !self.skip_annotation_record {
+                    if let Expression::Assign(a) = &s.item {
+                        if let Expression::Function(f) = &a.value.item {
+                            let params: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+                            match self.declared_functions.iter_mut().find(|(n, _)| *n == name) {
+                                Some(entry) => entry.1 = params,
+                                None => self.declared_functions.push((name.clone(), params)),
+                            }
+                        }
+                    }
+                }
                 let stale = self.annotation_table.keys().any(|k| match k {
                     AnnotationTarget::Function(f) => *f == name,
                     AnnotationTarget::Param { function, .. } => *function == name,
@@ -4958,6 +5011,11 @@ impl TypeChecker {
                 let target = self.eval_const(&fa.target.item)?;
                 self.const_member(&target, &fa.field)
             }
+            Expression::Index(ix) => {
+                let target = self.eval_const(&ix.target.item)?;
+                let index = self.eval_const(&ix.index.item)?;
+                Self::const_index(&target, &index)
+            }
             // `T is Int`, `f.type is Str`: a subtype test on types.
             Expression::IsPattern(ip) if ip.pattern.binds.is_empty() => {
                 let ConstValue::Type(t) = self.eval_const(&ip.subject.item)? else {
@@ -4997,6 +5055,26 @@ impl TypeChecker {
                 };
                 let t = self.lookup(&t);
                 return if name == "fields" { self.reflect_fields(&t) } else { self.reflect_variants(&t) };
+            }
+            if name == "functions" && !self.ctx.contains_key(name) {
+                return match c.args.as_slice() {
+                    // The entry file's own functions; `frontend::modules`
+                    // adds the module argument to this form inside a module.
+                    [ann] => self.reflect_functions("", &ann.item),
+                    [module, ann] => match self.eval_const(&module.item)? {
+                        ConstValue::Module(prefix) => self.reflect_functions(&prefix, &ann.item),
+                        other => Err(format!("functions(module, #a) takes an imported module (`import \"...\" as m`), not {}", other)),
+                    },
+                    _ => Err("functions takes an annotation, optionally after a module: functions(#a), functions(m, #a), m.functions(#a)".to_string()),
+                };
+            }
+        }
+        // `m.functions(#a)`, with `m` an import alias.
+        if let Expression::FieldAccess(fa) = &c.callable.item {
+            if fa.field == "functions" && Self::module_prefix(fa.target.item.get_identifier().unwrap_or("")).is_some() {
+                let ConstValue::Module(prefix) = self.eval_const(&fa.target.item)? else { unreachable!("module_prefix matched") };
+                let [ann] = c.args.as_slice() else { return Err(format!("{}.functions(#a) takes one annotation", fa.target.item)) };
+                return self.reflect_functions(&prefix, &ann.item);
             }
         }
         if let Expression::FieldAccess(fa) = &c.callable.item {
@@ -5043,6 +5121,78 @@ impl TypeChecker {
         Ok(ConstValue::List(def.variants.iter().map(|(v, _)| ConstValue::VariantDesc { union: union.clone(), variant: v.clone() }).collect()))
     }
 
+    /// `functions(module, #a)`: the top-level functions declared in the
+    /// module with declaration prefix `prefix` (`""` for the entry file)
+    /// that carry `#a`, in declaration order (`plans/COMPTIME.md` §4).
+    /// Never the whole program: a module's set depends only on its own
+    /// source. A function declared after the point of expansion is an
+    /// error rather than silently missing, since froglang is
+    /// declare-before-use and the expansion couldn't call it.
+    fn reflect_functions(&self, prefix: &str, ann: &Expression) -> Result<ConstValue, String> {
+        let Expression::AnnotationRef(ann) = ann else {
+            return Err("functions(...) selects by annotation: functions(#tool)".to_string());
+        };
+        if !self.annotation_defs.contains_key(ann) {
+            return Err(format!("unknown annotation '#{}' — no `annotation {}(...)` is declared", ann, ann));
+        }
+        let mut out = Vec::new();
+        for (name, _) in &self.declared_functions {
+            let in_module = match Self::module_prefix_of(name) {
+                Some(p) => p == prefix,
+                None => prefix.is_empty(),
+            };
+            if !in_module { continue; }
+            let target = AnnotationTarget::Function(name.clone());
+            if !self.annotations_on(&target).iter().any(|a| a.name == *ann) { continue; }
+            if !self.ctx.contains_key(name) {
+                return Err(format!("'{}' carries #{} but is declared after this point; declare it before the code that lists it",
+                    Self::declared_name(name), Self::declared_name(ann)));
+            }
+            out.push(ConstValue::Func { name: name.clone() });
+        }
+        Ok(ConstValue::List(out))
+    }
+
+    /// `name` if it is exactly a module's declaration prefix (`__mod3__`),
+    /// which `frontend::modules` substitutes for an import alias used as a
+    /// value.
+    fn module_prefix(name: &str) -> Option<&str> {
+        let digits = name.strip_prefix("__mod")?.strip_suffix("__")?;
+        (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())).then_some(name)
+    }
+
+    /// The `__modN__` prefix a declared name carries, if any.
+    fn module_prefix_of(name: &str) -> Option<&str> {
+        let rest = name.strip_prefix("__mod")?;
+        let digits = rest.split_once("__")?.0;
+        (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())).then(|| &name[..5 + digits.len() + 2])
+    }
+
+    /// A function descriptor's parameter types and result, read off its
+    /// binding.
+    fn function_signature(&self, name: &str) -> Result<(Vec<Type>, Type), String> {
+        match self.ctx.get(name).map(|t| self.lookup(t)) {
+            Some(Type::Function { params, result }) => Ok((params, *result)),
+            _ => Err(format!("'{}' is not a function in scope here", Self::declared_name(name))),
+        }
+    }
+
+    /// `xs[i]` on a constant list.
+    fn const_index(target: &ConstValue, index: &ConstValue) -> Result<ConstValue, String> {
+        match (target, index) {
+            (ConstValue::List(items), ConstValue::Int(i)) => {
+                let len = items.len() as i64;
+                let at = if *i < 0 { len + i } else { *i };
+                if at < 0 || at >= len {
+                    return Err(format!("index {} is out of range for a constant list of length {}", i, len));
+                }
+                Ok(items[at as usize].clone())
+            }
+            (ConstValue::List(_), other) => Err(format!("a constant list's index must be a constant Int, not {}", other)),
+            (other, _) => Err(format!("can't index the constant {}", other)),
+        }
+    }
+
     /// The annotation-table key a type/field/variant descriptor reads.
     fn annotation_target_of_const(&self, v: &ConstValue) -> Result<AnnotationTarget, String> {
         match v {
@@ -5058,6 +5208,8 @@ impl TypeChecker {
             },
             ConstValue::Field { owner, name, .. } => Ok(AnnotationTarget::Field { owner: owner.clone(), field: name.clone() }),
             ConstValue::VariantDesc { union, variant } => Ok(AnnotationTarget::Variant { union: union.clone(), variant: variant.clone() }),
+            ConstValue::Func { name } => Ok(AnnotationTarget::Function(name.clone())),
+            ConstValue::Param { function, name, .. } => Ok(AnnotationTarget::Param { function: function.clone(), param: name.clone() }),
             other => Err(format!("{} has no annotations", other)),
         }
     }
@@ -5105,6 +5257,17 @@ impl TypeChecker {
             (ConstValue::None, _) => Err(format!(
                 "can't read '.{}' of none — an absent `.annotation(#a)` is none; test `.has(#a)` first", member)),
             (ConstValue::List(items), "len") => Ok(ConstValue::Int(items.len() as i64)),
+            (ConstValue::Func { name }, "name") => Ok(ConstValue::Str(Self::declared_name(name))),
+            (ConstValue::Func { name }, "params") => {
+                let (params, _) = self.function_signature(name)?;
+                let names = self.declared_functions.iter().find(|(n, _)| n == name).map(|(_, p)| p.clone()).unwrap_or_default();
+                Ok(ConstValue::List(names.into_iter().zip(params).map(|(pname, ty)| ConstValue::Param {
+                    function: name.clone(), name: pname, ty,
+                }).collect()))
+            }
+            (ConstValue::Func { name }, "returns") => Ok(ConstValue::Type(self.function_signature(name)?.1)),
+            (ConstValue::Param { name, .. }, "name") => Ok(ConstValue::Str(name.clone())),
+            (ConstValue::Param { ty, .. }, "type") => Ok(ConstValue::Type(ty.clone())),
             _ => Err(unknown()),
         }
     }
@@ -5151,7 +5314,8 @@ impl TypeChecker {
                     C::Str(_) => "Str".into(), C::None => "None".into(), C::List(_) => "List".into(),
                     C::Variant { union, .. } => union.clone(), C::Type(_) => "Type".into(),
                     C::Field { .. } => "Field".into(), C::VariantDesc { .. } => "Variant".into(),
-                    C::Annotation(_) => "Annotation".into(),
+                    C::Annotation(_) => "Annotation".into(), C::Func { .. } => "Func".into(),
+                    C::Param { .. } => "Param".into(), C::Module(_) => "Module".into(),
                 } };
                 let (kl, kr) = (kind(&l), kind(&r));
                 if kl != kr && !matches!(l, C::None) && !matches!(r, C::None) {
@@ -5197,6 +5361,7 @@ impl TypeChecker {
         if self.ctx.contains_key(name) {
             return Err(format!("'{}' is not a constant (declare it with `const` to use it here)", name));
         }
+        if let Some(prefix) = Self::module_prefix(name) { return Ok(ConstValue::Module(prefix.to_string())); }
         // A type parameter, known here only inside a template instance.
         if let Some(t) = self.type_param_scope.get(name).cloned() {
             let t = self.lookup(&t);
@@ -8676,8 +8841,10 @@ impl TypeChecker {
     fn is_const_rooted(&self, e: &Expression) -> bool {
         match e {
             Expression::Literal(LiteralExpr { token: Token::Identifier(n) }) =>
-                self.ctx.constant(n).is_some() || (!self.ctx.contains_key(n) && self.type_param_scope.contains_key(n)),
+                self.ctx.constant(n).is_some()
+                    || (!self.ctx.contains_key(n) && (self.type_param_scope.contains_key(n) || Self::module_prefix(n).is_some())),
             Expression::FieldAccess(fa) => self.is_const_rooted(&fa.target.item),
+            Expression::Index(ix) => self.is_const_rooted(&ix.target.item),
             Expression::Call(c) => self.is_reflection_call(c),
             _ => false,
         }
@@ -8688,11 +8855,13 @@ impl TypeChecker {
     fn is_reflection_call(&self, c: &CallExpr) -> bool {
         match &c.callable.item {
             Expression::Literal(LiteralExpr { token: Token::Identifier(n) }) =>
-                matches!(n.as_str(), "fields" | "variants") && !self.ctx.contains_key(n),
+                matches!(n.as_str(), "fields" | "variants" | "functions") && !self.ctx.contains_key(n),
             Expression::FieldAccess(fa) =>
-                matches!(fa.field.as_str(), "has" | "annotation")
+                (matches!(fa.field.as_str(), "has" | "annotation")
                     && matches!(c.args.as_slice(), [a] if matches!(a.item, Expression::AnnotationRef(_)))
-                    && self.is_const_rooted(&fa.target.item),
+                    && self.is_const_rooted(&fa.target.item))
+                || (fa.field == "functions" && matches!(&fa.target.item,
+                    Expression::Literal(LiteralExpr { token: Token::Identifier(n) }) if Self::module_prefix(n).is_some())),
             _ => false,
         }
     }
@@ -9908,16 +10077,20 @@ impl TypeChecker {
     /// its concrete type, so `const if`/`const for` see real types and only
     /// the chosen code is type-checked. Errors inside name the instance:
     /// *"in `insert<Person>`, expansion for field `age`: ..."*.
-    fn instantiate_template(&mut self, symbol: &str, types: Vec<Type>) -> Result<String, Spanned<TypeError>> {
-        let key = format!("{}|{}", symbol, types.iter().map(Self::mangle_type).collect::<Vec<_>>().join(","));
+    fn instantiate_template(&mut self, symbol: &str, args: Vec<ConstValue>) -> Result<String, Spanned<TypeError>> {
+        let parts: Vec<String> = args.iter().map(Self::mangle_const).collect();
+        let key = format!("{}|{}", symbol, parts.join(","));
         if let Some(name) = self.comptime_instances.get(&key) { return Ok(name.clone()); }
         let tpl = Rc::clone(self.comptime_templates.get(symbol).expect("caller checked it's a template"));
-        let mangled = format!("{}${}", symbol, types.iter().map(Self::mangle_type).collect::<Vec<_>>().join("$"));
+        let mangled = format!("{}${}", symbol, parts.join("$"));
         // Claimed before the body is lowered, so a recursive call inside it
         // resolves to this same instance rather than expanding again
         // (`plans/COMPTIME.md` §8 Q3).
         self.comptime_instances.insert(key.clone(), mangled.clone());
-        let label = format!("{}<{}>", Self::declared_name(&tpl.name), types.iter().map(|t| self.type_label(t)).collect::<Vec<_>>().join(", "));
+        let label = format!("{}<{}>", Self::declared_name(&tpl.name), args.iter().map(|a| match a {
+            ConstValue::Type(t) => self.type_label(t),
+            other => other.to_string(),
+        }).collect::<Vec<_>>().join(", "));
 
         let mut func = tpl.func.clone();
         func.type_params.clear();
@@ -9929,8 +10102,16 @@ impl TypeChecker {
         ), tpl.span);
 
         let saved_ctx = std::mem::replace(&mut self.ctx, tpl.ctx.clone());
-        let saved_scope = std::mem::replace(&mut self.type_param_scope,
-            tpl.binder_names.iter().cloned().zip(types.iter().cloned()).collect());
+        let mut scope = HashMap::new();
+        for (binder, arg) in tpl.binder_names.iter().zip(args.iter()) {
+            match arg {
+                ConstValue::Type(t) => { scope.insert(binder.clone(), t.clone()); }
+                // A descriptor binder (`func column_name<f>()`) is a
+                // `const` in the instance's scope.
+                other => self.ctx.insert_const(binder.clone(), Type::None, other.clone()),
+            }
+        }
+        let saved_scope = std::mem::replace(&mut self.type_param_scope, scope);
         let saved_returns = std::mem::take(&mut self.return_types);
         let saved_arenas = std::mem::take(&mut self.arena_levels);
         let saved_mut_params = self.func_mut_params.clone();
@@ -9959,6 +10140,93 @@ impl TypeChecker {
         }
     }
 
+    /// `construct<T>(f -> value)`: the reflective constructor
+    /// (`plans/COMPTIME.md` §8 Q1). `value` is expanded once per field of
+    /// `T`, with `f` bound to that field's descriptor, and the results are
+    /// `T`'s constructor arguments: `construct<P>(f -> r.get(f.name)?: f.type)`
+    /// is `P(a = r.get("a")?: Int, b = ...)`. It is an expansion, not a
+    /// closure, so `?` and `return` inside `value` act on the enclosing
+    /// function. `T` may be a struct or a union variant (`Shape.Circle`).
+    fn lower_construct(&mut self, c: CallExpr, explicit: Option<Vec<Type>>, descriptors: &[Option<ConstValue>], span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        let usage = "construct takes one type and a one-parameter lambda: construct<T>(f -> value for field f)";
+        let ty = match (explicit.as_deref(), descriptors) {
+            (Some([t]), [None]) => self.lookup(t),
+            _ => return Err(Spanned::from(TypeError { msg: usage.to_string() }, span)),
+        };
+        let [arg] = <[_; 1]>::try_from(c.args).map_err(|_| Spanned::from(TypeError { msg: usage.to_string() }, span))?;
+        let Expression::Function(lambda) = arg.item else {
+            return Err(Spanned::from(TypeError { msg: usage.to_string() }, arg.span));
+        };
+        let [param] = lambda.params.as_slice() else {
+            return Err(Spanned::from(TypeError { msg: usage.to_string() }, arg.span));
+        };
+        let mut free = Vec::new();
+        self.free_vars(&ty, &mut free);
+        if !free.is_empty() {
+            return Err(Spanned::from(TypeError {
+                msg: format!("construct<{}> needs a type known at compile time", ty)
+            }, span));
+        }
+        let ConstValue::List(fields) = self.reflect_fields(&ty).map_err(|msg| Spanned::from(TypeError { msg: format!("construct: {}", msg) }, span))? else {
+            unreachable!("reflect_fields returns a list")
+        };
+        let Type::Named { name: kind_name, .. } = &ty else { unreachable!("reflect_fields accepted a named type") };
+        let kind_name = kind_name.clone();
+        let mut ordered: RecordArgs = Vec::with_capacity(fields.len());
+        for field in fields {
+            let ConstValue::Field { name: fname, ty: fty, .. } = &field else { unreachable!("fields(T) holds field descriptors") };
+            let (fname, fty) = (fname.clone(), fty.clone());
+            let label = field.expansion_label();
+            let body = (*lambda.body).clone();
+            let value = self.in_scope(|t| -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+                t.ctx.insert_const(param.name.clone(), Type::None, field.clone());
+                let value_span = body.span;
+                let value = t.check_and_lower(body)?;
+                let (vt, ft) = (t.lookup(&value.item.ty), t.lookup(&fty));
+                if !(widens_to(&vt, &ft) || t.unify(&value.item.ty, &fty) || t.unify_with_one_union_member(&value.item.ty, &fty)) {
+                    return Err(Spanned::from(TypeError {
+                        msg: format!("Field '{}' of {} expects {}, got {}", fname, t.type_label(&ty), ft, vt)
+                    }, value_span));
+                }
+                t.lower_widen(value, &fty)
+            }).map_err(|mut e| {
+                e.item.msg = format!("in `construct<{}>`, expansion for {}: {}", self.type_label(&ty), label, e.item.msg);
+                e
+            })?;
+            ordered.push((fname, Box::new(value)));
+        }
+        let variant = kind_name.split_once('.')
+            .filter(|(u, _)| self.union_defs.contains_key(*u))
+            .map(|(u, v)| (u.to_string(), v.to_string()));
+        let (kind, result_ty) = match variant {
+            Some((enum_name, variant)) => {
+                let def = self.union_defs.get(&enum_name).expect("checked above");
+                let tag = def.variant_index(&variant).expect("fields(T) found this variant") as u32;
+                let uty = def.ty.clone();
+                (TypedExprKind::VariantInit { enum_name, variant, tag, fields: ordered }, uty)
+            }
+            None => {
+                if matches!(&ty, Type::Named { args, .. } if !args.is_empty()) { self.materialize_struct(&ty); }
+                (TypedExprKind::StructInit { name: kind_name, fields: ordered }, ty.clone())
+            }
+        };
+        Ok(Spanned::from(TypedExpr { id: 0, ty: result_ty, kind }, span))
+    }
+
+    /// An instance-name fragment for one template argument: a type's
+    /// mangling, or a descriptor's identity.
+    fn mangle_const(v: &ConstValue) -> String {
+        let raw = match v {
+            ConstValue::Type(t) => return Self::mangle_type(t),
+            ConstValue::Field { owner, name, .. } => format!("field_{}_{}", owner, name),
+            ConstValue::VariantDesc { union, variant } => format!("variant_{}_{}", union, variant),
+            ConstValue::Func { name } => format!("func_{}", name),
+            ConstValue::Param { function, name, .. } => format!("param_{}_{}", function, name),
+            other => format!("const_{}", other),
+        };
+        raw.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect()
+    }
+
     /// Instances lowered since the last call, for the caller to splice into
     /// the program (`monomorphize_generics`).
     fn take_pending_instances(&mut self) -> Vec<Spanned<TypedExpr>> {
@@ -9971,13 +10239,40 @@ impl TypeChecker {
     /// instantiated signature (or taken from the explicit arguments, which
     /// a binder appearing in no parameter needs).
     fn lower_call(&mut self, mut c: CallExpr, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        // A function descriptor called directly: `g(args)` with `g` from
+        // `functions(m, #a)` is a call to that function by name
+        // (`plans/COMPTIME.md` §4).
+        if !matches!(c.callable.item, Expression::TypeArgs { .. }) && self.is_const_rooted(&c.callable.item)
+            && !self.is_reflection_call(&c)
+        {
+            if let Ok(ConstValue::Func { name }) = self.eval_const(&c.callable.item) {
+                c.callable = Box::new(Spanned::from(Expression::literal(Token::Identifier(name)), c.callable.span));
+            }
+        }
         let mut explicit: Option<Vec<Type>> = None;
+        // Per explicit argument: `Some` for a descriptor rather than a type
+        // (`column_name<f>()`), which only a compile-time template takes.
+        let mut descriptors: Vec<Option<ConstValue>> = Vec::new();
         if matches!(c.callable.item, Expression::TypeArgs { .. }) {
             let Expression::TypeArgs { target, args } = c.callable.item else { unreachable!() };
             let mut tys = Vec::with_capacity(args.len());
-            for a in &args { tys.push(self.resolve_type_expr(a)?); }
+            for a in &args {
+                if let TypeExpr::Name(n) = &a.item {
+                    match self.eval_const_path(n) {
+                        Some(Ok(ConstValue::Type(t))) => { tys.push(t); descriptors.push(None); continue; }
+                        Some(Ok(v)) => { tys.push(Type::None); descriptors.push(Some(v)); continue; }
+                        Some(Err(msg)) => return Err(Spanned::from(TypeError { msg }, a.span)),
+                        None => {}
+                    }
+                }
+                tys.push(self.resolve_type_expr(a)?);
+                descriptors.push(None);
+            }
             explicit = Some(tys);
             c.callable = target;
+        }
+        if c.callable.item.get_identifier() == Some("construct") && !self.ctx.contains_key("construct") {
+            return self.lower_construct(c, explicit, &descriptors, span);
         }
         let callee = c.callable.item.get_identifier().map(str::to_string);
         let symbol = callee.as_ref().map(|n| self.ctx.symbol(n).unwrap_or(n).to_string());
@@ -9986,6 +10281,14 @@ impl TypeChecker {
             return self.lower_call_inner(c, span);
         }
         let callee_name = callee.clone().unwrap_or_else(|| c.callable.item.to_string());
+        if template.is_none() {
+            if let Some(d) = descriptors.iter().flatten().next() {
+                return Err(Spanned::from(TypeError {
+                    msg: format!("{} is a compile-time value, not a type; only a function expanded at compile time (one using `const if`/`const for`/reflection) takes one as `<{}>`",
+                        d, d)
+                }, span));
+            }
+        }
         let (binders, scheme_ty) = match (&template, symbol.as_ref().and_then(|s| self.declared_binder_vars.get(s))) {
             (Some(t), _) => (t.binder_vars.clone(), t.scheme_ty.clone()),
             (None, Some(b)) => (b.clone(), callee.as_ref().and_then(|n| self.ctx.get(n)).cloned().expect("a declared binder list belongs to a bound name")),
@@ -10036,6 +10339,7 @@ impl TypeChecker {
         }
         if template.is_some() {
             for (i, t) in concrete.iter().enumerate() {
+                if matches!(descriptors.get(i), Some(Some(_))) { continue; }
                 let mut free = Vec::new();
                 self.free_vars(t, &mut free);
                 if !free.is_empty() || (explicit.is_none() && !found.contains_key(&binders[i].0)) {
@@ -10045,7 +10349,10 @@ impl TypeChecker {
                     }, span));
                 }
             }
-            let mangled = self.instantiate_template(symbol.as_deref().expect("a template has a symbol"), concrete)?;
+            let args: Vec<ConstValue> = concrete.into_iter().enumerate()
+                .map(|(i, t)| descriptors.get(i).cloned().flatten().unwrap_or(ConstValue::Type(t)))
+                .collect();
+            let mangled = self.instantiate_template(symbol.as_deref().expect("a template has a symbol"), args)?;
             let TypedExprKind::Call { callable, .. } = &mut typed.item.kind else { unreachable!("matched above") };
             callable.item.kind = TypedExprKind::Var(mangled);
             callable.item.ty = self.lookup(&callable.item.ty);
@@ -13078,7 +13385,8 @@ impl TypeChecker {
             // Compile-time only: `widen_const_checked` rejects these before
             // anything is emitted; this is the placeholder type a `const`
             // binding holding one carries.
-            ConstValue::Type(_) | ConstValue::Field { .. } | ConstValue::VariantDesc { .. } | ConstValue::Annotation(_) =>
+            ConstValue::Type(_) | ConstValue::Field { .. } | ConstValue::VariantDesc { .. } | ConstValue::Annotation(_)
+            | ConstValue::Func { .. } | ConstValue::Param { .. } | ConstValue::Module(_) =>
                 (Type::None, TypedExprKind::NoneLit),
             ConstValue::Variant { union, variant } => {
                 let def = self.union_defs.get(union).expect("a constant variant names a registered union");

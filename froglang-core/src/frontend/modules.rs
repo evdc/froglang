@@ -216,6 +216,11 @@ struct ModuleExports {
     /// variant is a type only as `Union.Variant` (typeck registers it under
     /// that key), so a qualified type reference to one needs its owner.
     variant_owners: HashMap<String, String>,
+    /// The `__modN__` prefix the module's declarations carry. An alias used
+    /// as a value (`functions(tools, #tool)`, `tools.functions(#tool)`)
+    /// becomes this identifier, which typeck reads as the module
+    /// (`plans/COMPTIME.md` §4).
+    prefix: String,
 }
 
 /// What an importing module's references resolve through.
@@ -228,6 +233,10 @@ struct ImportTables {
     /// the owner-qualified form typeck registers the variant under, just as
     /// `alias.Circle` does; in a value position it stays the bare mangled name.
     variant_types: HashMap<String, String>,
+    /// The module being rewritten's own prefix (`None` for the entry
+    /// file): a one-argument `functions(#a)` there means its own functions,
+    /// so the prefix is added as the module argument.
+    self_prefix: Option<String>,
 }
 
 /// A fully-processed module: its rewritten (renamed) top-level statements,
@@ -420,10 +429,11 @@ impl ModuleResolver {
         check_no_nested_imports(&stmts, &canonical)?;
         let resolved_imports = self.resolve_imports(&stmts, &dir, &canonical)?;
         let import_named = resolved_imports.named;
-        let qualified = resolved_imports.tables;
+        let mut qualified = resolved_imports.tables;
 
         let prefix = format!("__mod{}__", self.counter);
         self.counter += 1;
+        qualified.self_prefix = Some(prefix.clone());
 
         let declared = collect_top_level_names(&stmts);
         for name in declared.iter() {
@@ -468,7 +478,7 @@ impl ModuleResolver {
 
         let record = ModuleRecord {
             stmts: rewritten,
-            exports: ModuleExports { names: self_prefix, variant_owners },
+            exports: ModuleExports { names: self_prefix, variant_owners, prefix },
         };
         self.cache.insert(canonical.clone(), record);
         self.order.push(canonical.clone());
@@ -672,6 +682,9 @@ fn rewrite(
                 if !shadow.contains(name) {
                     if let Some(mangled) = subst.get(name) {
                         lit.token = Token::Identifier(mangled.clone());
+                    } else if let Some(module) = qualified.qualified.get(name) {
+                        // An import alias as a value: the module itself.
+                        lit.token = Token::Identifier(module.prefix.clone());
                     }
                 }
             }
@@ -746,6 +759,14 @@ fn rewrite(
         }
 
         Expression::Call(c) => {
+            // `functions(#a)` inside a module lists that module's own
+            // functions: make the module explicit before names are mangled.
+            if let (Some(prefix), Some("functions"), [arg]) = (&qualified.self_prefix, c.callable.item.get_identifier(), c.args.as_slice()) {
+                if matches!(arg.item, Expression::AnnotationRef(_)) && !shadow.contains("functions") && !subst.contains_key("functions") {
+                    let module = Spanned::from(Expression::Literal(LiteralExpr { token: Token::Identifier(prefix.clone()) }), arg.span);
+                    c.args.insert(0, module);
+                }
+            }
             rewrite(&mut c.callable.item, subst, qualified, shadow, track_let_shadow);
             for a in &mut c.args {
                 // kwarg (`name = value`, struct construction): the target

@@ -698,3 +698,23 @@ fn a_failed_instantiation_leaves_the_repl_usable() {
     let (v, _) = st.eval("total(Q(a = 1, b = 2))").unwrap();
     assert_eq!(v.display_str(), "3");
 }
+
+#[test]
+fn template_instances_record_body_annotations_once() {
+    let mut st = state("annotation tag(name: Str)\ndata P(a: Int)\nfunc t<T>(x: T): Int = {\n  #tag(\"s\")\n  let q = 1\n  const for f in fields(T) do print(f.name)\n  q\n}\nt(P(a = 1))\n1");
+    st.eval("data Q(b: Int)\nt(Q(b = 1))\n1").unwrap();
+    let n: usize = st.tc.annotation_table().iter()
+        .filter(|(k, _)| matches!(k, AnnotationTarget::Statement(_)))
+        .map(|(_, v)| v.len()).sum();
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn constant_equality_follows_runtime_typing() {
+    let mut st = state("1");
+    let e = st.eval("const A = 1 == 1.0\n1").unwrap_err().to_string();
+    assert!(e.contains("incompatible types"), "{e}");
+    assert!(st.eval("const B = \"a\" == 1\n1").is_err());
+    st.eval("const C = 1 == 1\nconst D = \"a\" != \"b\"\nconst E = none == none\n1").unwrap();
+    st.eval("data Q(b: Int)\nfunc g<T>(x: T): Int = {\n  const if T == Int then 1 else 2\n}\ng(1)").unwrap();
+}

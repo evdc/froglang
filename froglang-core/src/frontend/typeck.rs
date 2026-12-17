@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::{collections::{HashMap, HashSet}, fmt::Display, vec};
 
 use crate::frontend::{
@@ -1236,7 +1237,12 @@ pub struct TypeChecker {
     /// (`bind_hoisted_consts`).
     hoisted_consts: Vec<(String, Type, ConstValue)>,
     /// Compile-time templates by symbol (`ComptimeTemplate`).
-    comptime_templates: HashMap<String, ComptimeTemplate>,
+    comptime_templates: HashMap<String, Rc<ComptimeTemplate>>,
+    /// Templates whose body annotations are already in the table: a later
+    /// instance re-validates them but doesn't record them again.
+    annotated_templates: std::collections::HashSet<String>,
+    /// Set while lowering a repeat instance of an annotated template.
+    skip_annotation_record: bool,
     /// `template symbol|binder types` -> the instance's mangled name, for
     /// every instance already lowered (in this entry or an earlier one).
     comptime_instances: HashMap<String, String>,
@@ -1490,7 +1496,8 @@ pub struct TypeCheckerCheckpoint {
     annotation_defaults: HashMap<String, HashMap<String, ConstValue>>,
     struct_field_defaults: HashMap<String, HashMap<String, ConstValue>>,
     annotation_table: HashMap<AnnotationTarget, Vec<AnnotationValue>>,
-    comptime_templates: HashMap<String, ComptimeTemplate>,
+    comptime_templates: HashMap<String, Rc<ComptimeTemplate>>,
+    annotated_templates: std::collections::HashSet<String>,
     comptime_instances: HashMap<String, String>,
     declared_binder_vars: HashMap<String, Vec<(String, Vec<Trait>)>>,
     declared_binder_names: HashMap<String, Vec<String>>,
@@ -1593,7 +1600,7 @@ impl TypeChecker {
     /// `ctx`'s bindings — what `empty`/`new` and the trait bootstrap build
     /// on. The one place the full field list is spelled out.
     fn blank(ctx: HashMap<String, Type>) -> Self {
-        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), pending_annotations: Vec::new(), pending_consts: HashMap::new(), hoisted_consts: Vec::new(), comptime_templates: HashMap::new(), comptime_instances: HashMap::new(), pending_instances: Vec::new(), declared_binder_vars: HashMap::new(), declared_binder_names: HashMap::new(), notation_mode: NotationMode::Repr }
+        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), pending_annotations: Vec::new(), pending_consts: HashMap::new(), hoisted_consts: Vec::new(), comptime_templates: HashMap::new(), annotated_templates: std::collections::HashSet::new(), skip_annotation_record: false, comptime_instances: HashMap::new(), pending_instances: Vec::new(), declared_binder_vars: HashMap::new(), declared_binder_names: HashMap::new(), notation_mode: NotationMode::Repr }
     }
 
     pub fn empty() -> Self {
@@ -2359,6 +2366,7 @@ impl TypeChecker {
             struct_field_defaults: self.struct_field_defaults.clone(),
             annotation_table: self.annotation_table.clone(),
             comptime_templates: self.comptime_templates.clone(),
+            annotated_templates: self.annotated_templates.clone(),
             comptime_instances: self.comptime_instances.clone(),
             declared_binder_vars: self.declared_binder_vars.clone(),
             declared_binder_names: self.declared_binder_names.clone(),
@@ -2397,6 +2405,8 @@ impl TypeChecker {
         self.pending_consts.clear();
         self.hoisted_consts.clear();
         self.comptime_templates = cp.comptime_templates;
+        self.annotated_templates = cp.annotated_templates;
+        self.skip_annotation_record = false;
         self.comptime_instances = cp.comptime_instances;
         self.declared_binder_vars = cp.declared_binder_vars;
         self.declared_binder_names = cp.declared_binder_names;
@@ -4772,11 +4782,16 @@ impl TypeChecker {
             // its annotations rather than accumulating them.
             if let AnnotationTarget::Function(name) = &target {
                 let name = name.clone();
-                self.annotation_table.retain(|k, _| match k {
+                let stale = self.annotation_table.keys().any(|k| match k {
+                    AnnotationTarget::Function(f) => *f == name,
+                    AnnotationTarget::Param { function, .. } => *function == name,
+                    _ => false,
+                });
+                if stale { self.annotation_table.retain(|k, _| match k {
                     AnnotationTarget::Function(f) => *f != name,
                     AnnotationTarget::Param { function, .. } => *function != name,
                     _ => true,
-                });
+                }); }
             }
             for ann in anns {
                 self.pending_annotations.push(PendingAnnotation { target: target.clone(), ann, span: s.span });
@@ -4855,6 +4870,7 @@ impl TypeChecker {
         let pending = std::mem::take(&mut self.pending_annotations);
         for p in pending {
             let value = self.validate_annotation_use(&p.ann, p.span)?;
+            if self.skip_annotation_record { continue; }
             if value.name == "deny" {
                 if let Some(ConstValue::List(lints)) = value.get("lints") {
                     if lints.iter().any(|l| matches!(l, ConstValue::Variant { variant, .. } if variant == "implicit_copy")) {
@@ -5127,8 +5143,22 @@ impl TypeChecker {
             }
             (Token::Plus, C::Str(a), C::Str(b)) => Ok(C::Str(format!("{}{}", a, b))),
             (Token::Plus, C::List(a), C::List(b)) => Ok(C::List(a.iter().chain(b.iter()).cloned().collect())),
-            (Token::EqEq, _, _) => Ok(C::Bool(l == r)),
-            (Token::NotEq, _, _) => Ok(C::Bool(l != r)),
+            (Token::EqEq | Token::NotEq, _, _) => {
+                // The runtime types `==` over one type (`none` joins any
+                // optional), so differing kinds are an error here too.
+                let kind = |v: &C| -> String { match v {
+                    C::Int(_) => "Int".into(), C::Float(_) => "Float".into(), C::Bool(_) => "Bool".into(),
+                    C::Str(_) => "Str".into(), C::None => "None".into(), C::List(_) => "List".into(),
+                    C::Variant { union, .. } => union.clone(), C::Type(_) => "Type".into(),
+                    C::Field { .. } => "Field".into(), C::VariantDesc { .. } => "Variant".into(),
+                    C::Annotation(_) => "Annotation".into(),
+                } };
+                let (kl, kr) = (kind(&l), kind(&r));
+                if kl != kr && !matches!(l, C::None) && !matches!(r, C::None) {
+                    return Err(format!("Operator '{}' got incompatible types: expected {}, got {}", Self::op_text(op), kl, kr));
+                }
+                Ok(C::Bool((l == r) == matches!(op, Token::EqEq)))
+            }
             (Token::Lt | Token::Gt | Token::LtEq | Token::GtEq, C::Str(a), C::Str(b)) => Ok(C::Bool(cmp(a.cmp(b)))),
             (Token::Lt | Token::Gt | Token::LtEq | Token::GtEq, _, _) if as_f(&l).is_some() && as_f(&r).is_some() => {
                 let o = match (&l, &r) {
@@ -9867,7 +9897,7 @@ impl TypeChecker {
             ctx: self.ctx.clone(),
             span,
         };
-        self.comptime_templates.insert(symbol, template);
+        self.comptime_templates.insert(symbol, Rc::new(template));
         Ok(Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::NoneLit }, span))
     }
 
@@ -9881,7 +9911,7 @@ impl TypeChecker {
     fn instantiate_template(&mut self, symbol: &str, types: Vec<Type>) -> Result<String, Spanned<TypeError>> {
         let key = format!("{}|{}", symbol, types.iter().map(Self::mangle_type).collect::<Vec<_>>().join(","));
         if let Some(name) = self.comptime_instances.get(&key) { return Ok(name.clone()); }
-        let tpl = self.comptime_templates.get(symbol).cloned().expect("caller checked it's a template");
+        let tpl = Rc::clone(self.comptime_templates.get(symbol).expect("caller checked it's a template"));
         let mangled = format!("{}${}", symbol, types.iter().map(Self::mangle_type).collect::<Vec<_>>().join("$"));
         // Claimed before the body is lowered, so a recursive call inside it
         // resolves to this same instance rather than expanding again
@@ -9904,7 +9934,11 @@ impl TypeChecker {
         let saved_returns = std::mem::take(&mut self.return_types);
         let saved_arenas = std::mem::take(&mut self.arena_levels);
         let saved_mut_params = self.func_mut_params.clone();
+        let first = self.annotated_templates.insert(symbol.to_string());
+        let saved_skip = std::mem::replace(&mut self.skip_annotation_record, !first);
         let result = self.check_and_lower(decl);
+        self.skip_annotation_record = saved_skip;
+        if first && result.is_err() { self.annotated_templates.remove(symbol); }
         self.ctx = saved_ctx;
         self.type_param_scope = saved_scope;
         self.return_types = saved_returns;
@@ -9947,7 +9981,7 @@ impl TypeChecker {
         }
         let callee = c.callable.item.get_identifier().map(str::to_string);
         let symbol = callee.as_ref().map(|n| self.ctx.symbol(n).unwrap_or(n).to_string());
-        let template = symbol.as_ref().and_then(|s| self.comptime_templates.get(s)).cloned();
+        let template = symbol.as_ref().and_then(|s| self.comptime_templates.get(s)).map(Rc::clone);
         if template.is_none() && explicit.is_none() {
             return self.lower_call_inner(c, span);
         }

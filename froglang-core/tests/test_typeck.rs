@@ -12,7 +12,7 @@ fn spanned<T: Debug>(item: T) -> Spanned<T> {
 
 // Helper function to create lambda exprs
 fn lambda(params: Vec<&str>, result: Expression) -> Spanned<Expression> {
-    let params = params.iter().map(|p| Parameter { name: p.to_string(), ty: None, mutable: false }).collect();
+    let params = params.iter().map(|p| Parameter { name: p.to_string(), ty: None, mutable: false, annotations: Vec::new() }).collect();
     spanned(Expression::function(params, spanned(result)))
 }
 

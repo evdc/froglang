@@ -6,7 +6,7 @@ unique ownership with inferred borrow/consume conventions and statically placed 
 a leak oracle (`FROG_LEAK_CHECK=1`, which replaced `FROG_GC_STRESS`). On top of that, `with Arena`,
 `Pool<T>`/`Id<T>`, the `Abort` trait and `?`, full `Linear` checking (containment, `match`
 consumption, moving out of containers via `pop`/`remove`/`replace`), `frog check --copies`,
-`#deny(implicit-copy)` and `copy()` all ship. Everything dated before 2026-11 below predates this:
+`#deny(implicit_copy)` and `copy()` all ship. Everything dated before 2026-11 below predates this:
 mentions of GC stress, stack maps and copy-on-write are history.
 
 **Fixed 2026-12-14: the build was broken on x86_64 Linux** (it was only ever exercised on
@@ -17,6 +17,12 @@ aarch64's 8 return registers but not x86_64's 2. Both ISAs (JIT and AOT) now set
 `enable_multi_ret_implicit_sret`; only froglang-to-froglang calls return more than one value, so
 the non-C-ABI return area is safe (`codegen/mod.rs`, regression test in `test_build_cli.rs`). The
 `Dockerfile` also pinned Rust 1.82, below Cranelift 0.135's 1.95 minimum. CI (`.github/workflows/ci.yml`) now runs the suite, plain and leak-checked, on x86_64 Linux.
+
+**Compile-time code (2026-12-16):** `plans/COMPTIME.md` stages 1–3 ship: the annotation table
+(with variant/parameter placements, `#deny` as a prelude annotation), `const` declarations, and
+`const if`/`const for` with `fields`/`variants`/`.[f]` reflection via per-instantiation templates
+and explicit type arguments (`f<T>()`). Stages 4–6 (`functions(module, #ann)`, the SQLite/tool
+consumers, porting the derives) are next on that track.
 
 ### Next priorities, in order
 

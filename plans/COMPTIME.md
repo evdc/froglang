@@ -1,6 +1,7 @@
 # Compile-time code: `const`, reflection, and annotation consumers
 
-Status: **design, nothing implemented.** Written 2026-12-15. Supersedes `plans/DATA.md`
+Status: **§9 stages 1–3 implemented (2026-12-16); stages 4–6 open.** See §10 for what was built
+and where it differs from the design below. Written 2026-12-15. Supersedes `plans/DATA.md`
 §Reflection (whose stated blocker, TRAITS.md stages 2–3, has shipped) and completes DATA.md
 stage 6, whose annotations are validated and then discarded. Uses the syntax in `plans/SYNTAX.md`
 (`type`, `=>`, braces, `is`, `when`).
@@ -312,6 +313,21 @@ for building schemas. It's an ordinary recursive union in the prelude, not a com
 
 ## 8. Open questions
 
+**Decisions (2026-12-16):**
+
+- **Q1 → `construct<T>(…)`.** No `const for` in ordinary argument lists; a reflective
+  constructor carries the per-field values.
+- **Q2/Q6 → everything compile-time goes in `<…>`.** Descriptors are type-level arguments
+  (`column_name<f>()`), not a new `const` parameter kind; explicit type arguments are spelled
+  `schema<ReadArgs>()`, and the parser disambiguates `<` after a callee name.
+- **Expansion re-checks per instantiation.** Generic bodies are normally type-checked once
+  against abstract binders and the *typed* tree is cloned per instantiation. A function that uses
+  `const if`/`const for`/reflection instead keeps its untyped AST as a template, and each
+  instantiation is expanded and type-checked from scratch (Zig-style). Such functions need fully
+  explicit signatures. Every other generic keeps the check-once path.
+- **Scope of the first implementation:** §9 stages 1–3, then review.
+
+
 1. **Constructing values reflectively:** `const for` in argument position, or `construct<T>`
    (§7)?
 2. **`const` parameters:** are they a new parameter kind, or do descriptors become type-level
@@ -338,3 +354,91 @@ for building schemas. It's an ordinary recursive union in the prelude, not a com
    first).
 5. Consumers: the `Json` prelude type, a SQLite library, the tool harness.
 6. Port `json` to prelude code, then `repr`/`read`, then `Show`/`Eq`/`Ord`.
+
+---
+
+## 10. Implementation notes (stages 1–3, 2026-12-16)
+
+Tests: `froglang-core/tests/test_comptime.rs`. Everything is in `typeck.rs` unless noted.
+
+**Syntax.** `plans/SYNTAX.md` is not implemented, so the forms are spelled in today's syntax:
+`data` (not `type`), `const if C then A else B`, `const for x in E (if C) do body`. An `else if`
+chained onto a `const if` is const too. Explicit type arguments are `f<T>(...)`: `<` after a name
+is parsed speculatively (`Grammar::try_type_args`) and kept only when `<` touches the name (no
+whitespace), a complete type list follows, and `>` touches the `(`, so `a < b` and
+`[a < b, c > (a)]` stay comparisons (`f<T>(x)` must be written tight). `x.annotation(#a)` parses although
+`annotation` is a keyword.
+
+**Stage 1: annotation table.** `AnnotationTarget` (type, field, variant, function, parameter,
+other statement) → `Vec<AnnotationValue>` (name and every field's `ConstValue`, defaults filled
+in), read through `TypeChecker::annotations_on` / `annotation_table`. Top-level functions are keyed
+by bare name (a redeclaration replaces them); a function declared in a nested block is keyed by its
+span (`Statement`), so it never clobbers a same-named top-level function. In an imported module a
+bare-Bool shorthand (`#json(skip)`) is matched by its source spelling. Uses are collected while a
+block's declarations are hoisted and validated once every `data` and `annotation` declaration of
+the block is known (`hoist_declarations`), so an annotation field may be typed by a union
+declared beside it. Field owners use `struct_templates` keys (`Shape.Circle` for a variant's
+fields, common fields included). A redeclared function (REPL) replaces its entries; a failed entry
+rolls them back.
+- Placements added: whole variant (leading only: `#a Circle(...)`) and parameter (leading and
+  trailing), including trait and impl member parameters (keyed `Trait.member` / `Type.member`).
+- `ConstValue` covers lists and fieldless variants. Sugar: an annotation whose only field is a
+  list takes its elements positionally (`#deny(implicit_copy)` ≡ `#deny(lints = [implicit_copy])`).
+- `#deny` is declared in a compiler prelude (`COMPILER_PRELUDE`: `data Lint is implicit_copy`,
+  `annotation deny(lints: List<Lint>)`) seeded into every checker, and read back from the table.
+  The dashed spelling gets a "did you mean `implicit_copy`?" error.
+- Annotation arguments are module-rewritten like other expressions, and an annotation from another
+  module can be used qualified (`#db.table` with `import "./db.frog" as db`). That was not
+  possible before.
+- **Not done:** module-level `#deny`. §5 says it "falls out of placement", but no module
+  placement syntax is defined (and spans still carry no file, NOGC.md's original blocker). Host
+  exposure (`state.data_decls()`) wasn't added; the table is public on `FrogState::tc`.
+
+**Stage 2: `const`.** `const NAME (: T)? = expr`, at top level or in a block, is
+`Mutability::Const` on an ordinary `Assign`, so modules import and mangle it like any top-level
+name. A const has no storage: its value lives on its scope binding (`Binding::constant`), and a
+reference inlines it. The binding still shadows and is shadowed lexically like a `let`. A
+block's consts are hoisted and evaluated on first use (cycles are an error), so field defaults
+and annotation arguments can name one declared later. Evaluation (`eval_const`) covers literals,
+lists, consts, fieldless variants, unary `-`/`not`, arithmetic with runtime promotion, comparisons,
+`and`/`or`, `Str`/`List` `+`, and interpolation. Overflow and division by zero are compile errors.
+There are no function calls.
+
+**Stage 3: expansion and reflection.**
+- **Templates** (decided in §8): a generic `func` with declared `<T>` whose body uses `const
+  if`/`const for`, `.[f]`, `#a`, explicit type arguments, or a binder as a value
+  (`is_comptime_template`) is not lowered at its declaration. Its declared signature, which must
+  be fully annotated, is bound as a scheme, and its untyped declaration is kept with a snapshot of
+  the scope (froglang is declare-before-use). Each call instantiates it eagerly: binders are read
+  off the instantiated signature, or taken from explicit type arguments (needed when a binder
+  appears in no parameter, e.g. `table_name<T>()`). The body is then lowered under a mangled name
+  with each binder bound to its concrete type, and spliced into the entry by `monomorphize_generics`.
+  Instances are cached per (template, types) across entries. The cache entry is claimed before the
+  body is lowered, so recursion calls the instance (§8 Q3). Other generics keep the check-once
+  path, and also accept explicit type arguments now.
+- Consequences: a template can only be called directly, not passed as a value. Its type arguments
+  must be known at the call, so a template can't be called from an ordinary generic function at
+  an abstract `T`; only from another template or a concrete call site.
+- **Non-generic code** expands inline (`const for f in fields(Person)` at top level or in an
+  ordinary function), since every input is already known.
+- `const if` lowers only the chosen branch. **Deviation:** unselected branches are parsed but not
+  name-resolved (§3 asks for both), since there is no separate resolution pass to run them
+  through.
+- `const for` lowers its body once per element, each in its own scope with the variable bound as a
+  const. Its value is `none`.
+- Reflection: `fields(T)`, `variants(T)` (unless a user binding shadows the name),
+  `x.has(#a)`, `x.annotation(#a)` (`none` when absent; reading a member of that `none` is an
+  error), and the descriptor members of §4: `T.name`, `f.name`, `f.type`, `f.default`,
+  `v.name`, `v.type`. Names are the declared ones, without module prefixes.
+- `T is P` in a constant is a subtype test. A bare generic name (`f.type is List`) tests the
+  constructor.
+- Types and descriptors exist only in const contexts. A const-rooted field access or reflection
+  call in value position is evaluated and inlined if the result has a runtime value (`f.name`).
+  Otherwise it's an error. `f.type`/`T` work in type positions, including type arguments
+  (`show<f.type>(x.[f])`).
+- Errors name the expansion and point at the line inside the loop: *"in `total<P>`, expansion
+  for field `s`: ..."*.
+- **Not done (stage 4+):** `construct<T>(...)`, descriptor-valued type arguments
+  (`column_name<f>()`), `functions(module, #ann)` and descriptor calls, the code-size report
+  (§8 Q4), and the `benches/` measurement (§6), which belongs with porting `json`.
+

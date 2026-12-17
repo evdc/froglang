@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::{collections::{HashMap, HashSet}, fmt::Display, vec};
 
 use crate::frontend::{
@@ -787,6 +788,10 @@ struct Binding {
     /// a reference belongs to is decided in scope, at lowering time, and
     /// stays decided.
     symbol: Option<String>,
+    /// `Some` for a `const` declaration (`plans/COMPTIME.md` §3): the
+    /// value every reference is replaced by. A const has no runtime
+    /// storage at all.
+    constant: Option<ConstValue>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -802,7 +807,7 @@ impl ScopeStack {
     /// ever introduce a mutable one.
     fn new(bindings: HashMap<String, Type>) -> Self {
         let bindings = bindings.into_iter()
-            .map(|(k, ty)| (k, Binding { ty, mutable: false, binders: Vec::new(), level: 0, symbol: None }))
+            .map(|(k, ty)| (k, Binding { ty, mutable: false, binders: Vec::new(), level: 0, symbol: None, constant: None }))
             .collect();
         ScopeStack { bindings, log: Vec::new(), depth: 0 }
     }
@@ -857,7 +862,7 @@ impl ScopeStack {
     /// As `insert`, but the caller states the binding's mutability
     /// explicitly — the declaration path in `lower_assign`.
     fn insert_mut(&mut self, name: String, ty: Type, mutable: bool) {
-        self.insert_raw(name, Binding { ty, mutable, binders: Vec::new(), level: 0, symbol: None });
+        self.insert_raw(name, Binding { ty, mutable, binders: Vec::new(), level: 0, symbol: None, constant: None });
     }
 
     /// A generalized (`TRAITS.md` Stage 2) immutable binding — a `func` or
@@ -869,7 +874,18 @@ impl ScopeStack {
     /// trivially-generalized (zero-binder) `func` is monomorphic and needs
     /// no separate identity.
     fn insert_generalized(&mut self, name: String, ty: Type, binders: Vec<(String, Vec<Trait>)>, symbol: Option<String>) {
-        self.insert_raw(name, Binding { ty, mutable: false, binders, level: 0, symbol });
+        self.insert_raw(name, Binding { ty, mutable: false, binders, level: 0, symbol, constant: None });
+    }
+
+    /// A `const` binding: immutable, typed `ty`, and replaced by `value`
+    /// wherever it's referenced.
+    fn insert_const(&mut self, name: String, ty: Type, value: ConstValue) {
+        self.insert_raw(name, Binding { ty, mutable: false, binders: Vec::new(), level: 0, symbol: None, constant: Some(value) });
+    }
+
+    /// The value of `name`'s current binding if it's a `const`.
+    fn constant(&self, name: &str) -> Option<&ConstValue> {
+        self.bindings.get(name).and_then(|b| b.constant.as_ref())
     }
 
     fn insert_raw(&mut self, name: String, mut binding: Binding) {
@@ -923,49 +939,176 @@ impl ScopeStack {
     }
 }
 
-/// A compile-time-constant scalar — `DATA.md` Stage 6's "annotations are
-/// typed values, not raw strings" restricted to literals: an annotation
+/// A compile-time constant (`plans/COMPTIME.md` §5): an annotation
 /// field's value, an annotation field's own `= default`, and an ordinary
 /// struct field's `= default` are all one of these, never an arbitrary
-/// expression. Never itself a union or struct — `eval_const_expr` only
-/// ever produces one of these five shapes, and matching it against a wider
-/// declared type (`T?`, an anonymous union) is `lower_widen`'s job once
-/// it's lifted into a `TypedExpr` via `TypeChecker::const_value_to_typed`.
+/// expression. `TypeChecker::eval_const` produces them; matching one
+/// against a wider declared type (`T?`, an anonymous union) is
+/// `lower_widen`'s job once it's lifted into a `TypedExpr` via
+/// `TypeChecker::const_value_to_typed`.
 #[derive(Debug, Clone, PartialEq)]
-enum ConstValue {
+pub enum ConstValue {
     Int(i64),
     Float(f64),
     Bool(bool),
     Str(String),
     None,
+    /// `[a, b]` — every element itself a constant.
+    List(Vec<ConstValue>),
+    /// A fieldless variant of a nominal union (`implicit_copy` of
+    /// `data Lint is implicit_copy`), so an annotation can take an
+    /// enum-like argument.
+    Variant { union: String, variant: String },
+    /// A type, in a const context (`T`, `f.type`, `Person`) — §4's "types
+    /// as const values, and only that". Never a runtime value.
+    Type(Type),
+    /// One field, from `fields(T)`: `owner` is the `struct_templates` key
+    /// (a struct's name, or `Union.Variant`), `ty` the field's concrete
+    /// type.
+    Field { owner: String, name: String, ty: Type },
+    /// One variant of a nominal union, from `variants(T)`.
+    VariantDesc { union: String, variant: String },
+    /// `x.annotation(#a)` when present: the recorded value.
+    Annotation(AnnotationValue),
 }
 
-/// Evaluate `e` as a `ConstValue`, or explain why it isn't one. Deliberately
-/// narrow — a literal, or unary `-` over a numeric literal — not a general
-/// const-evaluator: `DATA.md` Stage 6 states this restriction explicitly
-/// ("Fields must be literals; const-eval is restricted to literals
-/// initially"), and it's what lets an annotation/default value be validated
-/// with no dependency on scope, evaluation order, or codegen at all.
-fn eval_const_expr(e: &Expression) -> Result<ConstValue, String> {
-    const NOT_CONST: &str = "must be a literal constant (a number, string, true, false, or none)";
-    match e {
-        Expression::Literal(LiteralExpr { token }) => match token {
-            Token::Int(n) => Ok(ConstValue::Int(*n)),
-            Token::Float(f) => Ok(ConstValue::Float(*f)),
-            Token::True => Ok(ConstValue::Bool(true)),
-            Token::False => Ok(ConstValue::Bool(false)),
-            Token::String(s) => Ok(ConstValue::Str(s.clone())),
-            Token::None => Ok(ConstValue::None),
-            _ => Err(NOT_CONST.to_string()),
-        },
-        Expression::Unary(UnaryExpr { op: Token::Minus, expr }) => match &expr.item {
-            Expression::Literal(LiteralExpr { token: Token::Int(n) }) => Ok(ConstValue::Int(-n)),
-            Expression::Literal(LiteralExpr { token: Token::Float(f) }) => Ok(ConstValue::Float(-f)),
-            _ => Err(NOT_CONST.to_string()),
-        },
-        _ => Err(NOT_CONST.to_string()),
+impl ConstValue {
+    /// Whether this constant has a runtime representation. Descriptors
+    /// (types, fields, variants, annotation values) exist only at compile
+    /// time.
+    pub fn is_runtime(&self) -> bool {
+        match self {
+            ConstValue::Int(_) | ConstValue::Float(_) | ConstValue::Bool(_) | ConstValue::Str(_)
+            | ConstValue::None | ConstValue::Variant { .. } => true,
+            ConstValue::List(items) => items.iter().all(ConstValue::is_runtime),
+            ConstValue::Type(_) | ConstValue::Field { .. } | ConstValue::VariantDesc { .. }
+            | ConstValue::Annotation(_) => false,
+        }
+    }
+
+    /// How an expansion names this element in an error: *"expansion for
+    /// field `age`"*.
+    fn expansion_label(&self) -> String {
+        match self {
+            ConstValue::Field { name, .. } => format!("field `{}`", name),
+            ConstValue::VariantDesc { variant, .. } => format!("variant `{}`", variant),
+            ConstValue::Type(t) => format!("type `{}`", t),
+            other => format!("`{}`", other),
+        }
     }
 }
+
+impl Display for ConstValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConstValue::Int(n) => write!(f, "{}", n),
+            ConstValue::Float(x) => write!(f, "{:?}", x),
+            ConstValue::Bool(b) => write!(f, "{}", b),
+            ConstValue::Str(st) => write!(f, "{:?}", st),
+            ConstValue::None => write!(f, "none"),
+            ConstValue::List(items) => {
+                write!(f, "[")?;
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", it)?;
+                }
+                write!(f, "]")
+            }
+            ConstValue::Variant { union, variant } => write!(f, "{}.{}", union, variant),
+            ConstValue::Type(t) => write!(f, "{}", t),
+            ConstValue::Field { owner, name, .. } => write!(f, "{}.{}", owner, name),
+            ConstValue::VariantDesc { union, variant } => write!(f, "{}.{}", union, variant),
+            ConstValue::Annotation(a) => write!(f, "#{}", a.name),
+        }
+    }
+}
+
+/// What a validated annotation is attached to — the key of the annotation
+/// table (`plans/COMPTIME.md` §5). Field and variant owners use the same
+/// keys `struct_templates` does: a struct's own name, or `Union.Variant`
+/// for a variant's fields (common fields first, then its own).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AnnotationTarget {
+    /// A `data`/`error` declaration.
+    Type(String),
+    /// One field of a struct, or of a union variant (`owner` is
+    /// `Union.Variant`).
+    Field { owner: String, field: String },
+    /// A whole union variant: `data S is #a Circle(...) | ...`.
+    Variant { union: String, variant: String },
+    /// A `func` declaration, by its declared name.
+    Function(String),
+    /// One parameter of a `func` declaration, or of a trait/impl member
+    /// (`function` is then `Trait.member` / `Type.member`).
+    Param { function: String, param: String },
+    /// Any other statement (`let`, a block, an `annotation`/`trait`
+    /// declaration), by its span.
+    Statement(Span),
+}
+
+/// One validated annotation use: its declared name and every field's value
+/// (defaults filled in), in declared field order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationValue {
+    pub name: String,
+    pub fields: Vec<(String, ConstValue)>,
+}
+
+impl AnnotationValue {
+    pub fn get(&self, field: &str) -> Option<&ConstValue> {
+        self.fields.iter().find(|(n, _)| n == field).map(|(_, v)| v)
+    }
+}
+
+/// An annotation use collected while a block's declarations are hoisted,
+/// validated once every declaration it could name is registered — see
+/// `TypeChecker::hoist_declarations`.
+#[derive(Debug, Clone)]
+struct PendingAnnotation {
+    target: AnnotationTarget,
+    ann: AnnotationUse,
+    /// The annotated declaration's span: where errors point, and what
+    /// `#deny` covers.
+    span: Span,
+}
+
+/// A `const` declaration of the block being hoisted, evaluated on first
+/// use (an annotation argument or field default may name one declared
+/// further down) — see `TypeChecker::eval_const_name`.
+#[derive(Debug, Clone)]
+enum PendingConst {
+    Unevaluated { value: Spanned<Expression>, ty: Option<Spanned<TypeExpr>>, span: Span },
+    Evaluating,
+    Done(ConstValue, Type),
+}
+
+/// A generic `func` whose body uses compile-time constructs
+/// (`plans/COMPTIME.md` §3): kept untyped and type-checked afresh per
+/// instantiation (`TypeChecker::instantiate_template`), since `const if`
+/// may select code that only type-checks for some `T`.
+#[derive(Debug, Clone)]
+struct ComptimeTemplate {
+    /// The source name.
+    name: String,
+    /// Declared `<T, U>` names, in order.
+    binder_names: Vec<String>,
+    /// The scheme's binder `TypeVar` names, same order.
+    binder_vars: Vec<(String, Vec<Trait>)>,
+    /// The declaration, type parameters included.
+    func: FunctionExpr,
+    /// The declared signature over `binder_vars`.
+    scheme_ty: Type,
+    /// The scope at the declaration (froglang is declare-before-use), with
+    /// the template itself bound so it can recurse.
+    ctx: ScopeStack,
+    span: Span,
+}
+
+/// Declarations every checker starts with, written in froglang. The
+/// compiler consumes these annotations only through the annotation table,
+/// like any library would (`plans/COMPTIME.md` §5).
+const COMPILER_PRELUDE: &str = "data Lint is implicit_copy\n\
+                                annotation deny(lints: List<Lint>)\n";
 
 pub struct TypeChecker {
     /// Variable (value level) name -> Type, lexically scoped.
@@ -1075,10 +1218,44 @@ pub struct TypeChecker {
     /// declarations — name -> its field list, in declared order. Consulted
     /// by `validate_annotation_use` to typecheck a `#name(...)` use.
     annotation_defs: HashMap<String, Vec<(String, Type)>>,
-    /// Spans of the statements annotated `#deny(implicit-copy)` since the
+    /// Spans of the statements annotated `#deny(implicit_copy)` since the
     /// last `take_deny_copy_spans`: codegen turns any implicit copy inside
     /// one into an error.
     deny_copy_spans: Vec<Span>,
+    /// Every validated annotation use, by what it's attached to —
+    /// `plans/COMPTIME.md` §5. Reflection and the compiler's own consumers
+    /// (`#deny`) read it; nothing reads an annotation any other way.
+    annotation_table: HashMap<AnnotationTarget, Vec<AnnotationValue>>,
+    /// Uses collected by the current `hoist_declarations` call, not yet
+    /// validated. Always empty between calls.
+    pending_annotations: Vec<PendingAnnotation>,
+    /// The `const` declarations of the block `hoist_declarations` is
+    /// working on, by name. Always empty between calls.
+    pending_consts: HashMap<String, PendingConst>,
+    /// The block's constants once evaluated, for the caller of
+    /// `hoist_declarations` to bind in the block's own scope
+    /// (`bind_hoisted_consts`).
+    hoisted_consts: Vec<(String, Type, ConstValue)>,
+    /// Compile-time templates by symbol (`ComptimeTemplate`).
+    comptime_templates: HashMap<String, Rc<ComptimeTemplate>>,
+    /// Templates whose body annotations are already in the table: a later
+    /// instance re-validates them but doesn't record them again.
+    annotated_templates: std::collections::HashSet<String>,
+    /// Set while lowering a repeat instance of an annotated template.
+    skip_annotation_record: bool,
+    /// `template symbol|binder types` -> the instance's mangled name, for
+    /// every instance already lowered (in this entry or an earlier one).
+    comptime_instances: HashMap<String, String>,
+    /// Instances lowered during this entry, not yet spliced into it —
+    /// `monomorphize_generics` does that.
+    pending_instances: Vec<Spanned<TypedExpr>>,
+    /// An ordinary generic `func`'s declared `<T, U>` binders as scheme
+    /// `TypeVar` names, by template symbol — what explicit type arguments
+    /// (`f<Int>(...)`) bind, in order.
+    declared_binder_vars: HashMap<String, Vec<(String, Vec<Trait>)>>,
+    /// The source names of `declared_binder_vars`' binders (`T`), same
+    /// keys and order, for diagnostics.
+    declared_binder_names: HashMap<String, Vec<String>>,
     /// Which formatter `build_repr` is currently expanding — see
     /// `NotationMode`. Set by `desugar_notation` around each expansion.
     notation_mode: NotationMode,
@@ -1318,6 +1495,12 @@ pub struct TypeCheckerCheckpoint {
     annotation_defs: HashMap<String, Vec<(String, Type)>>,
     annotation_defaults: HashMap<String, HashMap<String, ConstValue>>,
     struct_field_defaults: HashMap<String, HashMap<String, ConstValue>>,
+    annotation_table: HashMap<AnnotationTarget, Vec<AnnotationValue>>,
+    comptime_templates: HashMap<String, Rc<ComptimeTemplate>>,
+    annotated_templates: std::collections::HashSet<String>,
+    comptime_instances: HashMap<String, String>,
+    declared_binder_vars: HashMap<String, Vec<(String, Vec<Trait>)>>,
+    declared_binder_names: HashMap<String, Vec<String>>,
 }
 
 impl Default for TypeChecker {
@@ -1413,15 +1596,22 @@ impl TypeChecker {
         Err(format!("Unknown trait '{}'", name))
     }
 
+    /// A checker with nothing registered but the built-in tables and
+    /// `ctx`'s bindings — what `empty`/`new` and the trait bootstrap build
+    /// on. The one place the full field list is spelled out.
+    fn blank(ctx: HashMap<String, Type>) -> Self {
+        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), pending_annotations: Vec::new(), pending_consts: HashMap::new(), hoisted_consts: Vec::new(), comptime_templates: HashMap::new(), annotated_templates: std::collections::HashSet::new(), skip_annotation_record: false, comptime_instances: HashMap::new(), pending_instances: Vec::new(), declared_binder_vars: HashMap::new(), declared_binder_names: HashMap::new(), notation_mode: NotationMode::Repr }
+    }
+
     pub fn empty() -> Self {
-        let mut tc = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), notation_mode: NotationMode::Repr };
+        let mut tc = TypeChecker::blank(HashMap::new());
         tc.seed_iterable_container_traits();
         tc.seed_base_prelude();
         tc
     }
 
     pub fn new() -> Self {
-        let mut tc = TypeChecker { ctx: ScopeStack::new(TypeChecker::default_context()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), notation_mode: NotationMode::Repr };
+        let mut tc = TypeChecker::blank(TypeChecker::default_context());
         tc.seed_iterable_container_traits();
         tc.seed_base_prelude();
         tc
@@ -1458,6 +1648,7 @@ impl TypeChecker {
     /// making that name cost a second import would be ceremony with
     /// nothing behind it.
     fn seed_base_prelude(&mut self) {
+        self.seed_compiler_prelude();
         // Same two fields, same meaning, deliberately not the same type:
         // `T | ReadError` and `T | JsonError` are different failures and a
         // `catch` should be able to tell them apart.
@@ -1467,6 +1658,23 @@ impl TypeChecker {
             self.struct_defs.insert(Type::strukt(name), fields);
             self.provides.insert(name.to_string(), vec![Trait::Error]);
         }
+    }
+
+    /// Register `COMPILER_PRELUDE`'s declarations (`#deny` and its `Lint`
+    /// type). Parsed once per process; hoisted per checker, like any
+    /// block's declarations. They lower to nothing, so nothing is emitted.
+    fn seed_compiler_prelude(&mut self) {
+        static CACHE: std::sync::OnceLock<Vec<Spanned<Expression>>> = std::sync::OnceLock::new();
+        let stmts = CACHE.get_or_init(|| {
+            let ast = crate::frontend::parser::Parser::parse(COMPILER_PRELUDE)
+                .expect("the compiler prelude must parse");
+            match ast.item {
+                Expression::Block(stmts) => stmts,
+                other => vec![Spanned::from(other, ast.span)],
+            }
+        });
+        let mut stmts = stmts.clone();
+        self.hoist_declarations(&mut stmts, false).expect("the compiler prelude must type-check");
     }
 
     /// `Iterable<Item>`/`Container<Item>` (`RANGES.md` Stage 2) — seeded by
@@ -1520,7 +1728,7 @@ impl TypeChecker {
                 Expression::Block(stmts) => stmts,
                 other => vec![Spanned::from(other, ast.span)],
             };
-            let mut boot = TypeChecker { ctx: ScopeStack::new(HashMap::new()), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), notation_mode: NotationMode::Repr };
+            let mut boot = TypeChecker::blank(HashMap::new());
             // `Num`, `Show` and `Error` are built in, so they are
             // unregistered for the hoist (which would reject redeclaring
             // them) and re-tagged afterward: only their member signatures
@@ -2156,6 +2364,12 @@ impl TypeChecker {
             annotation_defs: self.annotation_defs.clone(),
             annotation_defaults: self.annotation_defaults.clone(),
             struct_field_defaults: self.struct_field_defaults.clone(),
+            annotation_table: self.annotation_table.clone(),
+            comptime_templates: self.comptime_templates.clone(),
+            annotated_templates: self.annotated_templates.clone(),
+            comptime_instances: self.comptime_instances.clone(),
+            declared_binder_vars: self.declared_binder_vars.clone(),
+            declared_binder_names: self.declared_binder_names.clone(),
         }
     }
 
@@ -2186,6 +2400,17 @@ impl TypeChecker {
         self.annotation_defs = cp.annotation_defs;
         self.annotation_defaults = cp.annotation_defaults;
         self.struct_field_defaults = cp.struct_field_defaults;
+        self.annotation_table = cp.annotation_table;
+        self.pending_annotations.clear();
+        self.pending_consts.clear();
+        self.hoisted_consts.clear();
+        self.comptime_templates = cp.comptime_templates;
+        self.annotated_templates = cp.annotated_templates;
+        self.skip_annotation_record = false;
+        self.comptime_instances = cp.comptime_instances;
+        self.declared_binder_vars = cp.declared_binder_vars;
+        self.declared_binder_names = cp.declared_binder_names;
+        self.pending_instances.clear();
     }
 
     /// Install additional global bindings (host functions,
@@ -2289,6 +2514,20 @@ impl TypeChecker {
         if let Some(ty) = self.type_param_scope.get(name) {
             return Some(ty.clone());
         }
+        // A compile-time type in a type position (`plans/COMPTIME.md` §4):
+        // a `const` holding one, or a descriptor's member (`f.type`,
+        // `v.type`).
+        if let Some(v) = self.ctx.constant(name) {
+            return match v { ConstValue::Type(t) => Some(t.clone()), _ => None };
+        }
+        if let Some((root, path)) = name.split_once('.') {
+            if let Some(mut v) = self.ctx.constant(root).cloned() {
+                for member in path.split('.') {
+                    v = self.const_member(&v, member).ok()?;
+                }
+                return match v { ConstValue::Type(t) => Some(t), _ => None };
+            }
+        }
         match name {
             "Int"   => Some(Type::Int),
             "Float" => Some(Type::Float),
@@ -2390,6 +2629,18 @@ impl TypeChecker {
         // explicitly instead — this whole-union-to-union widening just
         // isn't implemented yet (unlike widening a single member in).
         if matches!(from, Type::Union(_)) {
+            // ...unless the union-typed value is *control flow* whose
+            // every leaf was itself just widened from a plain member —
+            // the nested `if a then E(..) else if b then F(..) else n`
+            // case, where the inner `if` joins to `Int | F` and the outer
+            // one then needs `Int | E | F`. No boxed value ever has to be
+            // re-tagged there: the widening distributes into the
+            // branches, each leaf's original `Widen` is peeled back off,
+            // and the plain member underneath is boxed straight into
+            // `target` under `target`'s own tag numbering.
+            if let Some(widened) = self.widen_into_branches(lowered, &target)? {
+                return Ok(widened);
+            }
             return Err(Spanned::from(TypeError {
                 msg: format!("widening a union-typed value ({}) into a different union ({}) is not yet supported", from, target)
             }, span));
@@ -2399,6 +2650,43 @@ impl TypeChecker {
             TypedExpr { id: 0, ty: target.clone(), kind: TypedExprKind::Widen { value: Box::new(lowered), tag: tag as u32 } },
             span,
         ))
+    }
+
+    /// `lower_widen`'s union-to-union fallback: push a widening into
+    /// `target` down through a union-typed node's control flow instead of
+    /// re-tagging the boxed value it produces. Handles exactly the node
+    /// shapes whose result is built from sub-expressions that each went
+    /// through `lower_widen` themselves:
+    ///
+    /// - `Widen { value, .. }` — the value underneath is a plain member;
+    ///   drop the old box and box it into `target` instead.
+    /// - `Conditional` with both branches (which is also what `match` and
+    ///   `if x is P then ..` desugar to) — widen each branch.
+    /// - `Block` — widen its tail expression, the block's value.
+    ///
+    /// Each recursion goes back through `lower_widen`, so a `Never` branch
+    /// stays `Never`, a branch that's a plain member is boxed directly, and
+    /// a leaf that's union-typed for any other reason (a variable, a call)
+    /// still gets the "not yet supported" rejection, naming that leaf.
+    /// `None` when `lowered` isn't one of these shapes at all.
+    fn widen_into_branches(&self, lowered: Spanned<TypedExpr>, target: &Type) -> Result<Option<Spanned<TypedExpr>>, Spanned<TypeError>> {
+        let span = lowered.span;
+        let id = lowered.item.id;
+        let kind = match lowered.item.kind {
+            TypedExprKind::Widen { value, .. } => return self.lower_widen(*value, target).map(Some),
+            TypedExprKind::Conditional { cond, true_branch, false_branch: Some(fb) } => TypedExprKind::Conditional {
+                cond,
+                true_branch:  Box::new(self.lower_widen(*true_branch, target)?),
+                false_branch: Some(Box::new(self.lower_widen(*fb, target)?)),
+            },
+            TypedExprKind::Block(mut stmts) if !stmts.is_empty() => {
+                let tail = stmts.pop().expect("checked non-empty");
+                stmts.push(self.lower_widen(tail, target)?);
+                TypedExprKind::Block(stmts)
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(Spanned::from(TypedExpr { id, ty: target.clone(), kind }, span)))
     }
 
     /// Type-check *and* lower `expr` against a known expected type — the
@@ -3737,7 +4025,7 @@ impl TypeChecker {
                 msg: format!("Parameter '{}' of trait member '{}' needs a type annotation", p.name, sig.name)
             }, span))?;
             Self::substitute_self_expr(&mut ty, self_expr);
-            params.push(Parameter { name: p.name.clone(), ty: Some(ty), mutable: p.mutable });
+            params.push(Parameter { name: p.name.clone(), ty: Some(ty), mutable: p.mutable, annotations: p.annotations.clone() });
         }
         let return_type = sig.decl.return_type.clone().map(|mut rt| {
             Self::substitute_self_expr(&mut rt, self_expr);
@@ -4146,6 +4434,13 @@ impl TypeChecker {
                             }, s.span));
                         }
                         seen_variants.insert(v.name.clone(), s.span);
+                        for ann in &v.annotations {
+                            self.pending_annotations.push(PendingAnnotation {
+                                target: AnnotationTarget::Variant { union: d.name.clone(), variant: v.name.clone() },
+                                ann: ann.clone(),
+                                span: s.span,
+                            });
+                        }
                         let mut vfields: Vec<(String, Type)> = Vec::with_capacity(v.fields.len());
                         for (i, p) in v.fields.iter().enumerate() {
                             let ty = self.resolve_type_expr(&p.ty)?;
@@ -4253,7 +4548,11 @@ impl TypeChecker {
     fn register_field_extras(&mut self, kind_name: &str, raw_fields: &[FieldDecl], resolved: &[(String, Type)]) -> Result<(), Spanned<TypeError>> {
         for (p, (fname, fty)) in raw_fields.iter().zip(resolved.iter()) {
             for ann in &p.annotations {
-                self.validate_annotation_use(ann, p.ty.span)?;
+                self.pending_annotations.push(PendingAnnotation {
+                    target: AnnotationTarget::Field { owner: kind_name.to_string(), field: fname.clone() },
+                    ann: ann.clone(),
+                    span: p.ty.span,
+                });
             }
             if let Some(default_expr) = &p.default {
                 // A field whose declared type is (or contains) one of the
@@ -4273,7 +4572,7 @@ impl TypeChecker {
                         msg: format!("field '{}' of {} has a generic type, so it cannot have a default value", fname, kind_name)
                     }, default_expr.span));
                 }
-                let cv = eval_const_expr(&default_expr.item).map_err(|msg| Spanned::from(TypeError {
+                let cv = self.eval_const(&default_expr.item).map_err(|msg| Spanned::from(TypeError {
                     msg: format!("default value for field '{}' of {}: {}", fname, kind_name, msg)
                 }, default_expr.span))?;
                 self.widen_const_checked(&cv, fty, default_expr.span).map_err(|e| Spanned::from(TypeError {
@@ -4290,12 +4589,12 @@ impl TypeChecker {
     /// `annotation_defaults`, so a `#name(...)` use anywhere in the same
     /// block — including one that appears *before* its declaration,
     /// exactly like `data` — resolves. Must run before
-    /// `strip_and_validate_annotations`, which is what actually validates
+    /// `collect_annotations`, which is what actually validates
     /// uses against what's registered here.
     fn hoist_annotation_decls(&mut self, stmts: &[Spanned<Expression>]) -> Result<(), Spanned<TypeError>> {
         for s in stmts {
             // Look through any `#ann` wrapper: this pass runs *before*
-            // `strip_and_validate_annotations` (it has to — that pass
+            // `collect_annotations` (it has to — that pass
             // validates uses against what this one registers), so an
             // `annotation` declaration that itself carries an annotation
             // is still wrapped in `Decorated` here. Missing it would
@@ -4329,7 +4628,7 @@ impl TypeChecker {
                     }
                     let ty = self.resolve_type_expr(&f.ty)?;
                     if let Some(default_expr) = &f.default {
-                        let cv = eval_const_expr(&default_expr.item).map_err(|msg| Spanned::from(TypeError {
+                        let cv = self.eval_const(&default_expr.item).map_err(|msg| Spanned::from(TypeError {
                             msg: format!("default value for annotation field '{}': {}", fname, msg)
                         }, default_expr.span))?;
                         self.widen_const_checked(&cv, &ty, default_expr.span).map_err(|e| Spanned::from(TypeError {
@@ -4346,58 +4645,586 @@ impl TypeChecker {
         Ok(())
     }
 
-    /// Second pass: unwrap every `Expression::Decorated(annotations,
-    /// target)` in `stmts` back into its bare `target`, validating each
-    /// annotation against `annotation_defs` on the way. Runs once,
-    /// directly on the block's own top-level statement list (never
-    /// recurses into nested blocks — `check_and_lower_entry`/`lower_block`
-    /// call this and `hoist_annotation_decls` at their own level, same as
-    /// `hoist_data_decls`), so every hoist/lower pass downstream sees only
-    /// the plain `DataDecl`/`Assign`/etc nodes it already knows how to
-    /// handle — no call site anywhere else needs to know `Decorated`
-    /// exists.
-    fn strip_and_validate_annotations(&mut self, stmts: &mut [Spanned<Expression>]) -> Result<(), Spanned<TypeError>> {
+    /// Register everything a block declares, in the order the
+    /// declarations can depend on each other, before any statement of it is
+    /// lowered — shared by `check_and_lower_entry` and `lower_block`.
+    ///
+    /// Annotation uses are only *collected* while types are hoisted
+    /// (`collect_annotations`, `register_field_extras`, the variant loop of
+    /// `hoist_data_decls`) and validated at the end, once both every `data`
+    /// type and every `annotation` declaration of the block is known: an
+    /// annotation field can be typed by a union declared beside it
+    /// (`annotation deny(lints: List<Lint>)`), and an argument can name one
+    /// of its variants.
+    fn hoist_declarations(&mut self, stmts: &mut Vec<Spanned<Expression>>, nested: bool) -> Result<(), Spanned<TypeError>> {
+        self.pending_annotations.clear();
+        self.pending_consts.clear();
+        self.hoisted_consts.clear();
+        let result = (|| {
+            self.collect_annotations(stmts, nested);
+            self.collect_consts(stmts)?;
+            self.hoist_trait_names(stmts)?;
+            self.hoist_data_decls(stmts)?;
+            self.hoist_annotation_decls(stmts)?;
+            self.validate_pending_annotations()?;
+            self.evaluate_pending_consts()?;
+            self.hoist_trait_members(stmts)?;
+            self.expand_impls(stmts)
+        })();
+        self.pending_annotations.clear();
+        self.pending_consts.clear();
+        if result.is_err() { self.hoisted_consts.clear(); }
+        result
+    }
+
+    /// Queue every `const NAME = expr` statement of the block, so a
+    /// constant can be named before its declaration in any const context
+    /// of the same block. Two in one block is an error.
+    fn collect_consts(&mut self, stmts: &[Spanned<Expression>]) -> Result<(), Spanned<TypeError>> {
+        for s in stmts {
+            let Expression::Assign(a) = &s.item else { continue };
+            if a.decl != Some(Mutability::Const) { continue; }
+            let Some(name) = a.target.item.get_identifier() else { continue };
+            if self.pending_consts.contains_key(name) {
+                return Err(Spanned::from(TypeError { msg: format!("constant '{}' is declared twice", name) }, s.span));
+            }
+            self.pending_consts.insert(name.to_string(), PendingConst::Unevaluated {
+                value: (*a.value).clone(),
+                ty: a.typ.clone(),
+                span: s.span,
+            });
+        }
+        Ok(())
+    }
+
+    /// Force every queued constant not yet demanded, and hand the results
+    /// to `hoisted_consts` in declaration-independent (name) order.
+    fn evaluate_pending_consts(&mut self) -> Result<(), Spanned<TypeError>> {
+        let mut names: Vec<String> = self.pending_consts.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            if let Some(PendingConst::Unevaluated { span, .. }) = self.pending_consts.get(&name) {
+                let span = *span;
+                self.eval_const_name(&name).map_err(|msg| Spanned::from(TypeError { msg }, span))?;
+            }
+            if let Some(PendingConst::Done(v, t)) = self.pending_consts.get(&name) {
+                self.hoisted_consts.push((name, t.clone(), v.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind the constants the last `hoist_declarations` evaluated, in the
+    /// current scope.
+    fn bind_hoisted_consts(&mut self, consts: Vec<(String, Type, ConstValue)>) {
+        for (name, ty, value) in consts {
+            self.ctx.insert_const(name, ty, value);
+        }
+    }
+
+    /// Evaluate a `const` declaration's value and check it against its
+    /// declared type, if any: `(value, the binding's type)`. An `Int`
+    /// declared `Float` is stored as the `Float`.
+    fn eval_const_decl(&mut self, value: &Spanned<Expression>, ty: Option<&Spanned<TypeExpr>>) -> Result<(ConstValue, Type), Spanned<TypeError>> {
+        let v = self.eval_const(&value.item).map_err(|msg| Spanned::from(TypeError { msg }, value.span))?;
+        match ty {
+            Some(t) => {
+                let declared = self.resolve_type_expr(t)?;
+                self.widen_const_checked(&v, &declared, value.span)?;
+                let v = match (v, self.lookup(&declared)) {
+                    (ConstValue::Int(n), Type::Float) => ConstValue::Float(n as f64),
+                    (v, _) => v,
+                };
+                Ok((v, declared))
+            }
+            None => {
+                let natural = self.const_value_to_typed(&v, value.span).item.ty;
+                Ok((v, natural))
+            }
+        }
+    }
+
+    /// Unwrap every `Expression::Decorated(annotations, target)` in `stmts`
+    /// back into its bare `target`, queueing each use (and each annotated
+    /// parameter of a declared function or trait/impl member) onto
+    /// `pending_annotations`. Runs over the block's own top-level statement
+    /// list only — a nested block runs its own `hoist_declarations` — so
+    /// every pass downstream sees only the plain `DataDecl`/`Assign`/etc
+    /// nodes it already knows how to handle.
+    ///
+    /// `nested` is true for a block inside a function body or expression:
+    /// a function declared there is keyed by its span (its parameters by
+    /// `name@span`), so it neither replaces nor collides with the
+    /// top-level function of the same name.
+    fn collect_annotations(&mut self, stmts: &mut [Spanned<Expression>], nested: bool) {
         for s in stmts.iter_mut() {
+            let mut anns = Vec::new();
             // `while`, not `if`: annotations can nest (an annotated
             // `annotation` declaration, most concretely), and every layer
-            // has to be validated and unwrapped for the passes downstream
-            // to see the plain node.
+            // has to be unwrapped for the passes downstream to see the
+            // plain node.
             while matches!(s.item, Expression::Decorated(_)) {
                 let placeholder = Expression::Literal(LiteralExpr { token: Token::None });
                 let taken = std::mem::replace(&mut s.item, placeholder);
                 let Expression::Decorated(d) = taken else { unreachable!("just checked above") };
-                for ann in &d.annotations {
-                    if ann.name == "deny" {
-                        self.validate_deny(ann, s.span)?;
-                    } else {
-                        self.validate_annotation_use(ann, s.span)?;
-                    }
-                }
+                anns.extend(d.annotations);
                 s.item = d.target.item;
             }
+            let mut target = Self::annotation_target_of(&s.item, s.span);
+            let mut param_owner = None;
+            if nested {
+                if let AnnotationTarget::Function(name) = &target {
+                    param_owner = Some(format!("{}@{:?}", name, s.span));
+                    target = AnnotationTarget::Statement(s.span);
+                }
+            }
+            // A redeclared top-level function (a later REPL entry) replaces
+            // its annotations rather than accumulating them.
+            if let AnnotationTarget::Function(name) = &target {
+                let name = name.clone();
+                let stale = self.annotation_table.keys().any(|k| match k {
+                    AnnotationTarget::Function(f) => *f == name,
+                    AnnotationTarget::Param { function, .. } => *function == name,
+                    _ => false,
+                });
+                if stale { self.annotation_table.retain(|k, _| match k {
+                    AnnotationTarget::Function(f) => *f != name,
+                    AnnotationTarget::Param { function, .. } => *function != name,
+                    _ => true,
+                }); }
+            }
+            for ann in anns {
+                self.pending_annotations.push(PendingAnnotation { target: target.clone(), ann, span: s.span });
+            }
+            self.collect_param_annotations(&s.item, s.span, param_owner.as_deref());
+        }
+    }
+
+    /// The table key for an annotation on statement `item`.
+    fn annotation_target_of(item: &Expression, span: Span) -> AnnotationTarget {
+        match item {
+            Expression::DataDecl(d) => AnnotationTarget::Type(d.name.clone()),
+            Expression::Assign(a) if matches!(a.value.item, Expression::Function(_)) => match a.target.item.get_identifier() {
+                Some(name) => AnnotationTarget::Function(name.to_string()),
+                None => AnnotationTarget::Statement(span),
+            },
+            _ => AnnotationTarget::Statement(span),
+        }
+    }
+
+    /// Queue the parameter annotations of every function `item` declares:
+    /// a `func`, or the members of a `trait`, an inline `provides { ... }`
+    /// body, or a standalone `provides ... for T { ... }`.
+    fn collect_param_annotations(&mut self, item: &Expression, span: Span, owner_override: Option<&str>) {
+        let queue = |pending: &mut Vec<PendingAnnotation>, function: &str, params: &[Parameter]| {
+            for p in params {
+                for ann in &p.annotations {
+                    pending.push(PendingAnnotation {
+                        target: AnnotationTarget::Param { function: function.to_string(), param: p.name.clone() },
+                        ann: ann.clone(),
+                        span,
+                    });
+                }
+            }
+        };
+        let member_fns = |members: &[Spanned<Expression>]| -> Vec<(String, Vec<Parameter>)> {
+            members.iter().filter_map(|m| match &m.item {
+                Expression::Assign(a) => match (&a.value.item, a.target.item.get_identifier()) {
+                    (Expression::Function(f), Some(n)) => Some((n.to_string(), f.params.clone())),
+                    _ => None,
+                },
+                _ => None,
+            }).collect()
+        };
+        match item {
+            Expression::Assign(a) => {
+                if let (Expression::Function(f), Some(name)) = (&a.value.item, a.target.item.get_identifier()) {
+                    queue(&mut self.pending_annotations, owner_override.unwrap_or(name), &f.params);
+                }
+            }
+            Expression::TraitDecl(t) => {
+                for m in &t.members {
+                    queue(&mut self.pending_annotations, &format!("{}.{}", t.name, m.name), &m.params);
+                }
+            }
+            Expression::DataDecl(d) => {
+                for (n, params) in member_fns(&d.members) {
+                    queue(&mut self.pending_annotations, &format!("{}.{}", d.name, n), &params);
+                }
+            }
+            Expression::ImplDecl(i) => {
+                let owner = i.self_ty.item.to_string();
+                for (n, params) in member_fns(&i.members) {
+                    queue(&mut self.pending_annotations, &format!("{}.{}", owner, n), &params);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Validate every queued use against its declaration and record it in
+    /// `annotation_table`. The compiler's own consumer, `#deny`, reads the
+    /// recorded value here: a `lints` list holding `implicit_copy` marks
+    /// the annotated declaration's span.
+    fn validate_pending_annotations(&mut self) -> Result<(), Spanned<TypeError>> {
+        let pending = std::mem::take(&mut self.pending_annotations);
+        for p in pending {
+            let value = self.validate_annotation_use(&p.ann, p.span)?;
+            if self.skip_annotation_record { continue; }
+            if value.name == "deny" {
+                if let Some(ConstValue::List(lints)) = value.get("lints") {
+                    if lints.iter().any(|l| matches!(l, ConstValue::Variant { variant, .. } if variant == "implicit_copy")) {
+                        self.deny_copy_spans.push(p.span);
+                    }
+                }
+            }
+            self.annotation_table.entry(p.target).or_default().push(value);
         }
         Ok(())
     }
 
-    /// `#deny(lint)` — the one built-in annotation. The only lint is
-    /// `implicit-copy`; the statement it decorates is recorded in
-    /// `deny_copy_spans`.
-    fn validate_deny(&mut self, ann: &AnnotationUse, span: Span) -> Result<(), Spanned<TypeError>> {
-        if ann.args.is_empty() {
-            return Err(Spanned::from(TypeError { msg: "#deny needs a lint name, e.g. #deny(implicit-copy)".to_string() }, span));
+    /// Every annotation recorded on `target`, in source order.
+    pub fn annotations_on(&self, target: &AnnotationTarget) -> &[AnnotationValue] {
+        self.annotation_table.get(target).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The whole annotation table (`plans/DATA.md` stage 7's host exposure
+    /// reads this).
+    pub fn annotation_table(&self) -> &HashMap<AnnotationTarget, Vec<AnnotationValue>> {
+        &self.annotation_table
+    }
+
+    /// Evaluate `e` as a `ConstValue`, or explain why it isn't one
+    /// (`plans/COMPTIME.md` §3's *evaluation*: literals, operators and
+    /// other constants, no function calls). Covers literals, list
+    /// literals, constant names (`const` declarations and fieldless union
+    /// variants), unary `-`/`not`, arithmetic, comparisons, `and`/`or`,
+    /// `Str + Str` and interpolated strings of constants.
+    fn eval_const(&mut self, e: &Expression) -> Result<ConstValue, String> {
+        const NOT_CONST: &str = "must be a constant: a literal, a list, a `const`, a fieldless variant, or operators over those";
+        match e {
+            Expression::Literal(LiteralExpr { token }) => match token {
+                Token::Int(n) => Ok(ConstValue::Int(*n)),
+                Token::Float(f) => Ok(ConstValue::Float(*f)),
+                Token::Inf => Ok(ConstValue::Float(f64::INFINITY)),
+                Token::Nan => Ok(ConstValue::Float(f64::NAN)),
+                Token::True => Ok(ConstValue::Bool(true)),
+                Token::False => Ok(ConstValue::Bool(false)),
+                Token::String(s) => Ok(ConstValue::Str(s.clone())),
+                Token::None => Ok(ConstValue::None),
+                Token::Identifier(name) => self.eval_const_name(name),
+                _ => Err(NOT_CONST.to_string()),
+            },
+            Expression::Unary(UnaryExpr { op, expr }) => match (op, self.eval_const(&expr.item)?) {
+                (Token::Minus, ConstValue::Int(n)) => n.checked_neg().map(ConstValue::Int).ok_or_else(|| "integer overflow in a constant".to_string()),
+                (Token::Minus, ConstValue::Float(f)) => Ok(ConstValue::Float(-f)),
+                (Token::Not, ConstValue::Bool(b)) => Ok(ConstValue::Bool(!b)),
+                (op, v) => Err(format!("can't apply `{}` to the constant {}", Self::op_text(op), v)),
+            },
+            Expression::Tuple(items) => items.iter().map(|it| self.eval_const(&it.item)).collect::<Result<Vec<_>, _>>().map(ConstValue::List),
+            Expression::Interp(parts) => {
+                let mut out = String::new();
+                for p in parts {
+                    match self.eval_const(&p.item)? {
+                        ConstValue::Str(s) => out.push_str(&s),
+                        ConstValue::Int(n) => out.push_str(&n.to_string()),
+                        ConstValue::Bool(b) => out.push_str(&b.to_string()),
+                        v => return Err(format!("can't interpolate the constant {} into a constant string", v)),
+                    }
+                }
+                Ok(ConstValue::Str(out))
+            }
+            // `#deny(implicit-copy)` was the old, dashed spelling.
+            Expression::Binary(BinaryExpr { op: Token::Minus, left, right })
+                if left.item.get_identifier().is_some() && right.item.get_identifier().is_some()
+                    && self.eval_const(&left.item).is_err() =>
+            {
+                let (l, r) = (left.item.get_identifier().unwrap(), right.item.get_identifier().unwrap());
+                Err(format!("`{}-{}` is not a name; did you mean `{}_{}`?", l, r, l, r))
+            }
+            Expression::Binary(BinaryExpr { op, left, right }) => {
+                let l = self.eval_const(&left.item)?;
+                // `and`/`or` short-circuit, as at runtime.
+                match (op, &l) {
+                    (Token::And, ConstValue::Bool(false)) => return Ok(ConstValue::Bool(false)),
+                    (Token::Or, ConstValue::Bool(true)) => return Ok(ConstValue::Bool(true)),
+                    _ => {}
+                }
+                let r = self.eval_const(&right.item)?;
+                Self::eval_const_binary(op, l, r)
+            }
+            Expression::Call(c) => self.eval_const_call(c),
+            Expression::FieldAccess(fa) => {
+                let target = self.eval_const(&fa.target.item)?;
+                self.const_member(&target, &fa.field)
+            }
+            // `T is Int`, `f.type is Str`: a subtype test on types.
+            Expression::IsPattern(ip) if ip.pattern.binds.is_empty() => {
+                let ConstValue::Type(t) = self.eval_const(&ip.subject.item)? else {
+                    return Err("`is` in a constant tests a type: `T is Int`, `f.type is Str`".to_string());
+                };
+                let name = match &ip.pattern.path {
+                    Some(path) => format!("{}.{}", path, ip.pattern.variant),
+                    None => ip.pattern.variant.clone(),
+                };
+                let t = self.lookup(&t);
+                if let Some(pt) = self.resolve_type_name(&name) {
+                    let pt = self.lookup(&pt);
+                    return Ok(ConstValue::Bool(t == pt || self.is_subtype(&t, &pt)));
+                }
+                // A generic type's bare name tests the constructor:
+                // `f.type is List`.
+                if name == "List" || name == "Dict" || self.struct_type_params.contains_key(&name) {
+                    return Ok(ConstValue::Bool(matches!(&t, Type::Named { name: n, .. } if *n == name)));
+                }
+                Err(format!("unknown type '{}'", name))
+            }
+            Expression::AnnotationRef(name) => Err(format!(
+                "`#{}` names an annotation, not a value; use it as `x.has(#{})` or `x.annotation(#{})`", name, name, name)),
+            _ => Err(NOT_CONST.to_string()),
         }
-        for arg in &ann.args {
-            match arg.item.get_identifier() {
-                Some("implicit-copy") => self.deny_copy_spans.push(span),
-                _ => return Err(Spanned::from(TypeError {
-                    msg: "unknown lint in #deny(...); the only lint is `implicit-copy`".to_string()
-                }, arg.span)),
+    }
+
+    /// The reflection calls (`plans/COMPTIME.md` §4): `fields(T)`,
+    /// `variants(T)`, and `x.has(#a)` / `x.annotation(#a)` on a type, field
+    /// or variant. No other call is evaluated at compile time.
+    fn eval_const_call(&mut self, c: &CallExpr) -> Result<ConstValue, String> {
+        if let Some(name) = c.callable.item.get_identifier() {
+            if matches!(name, "fields" | "variants") && !self.ctx.contains_key(name) {
+                let [arg] = c.args.as_slice() else { return Err(format!("{}(T) takes one type", name)) };
+                let ConstValue::Type(t) = self.eval_const(&arg.item)? else {
+                    return Err(format!("{}(...) takes a type, e.g. {}(T)", name, name));
+                };
+                let t = self.lookup(&t);
+                return if name == "fields" { self.reflect_fields(&t) } else { self.reflect_variants(&t) };
             }
         }
-        Ok(())
+        if let Expression::FieldAccess(fa) = &c.callable.item {
+            if matches!(fa.field.as_str(), "has" | "annotation") {
+                let [arg] = c.args.as_slice() else { return Err(format!(".{}(#a) takes one annotation", fa.field)) };
+                let Expression::AnnotationRef(ann) = &arg.item else {
+                    return Err(format!(".{}(...) takes an annotation, e.g. .{}(#column)", fa.field, fa.field));
+                };
+                if !self.annotation_defs.contains_key(ann) {
+                    return Err(format!("unknown annotation '#{}' — no `annotation {}(...)` is declared", ann, ann));
+                }
+                let subject = self.eval_const(&fa.target.item)?;
+                let target = self.annotation_target_of_const(&subject)?;
+                let found = self.annotations_on(&target).iter().find(|a| a.name == *ann).cloned();
+                return Ok(match (fa.field.as_str(), found) {
+                    ("has", f) => ConstValue::Bool(f.is_some()),
+                    (_, Some(a)) => ConstValue::Annotation(a),
+                    (_, None) => ConstValue::None,
+                });
+            }
+        }
+        Err("function calls are not evaluated at compile time; a constant may use only literals, constants, operators and reflection (`fields`, `variants`, `.has`, `.annotation`)".to_string())
     }
 
-    /// The spans `#deny(implicit-copy)` has covered since the last call.
+    /// `fields(T)`: a struct's fields in declared order — for a union
+    /// variant's struct (`Shape.Circle`), the common fields then its own.
+    fn reflect_fields(&self, t: &Type) -> Result<ConstValue, String> {
+        let is_union = self.union_defs.values().any(|d| d.ty == *t);
+        let not_struct = || format!("fields(T) needs a struct type; {} is not one{}", self.type_label(t),
+            if is_union { " (it's a union: use variants(T))" } else { "" });
+        let Type::Named { name, args } = t else { return Err(not_struct()) };
+        let Some(template) = self.struct_templates.get(name) else { return Err(not_struct()) };
+        let tys = self.struct_field_types(name, args);
+        Ok(ConstValue::List(template.iter().zip(tys).map(|((fname, _), ty)| ConstValue::Field {
+            owner: name.clone(), name: fname.clone(), ty,
+        }).collect()))
+    }
+
+    /// `variants(T)`: a nominal union's variants in declared order.
+    fn reflect_variants(&self, t: &Type) -> Result<ConstValue, String> {
+        let union = self.union_defs.iter().find(|(_, d)| d.ty == *t).map(|(n, _)| n.clone())
+            .ok_or_else(|| format!("variants(T) needs a nominal union type (`data T is A | B`), not {}", t))?;
+        let def = &self.union_defs[&union];
+        Ok(ConstValue::List(def.variants.iter().map(|(v, _)| ConstValue::VariantDesc { union: union.clone(), variant: v.clone() }).collect()))
+    }
+
+    /// The annotation-table key a type/field/variant descriptor reads.
+    fn annotation_target_of_const(&self, v: &ConstValue) -> Result<AnnotationTarget, String> {
+        match v {
+            ConstValue::Type(t) => match self.lookup(t) {
+                Type::Named { name, .. } => Ok(match name.split_once('.') {
+                    Some((union, variant)) if self.union_defs.contains_key(union) =>
+                        AnnotationTarget::Variant { union: union.to_string(), variant: variant.to_string() },
+                    _ => AnnotationTarget::Type(name),
+                }),
+                Type::Union(_) => self.union_defs.iter().find(|(_, d)| d.ty == *t).map(|(n, _)| AnnotationTarget::Type(n.clone()))
+                    .ok_or_else(|| format!("{} is not a declared type, so it has no annotations", t)),
+                other => Err(format!("{} is not a declared type, so it has no annotations", other)),
+            },
+            ConstValue::Field { owner, name, .. } => Ok(AnnotationTarget::Field { owner: owner.clone(), field: name.clone() }),
+            ConstValue::VariantDesc { union, variant } => Ok(AnnotationTarget::Variant { union: union.clone(), variant: variant.clone() }),
+            other => Err(format!("{} has no annotations", other)),
+        }
+    }
+
+    /// A type as a diagnostic should name it: a nominal union by its
+    /// declared name rather than its member list.
+    fn type_label(&self, t: &Type) -> String {
+        let t = self.lookup(t);
+        match &t {
+            Type::Union(_) => self.union_defs.iter().find(|(_, d)| d.ty == t)
+                .map(|(n, _)| Self::declared_name(n)).unwrap_or_else(|| t.to_string()),
+            Type::Named { name, args } if args.is_empty() => Self::declared_name(name),
+            _ => t.to_string(),
+        }
+    }
+
+    /// A declaration's name as its source spelled it: without the
+    /// `__modN__` prefix `frontend::modules` gives everything a module
+    /// declares (each dotted segment separately, for `Union.Variant`).
+    fn declared_name(name: &str) -> String {
+        name.split('.').map(|seg| match seg.strip_prefix("__mod").and_then(|r| r.split_once("__")) {
+            Some((n, rest)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => rest,
+            _ => seg,
+        }).collect::<Vec<_>>().join(".")
+    }
+
+    /// `x.member` on a constant: a descriptor's members (§4's table), an
+    /// annotation value's fields, or a list's `len`.
+    fn const_member(&self, v: &ConstValue, member: &str) -> Result<ConstValue, String> {
+        let unknown = || format!("{} has no member '{}'", v, member);
+        match (v, member) {
+            (ConstValue::Type(t), "name") => Ok(ConstValue::Str(match self.lookup(t) {
+                Type::Named { name, .. } => Self::declared_name(&name),
+                Type::Union(_) => self.union_defs.iter().find(|(_, d)| d.ty == *t).map(|(n, _)| Self::declared_name(n)).unwrap_or_else(|| t.to_string()),
+                other => other.to_string(),
+            })),
+            (ConstValue::Field { name, .. }, "name") => Ok(ConstValue::Str(name.clone())),
+            (ConstValue::Field { ty, .. }, "type") => Ok(ConstValue::Type(ty.clone())),
+            (ConstValue::Field { owner, name, .. }, "default") => Ok(self.struct_field_defaults.get(owner)
+                .and_then(|m| m.get(name)).cloned().unwrap_or(ConstValue::None)),
+            (ConstValue::VariantDesc { variant, .. }, "name") => Ok(ConstValue::Str(Self::declared_name(variant))),
+            (ConstValue::VariantDesc { union, variant }, "type") => Ok(ConstValue::Type(Type::strukt(format!("{}.{}", union, variant)))),
+            (ConstValue::Annotation(a), field) => a.get(field).cloned()
+                .ok_or_else(|| format!("annotation '#{}' has no field '{}'", a.name, field)),
+            (ConstValue::None, _) => Err(format!(
+                "can't read '.{}' of none — an absent `.annotation(#a)` is none; test `.has(#a)` first", member)),
+            (ConstValue::List(items), "len") => Ok(ConstValue::Int(items.len() as i64)),
+            _ => Err(unknown()),
+        }
+    }
+
+    fn op_text(op: &Token) -> &'static str {
+        match op {
+            Token::Plus => "+", Token::Minus => "-", Token::Star => "*", Token::Slash => "/",
+            Token::EqEq => "==", Token::NotEq => "!=", Token::Lt => "<", Token::Gt => ">",
+            Token::LtEq => "<=", Token::GtEq => ">=", Token::And => "and", Token::Or => "or",
+            Token::Not => "not", _ => "this operator",
+        }
+    }
+
+    /// One binary operator over two constants, with the runtime's
+    /// semantics: `Int` op `Float` promotes, `Int / Int` truncates,
+    /// overflow and division by zero are compile errors.
+    fn eval_const_binary(op: &Token, l: ConstValue, r: ConstValue) -> Result<ConstValue, String> {
+        use ConstValue as C;
+        let overflow = || "integer overflow in a constant".to_string();
+        let as_f = |v: &C| match v { C::Int(n) => Some(*n as f64), C::Float(f) => Some(*f), _ => None };
+        let cmp = |o: std::cmp::Ordering| -> bool {
+            match op {
+                Token::Lt => o.is_lt(), Token::Gt => o.is_gt(), Token::LtEq => o.is_le(), Token::GtEq => o.is_ge(),
+                _ => unreachable!("only called for an ordering operator"),
+            }
+        };
+        match (op, &l, &r) {
+            (Token::Plus, C::Int(a), C::Int(b)) => a.checked_add(*b).map(C::Int).ok_or_else(overflow),
+            (Token::Minus, C::Int(a), C::Int(b)) => a.checked_sub(*b).map(C::Int).ok_or_else(overflow),
+            (Token::Star, C::Int(a), C::Int(b)) => a.checked_mul(*b).map(C::Int).ok_or_else(overflow),
+            (Token::Slash, C::Int(_), C::Int(0)) => Err("division by zero in a constant".to_string()),
+            (Token::Slash, C::Int(a), C::Int(b)) => a.checked_div(*b).map(C::Int).ok_or_else(overflow),
+            (Token::Plus | Token::Minus | Token::Star | Token::Slash, _, _) if as_f(&l).is_some() && as_f(&r).is_some() => {
+                let (a, b) = (as_f(&l).unwrap(), as_f(&r).unwrap());
+                Ok(C::Float(match op { Token::Plus => a + b, Token::Minus => a - b, Token::Star => a * b, _ => a / b }))
+            }
+            (Token::Plus, C::Str(a), C::Str(b)) => Ok(C::Str(format!("{}{}", a, b))),
+            (Token::Plus, C::List(a), C::List(b)) => Ok(C::List(a.iter().chain(b.iter()).cloned().collect())),
+            (Token::EqEq | Token::NotEq, _, _) => {
+                // The runtime types `==` over one type (`none` joins any
+                // optional), so differing kinds are an error here too.
+                let kind = |v: &C| -> String { match v {
+                    C::Int(_) => "Int".into(), C::Float(_) => "Float".into(), C::Bool(_) => "Bool".into(),
+                    C::Str(_) => "Str".into(), C::None => "None".into(), C::List(_) => "List".into(),
+                    C::Variant { union, .. } => union.clone(), C::Type(_) => "Type".into(),
+                    C::Field { .. } => "Field".into(), C::VariantDesc { .. } => "Variant".into(),
+                    C::Annotation(_) => "Annotation".into(),
+                } };
+                let (kl, kr) = (kind(&l), kind(&r));
+                if kl != kr && !matches!(l, C::None) && !matches!(r, C::None) {
+                    return Err(format!("Operator '{}' got incompatible types: expected {}, got {}", Self::op_text(op), kl, kr));
+                }
+                Ok(C::Bool((l == r) == matches!(op, Token::EqEq)))
+            }
+            (Token::Lt | Token::Gt | Token::LtEq | Token::GtEq, C::Str(a), C::Str(b)) => Ok(C::Bool(cmp(a.cmp(b)))),
+            (Token::Lt | Token::Gt | Token::LtEq | Token::GtEq, _, _) if as_f(&l).is_some() && as_f(&r).is_some() => {
+                let o = match (&l, &r) {
+                    (C::Int(a), C::Int(b)) => a.cmp(b),
+                    _ => as_f(&l).unwrap().partial_cmp(&as_f(&r).unwrap()).ok_or_else(|| "comparison with nan in a constant".to_string())?,
+                };
+                Ok(C::Bool(cmp(o)))
+            }
+            (Token::And, C::Bool(_), C::Bool(b)) | (Token::Or, C::Bool(_), C::Bool(b)) => Ok(C::Bool(*b)),
+            _ => Err(format!("can't apply `{}` to the constants {} and {}", Self::op_text(op), l, r)),
+        }
+    }
+
+    /// A bare name in a constant: a fieldless variant of exactly one union.
+    fn eval_const_name(&mut self, name: &str) -> Result<ConstValue, String> {
+        // A `const` of the block being hoisted (innermost), evaluated on
+        // first use; then one already in scope.
+        match self.pending_consts.get(name) {
+            Some(PendingConst::Done(v, _)) => return Ok(v.clone()),
+            Some(PendingConst::Evaluating) => return Err(format!("constant '{}' depends on itself", name)),
+            Some(PendingConst::Unevaluated { .. }) => {
+                let Some(PendingConst::Unevaluated { value, ty, span: _ }) = self.pending_consts.insert(name.to_string(), PendingConst::Evaluating) else {
+                    unreachable!("just matched")
+                };
+                return match self.eval_const_decl(&value, ty.as_ref()) {
+                    Ok((v, t)) => {
+                        self.pending_consts.insert(name.to_string(), PendingConst::Done(v.clone(), t));
+                        Ok(v)
+                    }
+                    Err(e) => Err(e.item.msg),
+                };
+            }
+            None => {}
+        }
+        if let Some(v) = self.ctx.constant(name) { return Ok(v.clone()); }
+        if self.ctx.contains_key(name) {
+            return Err(format!("'{}' is not a constant (declare it with `const` to use it here)", name));
+        }
+        // A type parameter, known here only inside a template instance.
+        if let Some(t) = self.type_param_scope.get(name).cloned() {
+            let t = self.lookup(&t);
+            let mut free = Vec::new();
+            self.free_vars(&t, &mut free);
+            if !free.is_empty() {
+                return Err(format!("type parameter '{}' is not known at compile time here", name));
+            }
+            return Ok(ConstValue::Type(t));
+        }
+        let owners = self.variant_owners.get(name).cloned().unwrap_or_default();
+        match owners.as_slice() {
+            [union] => {
+                let def = self.union_defs.get(union).expect("variant_owners only names registered unions");
+                match def.variants.iter().find(|(n, _)| n == name) {
+                    Some((_, fields)) if fields.is_empty() => Ok(ConstValue::Variant { union: union.clone(), variant: name.to_string() }),
+                    _ => Err(format!("variant '{}' has fields, so it is not a constant", name)),
+                }
+            }
+            [] => match self.resolve_type_name(name) {
+                Some(t) => Ok(ConstValue::Type(t)),
+                None => Err(format!("'{}' is not a constant", name)),
+            },
+            _ => Err(format!("'{}' is a variant of more than one union ({}), so it is ambiguous here", name, owners.join(", "))),
+        }
+    }
+
+    /// The spans `#deny(implicit_copy)` has covered since the last call.
     pub fn take_deny_copy_spans(&mut self) -> Vec<Span> {
         std::mem::take(&mut self.deny_copy_spans)
     }
@@ -4410,14 +5237,34 @@ impl TypeChecker {
     /// declared `Bool` field (`#json(skip)` ≡ `skip=true`), and — only
     /// when the annotation has exactly one field — a single positional
     /// value (`#rename("x")` ≡ `name="x"`).
-    fn validate_annotation_use(&mut self, ann: &AnnotationUse, span: Span) -> Result<(), Spanned<TypeError>> {
+    fn validate_annotation_use(&mut self, ann: &AnnotationUse, span: Span) -> Result<AnnotationValue, Spanned<TypeError>> {
         let field_defs = self.annotation_defs.get(&ann.name).cloned().ok_or_else(|| Spanned::from(TypeError {
             msg: format!("unknown annotation '#{}' — no `annotation {}(...)` is declared", ann.name, ann.name)
         }, span))?;
         let defaults = self.annotation_defaults.get(&ann.name).cloned().unwrap_or_default();
 
         let mut provided: Vec<(String, ConstValue)> = Vec::with_capacity(ann.args.len());
-        for arg in &ann.args {
+        // List sugar: an annotation whose one field is a list takes its
+        // elements positionally — `#deny(implicit_copy)` ≡
+        // `#deny(lints = [implicit_copy])`. A single list literal is still
+        // the list itself.
+        let list_field = match field_defs.as_slice() {
+            [(fname, fty)] if self.lookup(fty).as_list_elem().is_some() => Some(fname.clone()),
+            _ => None,
+        };
+        let all_positional = ann.args.iter().all(|a| !matches!(a.item, Expression::Assign(_)));
+        let one_list_literal = matches!(ann.args.as_slice(), [a] if matches!(a.item, Expression::Tuple(_)));
+        let list_sugar = list_field.is_some() && all_positional && !one_list_literal && !ann.args.is_empty();
+        if let (Some(fname), true) = (&list_field, list_sugar) {
+            let mut items = Vec::with_capacity(ann.args.len());
+            for arg in &ann.args {
+                items.push(self.eval_const(&arg.item).map_err(|msg| Spanned::from(TypeError {
+                    msg: format!("annotation '{}': {}", ann.name, msg)
+                }, arg.span))?);
+            }
+            provided.push((fname.clone(), ConstValue::List(items)));
+        }
+        for arg in ann.args.iter().filter(|_| !list_sugar) {
             match &arg.item {
                 Expression::Assign(a) => {
                     let Some(fname) = a.target.item.get_identifier() else {
@@ -4425,26 +5272,28 @@ impl TypeChecker {
                             msg: "annotation field name must be a plain identifier".to_string()
                         }, arg.span));
                     };
-                    let cv = eval_const_expr(&a.value.item).map_err(|msg| Spanned::from(TypeError {
+                    let cv = self.eval_const(&a.value.item).map_err(|msg| Spanned::from(TypeError {
                         msg: format!("annotation field '{}': {}", fname, msg)
                     }, a.value.span))?;
                     provided.push((fname.to_string(), cv));
                 }
                 Expression::Literal(LiteralExpr { token: Token::Identifier(fname) })
-                    if field_defs.iter().any(|(n, t)| n == fname && matches!(self.lookup(t), Type::Bool)) =>
+                    if field_defs.iter().any(|(n, t)| *n == Self::declared_name(fname) && matches!(self.lookup(t), Type::Bool)) =>
                 {
-                    // `#json(skip)` sugar for `skip=true`.
-                    provided.push((fname.clone(), ConstValue::Bool(true)));
+                    // `#json(skip)` sugar for `skip=true`. The module
+                    // rewrite may have mangled `skip` (the module also
+                    // declares one), so compare the source spelling.
+                    provided.push((Self::declared_name(fname), ConstValue::Bool(true)));
                 }
                 _ if ann.args.len() == 1 && field_defs.len() == 1 => {
                     // Single positional value sugar: `#rename("x")`.
-                    let cv = eval_const_expr(&arg.item).map_err(|msg| Spanned::from(TypeError {
+                    let cv = self.eval_const(&arg.item).map_err(|msg| Spanned::from(TypeError {
                         msg: format!("annotation '{}': {}", ann.name, msg)
                     }, arg.span))?;
                     provided.push((field_defs[0].0.clone(), cv));
                 }
                 _ => return Err(Spanned::from(TypeError {
-                    msg: format!("annotation '#{}' requires named fields, e.g. #{}(field=value)", ann.name, ann.name)
+                    msg: format!("annotation '#{}' requires named fields, e.g. #{}(field=value)", Self::declared_name(&ann.name), Self::declared_name(&ann.name))
                 }, arg.span)),
             }
         }
@@ -4463,6 +5312,7 @@ impl TypeChecker {
             }
         }
 
+        let mut fields = Vec::with_capacity(field_defs.len());
         for (fname, fty) in &field_defs {
             let value = provided.iter().find(|(n, _)| n == fname).map(|(_, v)| v.clone())
                 .or_else(|| defaults.get(fname).cloned());
@@ -4474,8 +5324,9 @@ impl TypeChecker {
             self.widen_const_checked(&value, fty, span).map_err(|e| Spanned::from(TypeError {
                 msg: format!("annotation '#{}' field '{}': {}", ann.name, fname, e.item.msg)
             }, span))?;
+            fields.push((fname.clone(), value));
         }
-        Ok(())
+        Ok(AnnotationValue { name: ann.name.clone(), fields })
     }
 
     /// DFS over the struct field-type graph, following only direct
@@ -4586,7 +5437,7 @@ impl TypeChecker {
                 // type-checked against `fty` when it was registered — see
                 // `register_field_extras`) rather than erroring.
                 None => match self.struct_field_defaults.get(kind_name).and_then(|m| m.get(fname)).cloned() {
-                    Some(default) => Box::new(self.lower_widen(Self::const_value_to_typed(&default, span), fty)?),
+                    Some(default) => { let t = self.const_value_to_typed(&default, span); Box::new(self.lower_widen(t, fty)?) },
                     None => return Err(Spanned::from(TypeError {
                         msg: format!("Missing field '{}' in construction of {}", fname, kind_name)
                     }, span)),
@@ -5466,12 +6317,9 @@ impl TypeChecker {
         let span = expr.span;
         match expr.item {
             Expression::Block(mut stmts) => {
-                self.hoist_annotation_decls(&stmts)?;
-                self.strip_and_validate_annotations(&mut stmts)?;
-                self.hoist_trait_names(&stmts)?;
-                self.hoist_data_decls(&stmts)?;
-                self.hoist_trait_members(&stmts)?;
-                self.expand_impls(&mut stmts)?;
+                self.hoist_declarations(&mut stmts, false)?;
+                let consts = std::mem::take(&mut self.hoisted_consts);
+                self.bind_hoisted_consts(consts);
                 let mut lowered = Vec::with_capacity(stmts.len());
                 let mut ty = Type::None;
                 for s in stmts {
@@ -5521,6 +6369,10 @@ impl TypeChecker {
             // (`reject_function_values`), which is a judgement this early
             // pass has no way to make: it runs before monomorphization,
             // so it cannot yet see which calls resolve to what.
+            TypedExprKind::Var(name) if self.comptime_templates.contains_key(name) => Err(Spanned::from(TypeError {
+                msg: format!("'{}' is expanded at compile time per call, so it can only be called directly, not used as a value",
+                    Self::source_name(name))
+            }, expr.span)),
             TypedExprKind::Var(_) => Ok(()),
 
             TypedExprKind::Unary { expr: inner, .. } => self.validate_codegen_constraints(inner),
@@ -5654,6 +6506,27 @@ impl TypeChecker {
         }
     }
 
+    /// Put the compile-time template instances lowered during this entry
+    /// (`instantiate_template`) into it as ordinary declarations, before
+    /// its tail statement so the entry's value is unchanged. They were
+    /// lowered out of line, so they get the checks the rest of the entry
+    /// already had (`validate_codegen_constraints`) here.
+    fn splice_template_instances(&mut self, typed: &mut Spanned<TypedExpr>) -> Result<(), Spanned<TypeError>> {
+        let instances = self.take_pending_instances();
+        if instances.is_empty() { return Ok(()); }
+        for inst in &instances { self.validate_codegen_constraints(inst)?; }
+        let span = typed.span;
+        let mut stmts = match std::mem::replace(&mut typed.item.kind, TypedExprKind::NoneLit) {
+            TypedExprKind::Block(s) => s,
+            other => vec![Spanned::from(TypedExpr { id: 0, ty: typed.item.ty.clone(), kind: other }, span)],
+        };
+        let tail = stmts.pop();
+        stmts.extend(instances);
+        stmts.extend(tail);
+        typed.item.kind = TypedExprKind::Block(stmts);
+        Ok(())
+    }
+
     /// `TRAITS.md` Stage 3b: real monomorphization, replacing Stage 2's
     /// single-instantiation codegen gate (`check_generic_monomorphism`,
     /// which rejected a second distinct instantiation) and its
@@ -5698,6 +6571,7 @@ impl TypeChecker {
     /// correct, since there is nothing to compile yet, and its template
     /// remains available for whenever it first is called.
     pub fn monomorphize_generics(&mut self, typed: &mut Spanned<TypedExpr>) -> Result<(), Spanned<TypeError>> {
+        self.splice_template_instances(typed)?;
         if self.generic_templates.is_empty() { return Ok(()); }
 
         let mut stmts: Vec<Spanned<TypedExpr>> = match std::mem::replace(&mut typed.item.kind, TypedExprKind::IntLit(0)) {
@@ -7723,6 +8597,7 @@ impl TypeChecker {
             Expression::Conditional(c)       => self.lower_conditional(c, span),
             Expression::Assign(a)            => self.lower_assign(a, span),
             Expression::Function(f)          => self.lower_function(f, span),
+            Expression::Call(c) if self.is_reflection_call(&c) => self.lower_const_expr(Expression::Call(c), span),
             Expression::Call(c)              => self.lower_call(c, span),
             Expression::Tuple(elems)         => self.lower_tuple(elems, span),
             Expression::DictLit(pairs)       => self.lower_dict_lit(pairs, span),
@@ -7737,11 +8612,11 @@ impl TypeChecker {
             Expression::DataDecl(_) => Ok(Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::IntLit(0) }, span)),
             // Handled entirely by `hoist_annotation_decls` — never reaches codegen.
             Expression::AnnotationDecl(_) => Ok(Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::IntLit(0) }, span)),
-            // Always stripped by `strip_and_validate_annotations` (run in
+            // Always stripped by `collect_annotations` (run in
             // `check_and_lower_entry`/`lower_block`, before any statement
             // reaches this match) — never actually seen here.
             Expression::Decorated(_) => unreachable!(
-                "Expression::Decorated is stripped by TypeChecker::strip_and_validate_annotations before any statement is lowered"
+                "Expression::Decorated is stripped by TypeChecker::collect_annotations before any statement is lowered"
             ),
             // Likewise handled entirely by `hoist_trait_names`/
             // `hoist_trait_members`. A trait declaration is a fact about the
@@ -7750,6 +8625,8 @@ impl TypeChecker {
             Expression::ImplDecl(_) => unreachable!(
                 "Expression::ImplDecl is replaced by its member declarations in TypeChecker::expand_impls, which runs before any statement is lowered"
             ),
+            Expression::FieldAccess(fa) if self.is_const_rooted(&fa.target.item) =>
+                self.lower_const_expr(Expression::FieldAccess(fa), span),
             Expression::FieldAccess(fa)      => self.lower_field_access(fa, span),
             Expression::Match(m)             => self.lower_match(*m.subject, m.arms, m.default, span),
             Expression::IsPattern(ip)        => self.lower_is_pattern(ip, span),
@@ -7771,7 +8648,118 @@ impl TypeChecker {
             Expression::MutArg(_) => Err(Spanned::from(TypeError {
                 msg: "'mut' may only mark an argument at a call site, e.g. f(mut x)".to_string()
             }, span)),
+            Expression::ConstIf(c) => self.lower_const_if(c, span),
+            Expression::ConstFor(fl) => self.lower_const_for(fl, span),
+            Expression::StaticField { target, field } => {
+                let name = match self.eval_const(&field.item) {
+                    Ok(ConstValue::Field { name, .. }) | Ok(ConstValue::Str(name)) => name,
+                    Ok(other) => return Err(Spanned::from(TypeError {
+                        msg: format!("`.[f]` needs a field descriptor (from `fields(T)`) or a constant field name, not {}", other)
+                    }, field.span)),
+                    Err(msg) => return Err(Spanned::from(TypeError { msg: format!("`.[f]` needs a constant: {}", msg) }, field.span)),
+                };
+                self.check_and_lower(Spanned::from(Expression::field_access(*target, name), span))
+            }
+            Expression::AnnotationRef(name) => Err(Spanned::from(TypeError {
+                msg: format!("`#{}` names an annotation, not a value; use it as `x.has(#{})` or `x.annotation(#{})`", name, name, name)
+            }, span)),
+            Expression::TypeArgs { .. } => Err(Spanned::from(TypeError {
+                msg: "explicit type arguments need a call: `f<T>(...)`".to_string()
+            }, span)),
         }
+    }
+
+    /// Whether `e` is rooted in a compile-time value: a `const` binding, a
+    /// type parameter of the template instance being lowered, or a
+    /// reflection call — so a field access on it is evaluated now and
+    /// inlined (`f.name`, `T.name`).
+    fn is_const_rooted(&self, e: &Expression) -> bool {
+        match e {
+            Expression::Literal(LiteralExpr { token: Token::Identifier(n) }) =>
+                self.ctx.constant(n).is_some() || (!self.ctx.contains_key(n) && self.type_param_scope.contains_key(n)),
+            Expression::FieldAccess(fa) => self.is_const_rooted(&fa.target.item),
+            Expression::Call(c) => self.is_reflection_call(c),
+            _ => false,
+        }
+    }
+
+    /// `fields(T)`, `variants(T)` (unless shadowed by a binding), or
+    /// `x.has(#a)` / `x.annotation(#a)` on a compile-time value.
+    fn is_reflection_call(&self, c: &CallExpr) -> bool {
+        match &c.callable.item {
+            Expression::Literal(LiteralExpr { token: Token::Identifier(n) }) =>
+                matches!(n.as_str(), "fields" | "variants") && !self.ctx.contains_key(n),
+            Expression::FieldAccess(fa) =>
+                matches!(fa.field.as_str(), "has" | "annotation")
+                    && matches!(c.args.as_slice(), [a] if matches!(a.item, Expression::AnnotationRef(_)))
+                    && self.is_const_rooted(&fa.target.item),
+            _ => false,
+        }
+    }
+
+    /// Evaluate `e` now and emit the value: a constant in value position.
+    fn lower_const_expr(&mut self, e: Expression, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        let v = self.eval_const(&e).map_err(|msg| Spanned::from(TypeError { msg }, span))?;
+        let ty = self.const_value_to_typed(&v, span).item.ty;
+        self.widen_const_checked(&v, &ty, span)
+    }
+
+    /// `const if C then A else B`: only the chosen branch is lowered (and
+    /// so type-checked). Without an `else`, a false condition is `none`.
+    fn lower_const_if(&mut self, c: ConditionalExpr, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        let cond_span = c.cond.span;
+        let chosen = match self.eval_const(&c.cond.item) {
+            Ok(ConstValue::Bool(b)) => b,
+            Ok(other) => return Err(Spanned::from(TypeError {
+                msg: format!("`const if` needs a constant Bool, not {}", other)
+            }, cond_span)),
+            Err(msg) => return Err(Spanned::from(TypeError { msg: format!("`const if` needs a constant condition: {}", msg) }, cond_span)),
+        };
+        match (chosen, c.false_branch) {
+            (true, _) => self.check_and_lower(*c.true_branch),
+            (false, Some(fb)) => self.check_and_lower(*fb),
+            (false, None) => Ok(Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::NoneLit }, span)),
+        }
+    }
+
+    /// `const for x in E (if C) do body`: `body` lowered once per element
+    /// of the constant list `E`, with `x` bound as a constant, in a scope of
+    /// its own. A statement: the whole expansion's value is `none`. An
+    /// error inside names the element it was expanded for.
+    fn lower_const_for(&mut self, fl: ForLoopExpr, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        let iter_span = fl.iterable.span;
+        let items = match self.eval_const(&fl.iterable.item) {
+            Ok(ConstValue::List(items)) => items,
+            Ok(other) => return Err(Spanned::from(TypeError {
+                msg: format!("`const for` needs a constant list, not {}", other)
+            }, iter_span)),
+            Err(msg) => return Err(Spanned::from(TypeError { msg: format!("`const for` needs a constant list: {}", msg) }, iter_span)),
+        };
+        let mut stmts = Vec::with_capacity(items.len() + 1);
+        for item in items {
+            let label = item.expansion_label();
+            let lowered = self.in_scope(|t| -> Result<Option<Spanned<TypedExpr>>, Spanned<TypeError>> {
+                let ty = t.const_value_to_typed(&item, span).item.ty;
+                t.ctx.insert_const(fl.var.clone(), ty, item.clone());
+                if let Some(cond) = &fl.cond {
+                    match t.eval_const(&cond.item) {
+                        Ok(ConstValue::Bool(true)) => {}
+                        Ok(ConstValue::Bool(false)) => return Ok(None),
+                        Ok(other) => return Err(Spanned::from(TypeError {
+                            msg: format!("a `const for` filter needs a constant Bool, not {}", other)
+                        }, cond.span)),
+                        Err(msg) => return Err(Spanned::from(TypeError { msg }, cond.span)),
+                    }
+                }
+                t.check_and_lower((*fl.body).clone()).map(Some)
+            }).map_err(|mut e| {
+                e.item.msg = format!("expansion for {}: {}", label, e.item.msg);
+                e
+            })?;
+            stmts.extend(lowered);
+        }
+        stmts.push(Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::NoneLit }, span));
+        Ok(Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::Block(stmts) }, span))
     }
 
     /// A checked notation placeholder — shared by an explicit `repr(...)`
@@ -7886,6 +8874,10 @@ impl TypeChecker {
             // nullary enum variant used without call syntax (`Red` for
             // `data Color is Red | ...`) — see `infer_bare_variant`.
             Token::Identifier(nm) => match self.ctx.get(&nm).cloned() {
+                Some(bound) if self.ctx.constant(&nm).is_some() => {
+                    let value = self.ctx.constant(&nm).cloned().expect("just checked");
+                    return self.widen_const_checked(&value, &bound, span);
+                },
                 Some(bound) => {
                     // Instantiate the scheme (`TRAITS.md` Stage 2) before
                     // resolving substitutions — a generalized binding's
@@ -7906,6 +8898,11 @@ impl TypeChecker {
                     // the symbol again, to the mangled instantiation.
                     let name = self.ctx.symbol(&nm).map(str::to_string).unwrap_or(nm);
                     (TypedExprKind::Var(name), ty)
+                },
+                None if self.type_param_scope.contains_key(&nm) && !self.variant_owners.contains_key(&nm) => {
+                    return Err(Spanned::from(TypeError {
+                        msg: format!("'{}' is a type parameter: a type, which exists only at compile time; use it in a type position, a `const if`, or read `{}.name`", nm, nm)
+                    }, span));
                 },
                 None => {
                     let ty = self.infer_bare_variant(&nm, span)?;
@@ -8366,6 +9363,15 @@ impl TypeChecker {
             let name = a.target.item.get_identifier()
                 .expect("assignment target must be identifier").to_string();
             match a.decl {
+                // `const NAME = ...`: evaluated now, bound in scope, and
+                // inlined at each reference; nothing is emitted. Usually
+                // already bound by `hoist_declarations`; binding it again
+                // here covers a `const` outside a block's statement list.
+                Some(Mutability::Const) => {
+                    let (value, ty) = self.eval_const_decl(&a.value, a.typ.as_ref())?;
+                    self.ctx.insert_const(name, ty, value);
+                    return Ok(Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::NoneLit }, span));
+                }
                 // `let name = ...` / `mut name = ...` — a fresh
                 // declaration, shadowing any binding of the same name
                 // already in scope. `mutability` decides whether the
@@ -8387,6 +9393,12 @@ impl TypeChecker {
                         }, span));
                     }
                     let mutable = mutability == Mutability::Mutable;
+                    if let (Mutability::Immutable, None, Expression::Function(func)) = (mutability, &a.typ, &a.value.item) {
+                        if Self::is_comptime_template(func) {
+                            let func = func.clone();
+                            return self.declare_template(name, func, span);
+                        }
+                    }
                     match &a.typ {
                         Some(ann) => {
                             let annotated_ty = self.resolve_type_expr(ann)?;
@@ -8661,6 +9673,18 @@ impl TypeChecker {
                                             return_type: return_type.clone(),
                                             body: (**body).clone(),
                                         });
+                                        // Explicit type arguments bind the
+                                        // declared `<T, U>` in order; only
+                                        // recorded when each is still one of
+                                        // the scheme's binders.
+                                        let declared: Option<Vec<(String, Vec<Trait>)>> = declared_binders.iter().map(|(_, _, var)| match self.lookup(var) {
+                                            Type::TypeVar { name, bounds } if binders.iter().any(|(b, _)| *b == name) => Some((name, bounds)),
+                                            _ => None,
+                                        }).collect();
+                                        if let Some(declared) = declared.filter(|d| !d.is_empty()) {
+                                            self.declared_binder_vars.insert(sym.clone(), declared);
+                                            self.declared_binder_names.insert(sym.clone(), declared_binders.iter().map(|(n, _, _)| n.clone()).collect());
+                                        }
                                         symbol = Some(sym);
                                     }
                                 }
@@ -8717,6 +9741,9 @@ impl TypeChecker {
                     match self.ctx.is_mutable(&name) {
                         None => return Err(Spanned::from(TypeError {
                             msg: format!("'{}' is not declared — did you mean 'let {} = ...' or 'mut {} = ...'?", name, name, name)
+                        }, span)),
+                        Some(false) if self.ctx.constant(&name).is_some() => return Err(Spanned::from(TypeError {
+                            msg: format!("'{}' is a constant and can't be reassigned", name)
                         }, span)),
                         Some(false) => return Err(Spanned::from(TypeError {
                             msg: format!("'{}' is not mutable — declare it with 'mut {} = ...' to allow reassignment", name, name)
@@ -8808,7 +9835,226 @@ impl TypeChecker {
         Ok(Spanned::from(TypedExpr { id: 0, ty, kind: TypedExprKind::Function { params, return_type, body: Box::new(body) } }, span))
     }
 
-    fn lower_call(&mut self, c: CallExpr, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+    /// A generic `func` that must be checked per instantiation rather than
+    /// once (`plans/COMPTIME.md` §3, §8): it declares `<T>` binders and its
+    /// body uses `const if`/`const for`, `.[f]`, `#a`, explicit type
+    /// arguments, or a binder as a value (`fields(T)`, `T.name`).
+    fn is_comptime_template(func: &FunctionExpr) -> bool {
+        if func.type_params.is_empty() { return false; }
+        let binders: Vec<&str> = func.type_params.iter().map(|t| t.name.as_str()).collect();
+        func.body.item.any(&mut |e| match e {
+            Expression::ConstIf(_) | Expression::ConstFor(_) | Expression::StaticField { .. }
+            | Expression::AnnotationRef(_) | Expression::TypeArgs { .. } => true,
+            Expression::Literal(LiteralExpr { token: Token::Identifier(n) }) => binders.contains(&n.as_str()),
+            _ => false,
+        })
+    }
+
+    /// Register a compile-time template instead of lowering it: its
+    /// signature (which must be fully annotated — there is no body to infer
+    /// from until an instance exists) is bound as a generic scheme, and the
+    /// untyped declaration is kept for `instantiate_template`. Emits nothing.
+    fn declare_template(&mut self, name: String, func: FunctionExpr, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        if let Some(p) = func.params.iter().find(|p| p.ty.is_none()) {
+            return Err(Spanned::from(TypeError {
+                msg: format!("'{}' is expanded at compile time, so its parameters need types — '{}' has none", name, p.name)
+            }, span));
+        }
+        let Some(ret) = &func.return_type else {
+            return Err(Spanned::from(TypeError {
+                msg: format!("'{}' is expanded at compile time, so it needs a declared return type", name)
+            }, span));
+        };
+        let saved = self.type_param_scope.clone();
+        let mut binder_vars = Vec::with_capacity(func.type_params.len());
+        let resolved = (|| -> Result<Type, Spanned<TypeError>> {
+            for tp in &func.type_params {
+                let bounds = self.resolve_bounds(&tp.bounds, span)?;
+                let var = self.fresh_bounded_var(bounds.clone());
+                let Type::TypeVar { name: vname, .. } = &var else { unreachable!("fresh_bounded_var makes a TypeVar") };
+                binder_vars.push((vname.clone(), bounds));
+                self.type_param_scope.insert(tp.name.clone(), var);
+            }
+            let mut params = Vec::with_capacity(func.params.len());
+            for p in &func.params {
+                params.push(self.resolve_type_expr(p.ty.as_ref().expect("checked above"))?);
+            }
+            let result = self.resolve_type_expr(ret)?;
+            Ok(Type::Function { params, result: Box::new(result) })
+        })();
+        self.type_param_scope = saved;
+        let scheme_ty = resolved?;
+        let symbol = format!("{}#{}", name, self.next_id);
+        self.next_id += 1;
+        self.func_mut_params.insert(name.clone(), func.params.iter().map(|p| p.mutable).collect());
+        self.ctx.insert_generalized(name.clone(), scheme_ty.clone(), binder_vars.clone(), Some(symbol.clone()));
+        let template = ComptimeTemplate {
+            name,
+            binder_names: func.type_params.iter().map(|t| t.name.clone()).collect(),
+            binder_vars,
+            func,
+            scheme_ty,
+            ctx: self.ctx.clone(),
+            span,
+        };
+        self.comptime_templates.insert(symbol, Rc::new(template));
+        Ok(Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::NoneLit }, span))
+    }
+
+    /// The instance of template `symbol` at `types` (one per declared
+    /// binder): its mangled name, lowering it first if this is the first
+    /// call at these types. The body is lowered from the untyped
+    /// declaration in the template's own scope with each binder bound to
+    /// its concrete type, so `const if`/`const for` see real types and only
+    /// the chosen code is type-checked. Errors inside name the instance:
+    /// *"in `insert<Person>`, expansion for field `age`: ..."*.
+    fn instantiate_template(&mut self, symbol: &str, types: Vec<Type>) -> Result<String, Spanned<TypeError>> {
+        let key = format!("{}|{}", symbol, types.iter().map(Self::mangle_type).collect::<Vec<_>>().join(","));
+        if let Some(name) = self.comptime_instances.get(&key) { return Ok(name.clone()); }
+        let tpl = Rc::clone(self.comptime_templates.get(symbol).expect("caller checked it's a template"));
+        let mangled = format!("{}${}", symbol, types.iter().map(Self::mangle_type).collect::<Vec<_>>().join("$"));
+        // Claimed before the body is lowered, so a recursive call inside it
+        // resolves to this same instance rather than expanding again
+        // (`plans/COMPTIME.md` §8 Q3).
+        self.comptime_instances.insert(key.clone(), mangled.clone());
+        let label = format!("{}<{}>", Self::declared_name(&tpl.name), types.iter().map(|t| self.type_label(t)).collect::<Vec<_>>().join(", "));
+
+        let mut func = tpl.func.clone();
+        func.type_params.clear();
+        let decl = Spanned::from(Expression::assign(
+            Spanned::from(Expression::literal(Token::Identifier(mangled.clone())), tpl.span),
+            None,
+            Spanned::from(Expression::Function(func), tpl.span),
+            Some(Mutability::Immutable),
+        ), tpl.span);
+
+        let saved_ctx = std::mem::replace(&mut self.ctx, tpl.ctx.clone());
+        let saved_scope = std::mem::replace(&mut self.type_param_scope,
+            tpl.binder_names.iter().cloned().zip(types.iter().cloned()).collect());
+        let saved_returns = std::mem::take(&mut self.return_types);
+        let saved_arenas = std::mem::take(&mut self.arena_levels);
+        let saved_mut_params = self.func_mut_params.clone();
+        let first = self.annotated_templates.insert(symbol.to_string());
+        let saved_skip = std::mem::replace(&mut self.skip_annotation_record, !first);
+        let result = self.check_and_lower(decl);
+        self.skip_annotation_record = saved_skip;
+        if first && result.is_err() { self.annotated_templates.remove(symbol); }
+        self.ctx = saved_ctx;
+        self.type_param_scope = saved_scope;
+        self.return_types = saved_returns;
+        self.arena_levels = saved_arenas;
+        self.func_mut_params = saved_mut_params;
+
+        match result {
+            Ok(typed) => {
+                self.pending_instances.push(typed);
+                Ok(mangled)
+            }
+            Err(mut e) => {
+                self.comptime_instances.remove(&key);
+                let sep = if e.item.msg.starts_with("expansion for") { ", " } else { ": " };
+                e.item.msg = format!("in `{}`{}{}", label, sep, e.item.msg);
+                Err(e)
+            }
+        }
+    }
+
+    /// Instances lowered since the last call, for the caller to splice into
+    /// the program (`monomorphize_generics`).
+    fn take_pending_instances(&mut self) -> Vec<Spanned<TypedExpr>> {
+        std::mem::take(&mut self.pending_instances)
+    }
+
+    /// A call, with explicit type arguments (`f<Int>(x)`) resolved and a
+    /// compile-time template instantiated: the ordinary call is lowered by
+    /// `lower_call_inner`, then the callee's binders are read back off the
+    /// instantiated signature (or taken from the explicit arguments, which
+    /// a binder appearing in no parameter needs).
+    fn lower_call(&mut self, mut c: CallExpr, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        let mut explicit: Option<Vec<Type>> = None;
+        if matches!(c.callable.item, Expression::TypeArgs { .. }) {
+            let Expression::TypeArgs { target, args } = c.callable.item else { unreachable!() };
+            let mut tys = Vec::with_capacity(args.len());
+            for a in &args { tys.push(self.resolve_type_expr(a)?); }
+            explicit = Some(tys);
+            c.callable = target;
+        }
+        let callee = c.callable.item.get_identifier().map(str::to_string);
+        let symbol = callee.as_ref().map(|n| self.ctx.symbol(n).unwrap_or(n).to_string());
+        let template = symbol.as_ref().and_then(|s| self.comptime_templates.get(s)).map(Rc::clone);
+        if template.is_none() && explicit.is_none() {
+            return self.lower_call_inner(c, span);
+        }
+        let callee_name = callee.clone().unwrap_or_else(|| c.callable.item.to_string());
+        let (binders, scheme_ty) = match (&template, symbol.as_ref().and_then(|s| self.declared_binder_vars.get(s))) {
+            (Some(t), _) => (t.binder_vars.clone(), t.scheme_ty.clone()),
+            (None, Some(b)) => (b.clone(), callee.as_ref().and_then(|n| self.ctx.get(n)).cloned().expect("a declared binder list belongs to a bound name")),
+            (None, None) => return Err(Spanned::from(TypeError {
+                msg: format!("'{}' declares no type parameters, so it takes no type arguments", callee_name)
+            }, span)),
+        };
+        if let Some(ex) = &explicit {
+            if ex.len() != binders.len() {
+                return Err(Spanned::from(TypeError {
+                    msg: format!("'{}' takes {} type argument(s), got {}", callee_name, binders.len(), ex.len())
+                }, span));
+            }
+        }
+        let binder_names: Vec<String> = match &template {
+            Some(t) => t.binder_names.clone(),
+            None => symbol.as_ref().and_then(|s| self.declared_binder_names.get(s)).cloned()
+                .unwrap_or_else(|| binders.iter().map(|(n, _)| n.clone()).collect()),
+        };
+
+        let mut typed = self.lower_call_inner(c, span)?;
+        let TypedExprKind::Call { callable, .. } = &mut typed.item.kind else {
+            return Err(Spanned::from(TypeError {
+                msg: format!("'{}' can only be called directly with type arguments", callee_name)
+            }, span));
+        };
+        let instantiated = self.lookup(&callable.item.ty);
+        let mut found = HashMap::new();
+        Self::zip_binder_types(&scheme_ty, &instantiated, &binders, &mut found);
+        let mut concrete = Vec::with_capacity(binders.len());
+        for (i, (bv, _)) in binders.iter().enumerate() {
+            let at_call = found.get(bv).cloned();
+            let ty = match (&explicit, at_call) {
+                (Some(ex), Some(a)) => {
+                    if !self.unify(&a, &ex[i]) {
+                        return Err(Spanned::from(TypeError {
+                            msg: format!("type argument {} for '{}' of '{}' doesn't match this call, which uses {}",
+                                ex[i], binder_names[i], callee_name, self.lookup(&a))
+                        }, span));
+                    }
+                    self.lookup(&ex[i])
+                }
+                (Some(ex), None) => ex[i].clone(),
+                (None, Some(a)) => self.lookup(&a),
+                (None, None) => Type::None,
+            };
+            concrete.push(ty);
+        }
+        if template.is_some() {
+            for (i, t) in concrete.iter().enumerate() {
+                let mut free = Vec::new();
+                self.free_vars(t, &mut free);
+                if !free.is_empty() || (explicit.is_none() && !found.contains_key(&binders[i].0)) {
+                    return Err(Spanned::from(TypeError {
+                        msg: format!("can't tell which type '{}' of '{}' is at this call; pass it explicitly: {}<...>(...)",
+                            binder_names[i], callee_name, callee_name)
+                    }, span));
+                }
+            }
+            let mangled = self.instantiate_template(symbol.as_deref().expect("a template has a symbol"), concrete)?;
+            let TypedExprKind::Call { callable, .. } = &mut typed.item.kind else { unreachable!("matched above") };
+            callable.item.kind = TypedExprKind::Var(mangled);
+            callable.item.ty = self.lookup(&callable.item.ty);
+            typed.item.ty = self.lookup(&typed.item.ty);
+        }
+        Ok(typed)
+    }
+
+    fn lower_call_inner(&mut self, c: CallExpr, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
         // `Pool()` and `g.add/remove/get(...)` on a `Pool` binding: builtins
         // (`pool.rs`). Checked before anything else so a user function with
         // one of these names still works on every other receiver.
@@ -8956,7 +10202,7 @@ impl TypeChecker {
         // system for a monomorphic binding to express that).
         // `copy(x)` — an explicit deep copy (`plans/NOGC.md` §1.4 item 5), the
         // way to say a copy is deliberate: codegen does not log it as an
-        // `implicit-copy`, so `#deny(implicit-copy)` accepts it.
+        // `implicit-copy`, so `#deny(implicit_copy)` accepts it.
         let is_copy = matches!(
             &c.callable.item,
             Expression::Literal(LiteralExpr { token: Token::Identifier(name) }) if name == "copy"
@@ -10450,13 +11696,10 @@ impl TypeChecker {
     // top-level program/REPL entry goes through
     // `check_and_lower_entry` instead, which does not scope.
     fn lower_block(&mut self, mut stmts: Vec<Spanned<Expression>>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        self.hoist_annotation_decls(&stmts)?;
-        self.strip_and_validate_annotations(&mut stmts)?;
-        self.hoist_trait_names(&stmts)?;
-        self.hoist_data_decls(&stmts)?;
-        self.hoist_trait_members(&stmts)?;
-        self.expand_impls(&mut stmts)?;
+        self.hoist_declarations(&mut stmts, true)?;
+        let consts = std::mem::take(&mut self.hoisted_consts);
         let lowered = self.in_scope(|t| -> Result<Vec<Spanned<TypedExpr>>, Spanned<TypeError>> {
+            t.bind_hoisted_consts(consts);
             let mut lowered = Vec::with_capacity(stmts.len());
             for s in stmts {
                 if matches!(s.item, Expression::DataDecl(_) | Expression::TraitDecl(_) | Expression::AnnotationDecl(_)) { continue; }
@@ -11814,13 +13057,34 @@ impl TypeChecker {
     /// the value in a wider slot (an annotation/struct field typed `T?`, a
     /// union member) route it through `lower_widen` afterward, exactly like
     /// an ordinary construction argument.
-    fn const_value_to_typed(v: &ConstValue, span: Span) -> Spanned<TypedExpr> {
+    fn const_value_to_typed(&mut self, v: &ConstValue, span: Span) -> Spanned<TypedExpr> {
         let (ty, kind) = match v {
             ConstValue::Int(n) => (Type::Int, TypedExprKind::IntLit(*n)),
             ConstValue::Float(f) => (Type::Float, TypedExprKind::FloatLit(*f)),
             ConstValue::Bool(b) => (Type::Bool, TypedExprKind::BoolLit(*b)),
             ConstValue::Str(s) => (Type::Str, TypedExprKind::StrLit(s.clone())),
             ConstValue::None => (Type::None, TypedExprKind::NoneLit),
+            ConstValue::List(items) => {
+                let elems: Vec<Spanned<TypedExpr>> = items.iter().map(|it| self.const_value_to_typed(it, span)).collect();
+                // Elements of a constant list share one type or the list
+                // is rejected where it's checked against its declared type;
+                // an empty one takes its element type from there.
+                let elem_ty = match elems.first() {
+                    Some(first) => first.item.ty.clone(),
+                    None => self.fresh_var(),
+                };
+                (Type::list(elem_ty), TypedExprKind::List(elems))
+            }
+            // Compile-time only: `widen_const_checked` rejects these before
+            // anything is emitted; this is the placeholder type a `const`
+            // binding holding one carries.
+            ConstValue::Type(_) | ConstValue::Field { .. } | ConstValue::VariantDesc { .. } | ConstValue::Annotation(_) =>
+                (Type::None, TypedExprKind::NoneLit),
+            ConstValue::Variant { union, variant } => {
+                let def = self.union_defs.get(union).expect("a constant variant names a registered union");
+                let tag = def.variant_index(variant).expect("a constant variant names a registered variant") as u32;
+                (def.ty.clone(), TypedExprKind::VariantInit { enum_name: union.clone(), variant: variant.clone(), tag, fields: Vec::new() })
+            }
         };
         Spanned::from(TypedExpr { id: 0, ty, kind }, span)
     }
@@ -11838,7 +13102,19 @@ impl TypeChecker {
     /// `lower_widen` directly, or a mismatched literal (`#json(name=5)`
     /// against a `Str` field) would validate silently.
     fn widen_const_checked(&mut self, v: &ConstValue, target: &Type, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let base = Self::const_value_to_typed(v, span);
+        if !v.is_runtime() {
+            let what = match v {
+                ConstValue::Type(t) => format!("the type `{}`", t),
+                ConstValue::Field { name, .. } => format!("the field descriptor `{}`", name),
+                ConstValue::VariantDesc { variant, .. } => format!("the variant descriptor `{}`", variant),
+                ConstValue::Annotation(a) => format!("the annotation value `#{}`", a.name),
+                _ => format!("`{}`", v),
+            };
+            return Err(Spanned::from(TypeError {
+                msg: format!("{} exists only at compile time; use it in a const context (`const if`, `const for`, `.[f]`, a type position) or read a member like `.name`", what)
+            }, span));
+        }
+        let base = self.const_value_to_typed(v, span);
         let resolved_value_ty = self.lookup(&base.item.ty);
         let resolved_target_ty = self.lookup(target);
         // `unify`/`unify_with_one_union_member` are used here as

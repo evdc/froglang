@@ -101,6 +101,12 @@ pub enum Token {
     #[prefix(Grammar::mut_prefix, Precedence::Assign)]
     Mut,
 
+    /// `const NAME = expr` — a compile-time constant
+    /// (`plans/COMPTIME.md` §3). `Grammar::const_prefix`.
+    #[lex("const")]
+    #[prefix(Grammar::const_prefix, Precedence::Assign)]
+    Const,
+
     #[infix(Grammar::assign, Precedence::Assign)]
     #[lex("=")]
     Assign,
@@ -263,6 +269,7 @@ pub enum Token {
     /// for it before falling into ordinary expression parsing (never as
     /// part of the general Pratt table).
     #[lex("#")]
+    #[prefix(Grammar::annotation_ref)]
     Hash,
 
     /// `with Arena { body }` — see `Grammar::with_expr`.
@@ -296,7 +303,7 @@ impl std::fmt::Display for Token {
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 pub struct Position {
     pub line: u32,
     pub col: u32
@@ -308,7 +315,7 @@ impl Display for Position {
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 pub struct Span {
     pub start: Position,
     pub end: Position

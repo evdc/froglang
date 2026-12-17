@@ -383,3 +383,65 @@ fn a_generic_structs_union_field_accepts_a_value_that_pins_the_binder() {
         }";
     assert_eq!(compile_and_run(src), 1);
 }
+
+// ── Nested control flow joining into a wider union ─────────────────────────
+//
+// `if a then E(..) else if b then F(..) else n`: the inner `if` joins to
+// `Int | F` on its own, and the outer one then needs `Int | E | F | G`.
+// `lower_widen` distributes that widening into the inner `if`'s branches
+// rather than re-tagging an already-boxed `Int | F` value.
+
+const NESTED_PRELUDE: &str = "data E(a: Int)\n\
+    data F(b: Int)\n\
+    data G(c: Int)\n\
+    func cls(v: Int | E | F | G): Int = match v {\n\
+    is Int(k) then k\n\
+    is E(e) then 100 + e.a\n\
+    is F(f) then 200 + f.b\n\
+    is G(g) then 300 + g.c\n\
+    }\n";
+
+#[test]
+fn test_nested_if_widens_into_declared_wider_union() {
+    assert_eq!(compile_and_run(&format!("{}{}", NESTED_PRELUDE,
+        "func f(n: Int): Int | E | F | G = if n == 1 then E(a=1) else if n == 2 then F(b=2) else n\n\
+         cls(f(1)) * 1000000 + cls(f(2)) * 1000 + cls(f(7))"
+    )), 101202007);
+}
+
+#[test]
+fn test_unannotated_nested_if_joins_every_branch() {
+    assert_eq!(compile_and_run(&format!("{}{}", NESTED_PRELUDE,
+        "func f(n: Int) = if n == 1 then E(a=1) else if n == 2 then F(b=2) else if n == 3 then G(c=3) else n\n\
+         cls(f(1)) + cls(f(2)) + cls(f(3)) + cls(f(9))"
+    )), 615);
+}
+
+#[test]
+fn test_nested_widening_reaches_block_tail_and_match_arms() {
+    assert_eq!(compile_and_run(&format!("{}{}", NESTED_PRELUDE,
+        "func f(n: Int): Int | E | F | G = if n == 1 then E(a=1) else {\n\
+         let z = n * 2\n\
+         if z == 4 then F(b=z) else z\n\
+         }\n\
+         cls(f(1)) + cls(f(2)) + cls(f(5))"
+    )), 315);
+    assert_eq!(compile_and_run(&format!("{}{}", NESTED_PRELUDE,
+        "func h(n: Int): Int | Bool = if n == 2 then true else n\n\
+         func f(n: Int): Int | E | F | G = if n == 1 then G(c=1) else match h(n) {\n\
+         is Bool then F(b=2)\n\
+         is Int(k) then k\n\
+         }\n\
+         cls(f(1)) + cls(f(2)) + cls(f(5))"
+    )), 508);
+}
+
+#[test]
+fn test_widening_a_union_typed_call_result_is_still_rejected() {
+    let err = type_error(&format!("{}{}", NESTED_PRELUDE,
+        "func g(n: Int): Int | F = if n == 2 then F(b=2) else n\n\
+         func f(n: Int): Int | E | F | G = if n == 1 then E(a=1) else g(n)\n\
+         cls(f(2))"
+    ));
+    assert!(err.contains("not yet supported"), "{}", err);
+}

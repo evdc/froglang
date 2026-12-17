@@ -45,6 +45,9 @@ pub struct ConditionalExpr {
 pub enum Mutability {
     Immutable,
     Mutable,
+    /// `const NAME = expr`: known at compile time, never stored —
+    /// `plans/COMPTIME.md` §3. A reference is replaced by the value.
+    Const,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +69,10 @@ pub struct Parameter {
     /// `MUTABILITY.md`. Never set by lambda parameter syntax, which has
     /// no room for a `mut` marker.
     pub mutable: bool,
+    /// `func f(#a x: Int)` / `func f(x: Int #a)` — `plans/COMPTIME.md` §5's
+    /// parameter placement. Validated and recorded in the annotation table
+    /// by `TypeChecker::record_param_annotations`.
+    pub annotations: Vec<AnnotationUse>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -195,7 +202,7 @@ pub struct AnnotationDeclExpr {
 /// One or more `#name(...)` annotations attached to `target` — the
 /// backward/forward attachment `plans/DATA.md` Stage 6 specifies, applied
 /// to any top-level (or block-level) statement. Stripped entirely by
-/// `TypeChecker::strip_and_validate_annotations` before hoisting/lowering
+/// `TypeChecker::collect_annotations` before hoisting/lowering
 /// ever sees `target`; never reaches `check_and_lower` in practice, but the
 /// match there must still be exhaustive.
 #[derive(Debug, Clone, PartialEq)]
@@ -211,6 +218,8 @@ pub struct DecoratedExpr {
 pub struct VariantDecl {
     pub name:   String,
     pub fields: Vec<FieldDecl>,
+    /// `#a Circle(...)` — a whole-variant annotation (`plans/COMPTIME.md` §5).
+    pub annotations: Vec<AnnotationUse>,
 }
 
 /// `data Name(field: Type, ...)` for a struct, or
@@ -428,7 +437,7 @@ pub enum Expression {
     /// anything else is checked, and lowers to nothing, same as `DataDecl`.
     AnnotationDecl(AnnotationDeclExpr),
     /// One or more `#name(...)` attached to `target`. Always stripped by
-    /// `TypeChecker::strip_and_validate_annotations` before lowering
+    /// `TypeChecker::collect_annotations` before lowering
     /// begins — see `DecoratedExpr`.
     Decorated(DecoratedExpr),
     /// `trait Name { ... }` — `TRAITS.md` Stage 5. Hoisted and registered by
@@ -471,10 +480,78 @@ pub enum Expression {
     /// `with Arena { body }` — the body's allocations live in a bump region
     /// that is freed when the block ends (`plans/NOGC.md` step 4).
     Arena(ExprRef),
+    /// `const if C then A else B` — `plans/COMPTIME.md` §3. `C` is a
+    /// constant `Bool`; only the chosen branch is type-checked. An
+    /// `else if` chained directly onto it is const too.
+    ConstIf(ConditionalExpr),
+    /// `const for x in E do body` — `E` is a constant list; `body` is
+    /// instantiated once per element with `x` bound as a constant. A
+    /// statement: its value is `None`.
+    ConstFor(ForLoopExpr),
+    /// `row.[f]` — static field access, `f` a constant field descriptor
+    /// (or field name).
+    StaticField { target: ExprRef, field: ExprRef },
+    /// `#name` in expression position: always an annotation, never a value
+    /// (`f.has(#primary_key)`).
+    AnnotationRef(String),
+    /// `f<A, B>` in callee position — explicit type arguments.
+    TypeArgs { target: ExprRef, args: Vec<Spanned<TypeExpr>> },
 }
 
 
 impl Expression {
+    /// The expressions directly inside this one, in source order — for
+    /// syntactic scans of the untyped tree (`TypeChecker::uses_comptime`).
+    /// Declarations' nested bodies (trait defaults, impl members) are
+    /// included; types and patterns are not expressions and are skipped.
+    pub fn children(&self) -> Vec<&Spanned<Expression>> {
+        let mut out: Vec<&Spanned<Expression>> = Vec::new();
+        match self {
+            Expression::Literal(_) | Expression::Import(_) | Expression::AnnotationRef(_)
+            | Expression::AnnotationDecl(_) => {}
+            Expression::Interp(xs) | Expression::Tuple(xs) | Expression::Block(xs) => out.extend(xs.iter()),
+            Expression::Return(x) => out.extend(x.as_deref()),
+            Expression::Unary(u) => out.push(&u.expr),
+            Expression::Binary(b) => { out.push(&b.left); out.push(&b.right); }
+            Expression::Conditional(c) | Expression::ConstIf(c) => {
+                out.push(&c.cond); out.push(&c.true_branch); out.extend(c.false_branch.as_deref());
+            }
+            Expression::Assign(a) => { out.push(&a.target); out.push(&a.value); }
+            Expression::Function(f) => out.push(&f.body),
+            Expression::Call(c) => { out.push(&c.callable); out.extend(c.args.iter()); }
+            Expression::DictLit(kvs) => for (k, v) in kvs { out.push(k); out.push(v); },
+            Expression::Annotated(a) => out.push(&a.expr),
+            Expression::Index(i) => { out.push(&i.target); out.push(&i.index); }
+            Expression::Slice(sl) => { out.push(&sl.target); out.extend(sl.start.as_deref()); out.extend(sl.end.as_deref()); }
+            Expression::Range(r) => { out.push(&r.start); out.push(&r.end); }
+            Expression::ForLoop(f) | Expression::ConstFor(f) => {
+                out.push(&f.iterable); out.extend(f.cond.as_deref()); out.push(&f.body);
+            }
+            Expression::Comprehension(x) | Expression::Try(x) | Expression::Unwrap(x)
+            | Expression::MutArg(x) | Expression::Arena(x) => out.push(x),
+            Expression::DataDecl(d) => out.extend(d.members.iter()),
+            Expression::Decorated(d) => out.push(&d.target),
+            Expression::TraitDecl(t) => out.extend(t.members.iter().filter_map(|m| m.default.as_deref())),
+            Expression::ImplDecl(i) => out.extend(i.members.iter()),
+            Expression::FieldAccess(fa) => out.push(&fa.target),
+            Expression::Match(m) => {
+                out.push(&m.subject);
+                for arm in &m.arms { out.extend(arm.guard.as_deref()); out.push(&arm.body); }
+                out.extend(m.default.as_deref());
+            }
+            Expression::IsPattern(ip) => out.push(&ip.subject),
+            Expression::Catch { value, handler } => { out.push(value); out.push(handler); }
+            Expression::StaticField { target, field } => { out.push(target); out.push(field); }
+            Expression::TypeArgs { target, .. } => out.push(target),
+        }
+        out
+    }
+
+    /// Whether `pred` holds for this expression or any expression inside it.
+    pub fn any(&self, pred: &mut impl FnMut(&Expression) -> bool) -> bool {
+        pred(self) || self.children().into_iter().any(|c| c.item.any(pred))
+    }
+
     pub fn at(self, span: Range<(u32, u32)>) -> Spanned<Expression> {
         Spanned::new(self, Position {line: span.start.0, col: span.start.1}, Position {line: span.end.0, col: span.end.1})
     }
@@ -566,7 +643,7 @@ impl Expression {
     /// `Parser::statement`'s trailing ones can both apply to the same
     /// statement (as can `Grammar::block_expr`'s two, the same pair inside
     /// `{ }`), and a flat `annotations` list is what
-    /// `TypeChecker::strip_and_validate_annotations` expects. `anns` is
+    /// `TypeChecker::collect_annotations` expects. `anns` is
     /// prepended, since `block` calls this with whatever `statement`
     /// already collected as trailing.
     pub fn decorate(anns: Vec<AnnotationUse>, target: Spanned<Expression>) -> Spanned<Expression> {
@@ -874,6 +951,26 @@ impl fmt::Display for Expression {
             Expression::Arena(body) => write!(f, "with Arena {}", body),
             Expression::Catch { value, handler } => write!(f, "{} catch {}", value, handler),
             Expression::MutArg(name) => write!(f, "mut {}", name),
+            Expression::ConstIf(c) => {
+                write!(f, "const if {} then {}", c.cond, c.true_branch)?;
+                if let Some(e) = &c.false_branch { write!(f, " else {}", e)?; }
+                Ok(())
+            }
+            Expression::ConstFor(l) => {
+                write!(f, "const for {} in {}", l.var, l.iterable)?;
+                if let Some(c) = &l.cond { write!(f, " if {}", c)?; }
+                write!(f, " do {}", l.body)
+            }
+            Expression::StaticField { target, field } => write!(f, "{}.[{}]", target, field),
+            Expression::AnnotationRef(name) => write!(f, "#{}", name),
+            Expression::TypeArgs { target, args } => {
+                write!(f, "{}<", target)?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", a.item)?;
+                }
+                write!(f, ">")
+            }
         }
     }
 }

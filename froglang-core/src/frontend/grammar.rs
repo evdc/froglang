@@ -1,4 +1,4 @@
-use crate::frontend::{expression::{AnnotationDeclExpr, AnnotationUse, DataDeclExpr, Expression, FieldDecl, ImportExpr, LiteralExpr, ImportKind, ImplDeclExpr, MatchArm, MatchExpr, Mutability, Parameter, Pattern, TraitDeclExpr, TraitMemberDecl, TypeParam, VariantDecl}, parser::{ParseError, ParseResult, Parser, Precedence}, tokens::{Span, Spanned, StrPart, Token}, type_expr::TypeExpr};
+use crate::frontend::{expression::{AnnotationDeclExpr, AnnotationUse, DataDeclExpr, Expression, FieldDecl, ImportExpr, ImportKind, ImplDeclExpr, MatchArm, MatchExpr, Mutability, Parameter, Pattern, TraitDeclExpr, TraitMemberDecl, TypeParam, VariantDecl}, parser::{ParseError, ParseResult, Parser, Precedence}, tokens::{Span, Spanned, StrPart, Token}, type_expr::TypeExpr};
 
 /// Result of parsing a type annotation. Parallel to `ParseResult`, but over
 /// the type grammar (`crate::frontend::type_expr`) rather than `Expression`.
@@ -28,9 +28,52 @@ impl Grammar {
         Err(Spanned::new(ParseError::ExpectedOperator, token.span.start, token.span.end))
     }
 
-    pub fn literal(_parser: &mut Parser, token: Spanned<Token>) -> ParseResult {
+    pub fn literal(parser: &mut Parser, token: Spanned<Token>) -> ParseResult {
         // a literal expression has the same span as its token
-        Ok(token.map(Expression::literal))
+        let is_name = matches!(token.item, Token::Identifier(_));
+        let lit = token.map(Expression::literal);
+        if is_name { Self::try_type_args(parser, lit) } else { Ok(lit) }
+    }
+
+    /// `f<A, B>(...)` — explicit type arguments on a callee
+    /// (`plans/COMPTIME.md` §8). `<` after a name is ambiguous with
+    /// less-than, so this is speculative: it commits only when a complete
+    /// `<types>` is followed directly by `(`, and otherwise rolls back and
+    /// leaves `<` to the comparison operator. To keep `[a < b, c > (a)]`
+    /// and `f(x < y, z > (w))` comparisons, both brackets must be written
+    /// tight: no whitespace between the name and `<`, nor between `>` and `(`.
+    fn try_type_args(parser: &mut Parser, callee: Spanned<Expression>) -> ParseResult {
+        if !parser.check(&Token::Lt) { return Ok(callee); }
+        if parser.current_token.span.start != callee.span.end { return Ok(callee); }
+        let snapshot = parser.snapshot();
+        let attempt = (|| -> Result<(Vec<Spanned<TypeExpr>>, Span), Spanned<ParseError>> {
+            parser.advance()?;
+            let mut args = vec![Self::type_expr(parser)?];
+            while parser.check(&Token::Comma) {
+                parser.advance()?;
+                args.push(Self::type_expr(parser)?);
+            }
+            let close = Self::expect_close_angle(parser)?;
+            if !parser.check(&Token::LeftParen) || parser.current_starts_joined_line()
+                || parser.current_token.span.start != close.end {
+                return Err(Spanned::from(ParseError::ExpectedExpression, close));
+            }
+            Ok((args, close))
+        })();
+        match attempt {
+            Ok((args, close)) => Ok(Spanned::from(
+                Expression::TypeArgs { target: Box::new(callee.clone()), args },
+                callee.span.merge(close),
+            )),
+            Err(_) => { parser.restore(snapshot); Ok(callee) }
+        }
+    }
+
+    /// `#name` in expression position — an annotation reference
+    /// (`f.has(#primary_key)`), never a value. `plans/COMPTIME.md` §4.
+    pub fn annotation_ref(parser: &mut Parser, token: Spanned<Token>) -> ParseResult {
+        let (name, span) = Self::dotted_name(parser)?;
+        Ok(Spanned::from(Expression::AnnotationRef(name), token.span.merge(span)))
     }
 
     /// `"a ${x} b"` — an interpolated string literal, which the lexer has
@@ -121,6 +164,45 @@ impl Grammar {
                 expr,
                 Some(mutability))
         })
+    }
+
+    /// `const NAME = expr` / `const NAME: T = expr` — `plans/COMPTIME.md`
+    /// §3. Same shape as `let`; `TypeChecker` evaluates the value at
+    /// compile time and inlines it at every reference.
+    ///
+    /// Also `const if C then A else B` and `const for x in E do body`
+    /// (§3's expansion forms), which reuse the ordinary `if`/`for`
+    /// grammar. An `else if` chained onto a `const if` is const too.
+    pub fn const_prefix(parser: &mut Parser, token: Spanned<Token>) -> ParseResult {
+        if parser.check(&Token::If) {
+            let if_tok = parser.advance()?;
+            let parsed = Self::conditional(parser, if_tok)?;
+            return Ok(Spanned::from(Self::make_const_if(parsed.item), token.span.merge(parsed.span)));
+        }
+        if parser.check(&Token::For) {
+            let for_tok = parser.advance()?;
+            let parsed = Self::for_expr(parser, for_tok)?;
+            let Expression::ForLoop(fl) = parsed.item else { unreachable!("for_expr builds a ForLoop") };
+            return Ok(Spanned::from(Expression::ConstFor(fl), token.span.merge(parsed.span)));
+        }
+        let name = parser.identifier()?;
+        Self::finish_declaration(parser, &token, name, Mutability::Const)
+    }
+
+    fn make_const_if(e: Expression) -> Expression {
+        match e {
+            Expression::Conditional(mut c) => {
+                if let Some(fb) = c.false_branch.take() {
+                    let span = fb.span;
+                    c.false_branch = Some(Box::new(match fb.item {
+                        inner @ Expression::Conditional(_) => Spanned::from(Self::make_const_if(inner), span),
+                        other => Spanned::from(other, span),
+                    }));
+                }
+                Expression::ConstIf(c)
+            }
+            other => other,
+        }
     }
 
     pub fn let_binding(parser: &mut Parser, token: Spanned<Token>) -> ParseResult {
@@ -302,7 +384,7 @@ impl Grammar {
         // A lone statement is normally handed back unwrapped — `{ e }` and
         // `e` mean the same thing. A *decorated* one can't be: its
         // `Decorated` wrapper is only ever stripped by
-        // `TypeChecker::strip_and_validate_annotations`, which runs over a
+        // `TypeChecker::collect_annotations`, which runs over a
         // block's statement list, so unwrapping here would let it escape
         // into expression position, where nothing knows what to do with it.
         //
@@ -407,6 +489,10 @@ impl Grammar {
         // call. Only the declaration side was missing it.
         parser.skip_newlines();
         while !parser.check(&Token::RightParen) && !parser.check(&Token::EOF) {
+            // `#a x: Int` — leading parameter annotations
+            // (`plans/COMPTIME.md` §5). Newlines are insignificant inside
+            // the parens, so one per line reads the same.
+            let mut annotations = Self::leading_annotations(parser)?;
             // `mut name: T` — see `MUTABILITY.md`. `mut` binds the
             // parameter, not the type, matching a `mut`
             // declaration one level up.
@@ -427,7 +513,8 @@ impl Grammar {
             } else {
                 None
             };
-            params.push(Parameter { name: param_name, ty, mutable });
+            annotations.extend(Self::trailing_annotations(parser)?);
+            params.push(Parameter { name: param_name, ty, mutable, annotations });
             parser.skip_newlines();
             if parser.check(&Token::Comma) {
                 parser.advance()?;
@@ -572,7 +659,7 @@ impl Grammar {
                 return Err(left.to(ParseError::Other(msg)))
             }
         };
-        let params = params.iter().map(|name| Parameter { name: name.to_string(), ty: None, mutable: false }).collect();
+        let params = params.iter().map(|name| Parameter { name: name.to_string(), ty: None, mutable: false, annotations: Vec::new() }).collect();
         // `->` is a *required* delimiter: an expression must follow it, so a
         // newline here can never mean "the statement ended" and is always a
         // continuation. Same rule as `=`, `then`, `else` and `is`, which
@@ -1155,11 +1242,7 @@ impl Grammar {
         // `Newline`) begins whatever the annotation attaches to.
         let args = if parser.check(&Token::LeftParen) && !parser.current_starts_joined_line() {
             parser.advance()?;
-            let args = if name == "deny" {
-                Self::lint_names(parser)?
-            } else {
-                parser.expression_list(&Token::Comma, &Token::RightParen)
-            };
+            let args = parser.expression_list(&Token::Comma, &Token::RightParen);
             let closing = parser.consume(Token::RightParen)?;
             end = closing.span;
             args
@@ -1167,30 +1250,6 @@ impl Grammar {
             Vec::new()
         };
         Ok(Spanned::from(AnnotationUse { name, args }, hash.span.merge(end)))
-    }
-
-    /// The arguments of `#deny(...)`: comma-separated lint names, which are
-    /// dashed (`implicit-copy`) and so not expressions. Each comes back as a
-    /// single identifier literal holding the dashed name.
-    fn lint_names(parser: &mut Parser) -> Result<Vec<Spanned<Expression>>, Spanned<ParseError>> {
-        let mut out = Vec::new();
-        parser.skip_newlines();
-        while !parser.check(&Token::RightParen) && !parser.check(&Token::EOF) {
-            let first = parser.identifier()?;
-            let mut name = match &first.item { Token::Identifier(s) => s.clone(), _ => unreachable!() };
-            let mut span = first.span;
-            while parser.check(&Token::Minus) {
-                parser.advance()?;
-                let part = parser.identifier()?;
-                name.push('-');
-                match &part.item { Token::Identifier(s) => name.push_str(s), _ => unreachable!() };
-                span = span.merge(part.span);
-            }
-            out.push(Spanned::from(Expression::Literal(LiteralExpr { token: Token::Identifier(name) }), span));
-            parser.skip_newlines();
-            if parser.check(&Token::Comma) { parser.advance()?; parser.skip_newlines(); } else { break; }
-        }
-        Ok(out)
     }
 
     /// A run of `#ann` annotations, each on its own line, forward-attaching
@@ -1290,6 +1349,14 @@ impl Grammar {
             parser.advance()?;
             parser.skip_newlines();
             loop {
+                // `#a Circle(...)` — a whole-variant annotation
+                // (`plans/COMPTIME.md` §5), leading only: after a variant
+                // a `#` would read as the start of the next statement.
+                let mut variant_annotations = Vec::new();
+                while parser.check(&Token::Hash) {
+                    variant_annotations.push(Self::annotation_use(parser)?.item);
+                    parser.skip_newlines();
+                }
                 let variant_name_tok = parser.identifier()?;
                 let variant_name = match &variant_name_tok.item {
                     Token::Identifier(s) => s.clone(),
@@ -1303,7 +1370,7 @@ impl Grammar {
                 } else {
                     Vec::new()
                 };
-                variants.push(VariantDecl { name: variant_name, fields: variant_fields });
+                variants.push(VariantDecl { name: variant_name, fields: variant_fields, annotations: variant_annotations });
 
                 if parser.peek_past_newlines_is(&Token::Pipe) {
                     parser.advance()?;
@@ -1557,14 +1624,32 @@ impl Grammar {
 
     /// `target.field` — infix on `.`.
     pub fn field_access(parser: &mut Parser, _t: Spanned<Token>, left: Spanned<Expression>, _prec: Precedence) -> ParseResult {
-        let field_tok = parser.identifier()?;
+        // `row.[f]` — static field access (`plans/COMPTIME.md` §4).
+        if parser.check(&Token::LeftBracket) {
+            parser.advance()?;
+            let field = parser.expression(Precedence::Assign)?;
+            let closing = parser.consume(Token::RightBracket)?;
+            return Ok(Spanned::from(
+                Expression::StaticField { target: Box::new(left.clone()), field: Box::new(field) },
+                left.span.merge(closing.span),
+            ));
+        }
+        // `x.annotation(#a)` (`plans/COMPTIME.md` §4): a keyword is a
+        // fine member name after `.`, where no declaration can start.
+        let field_tok = if parser.check(&Token::Annotation) {
+            parser.advance()?.map(|_| Token::Identifier("annotation".to_string()))
+        } else {
+            parser.identifier()?
+        };
         let field = match &field_tok.item {
             Token::Identifier(s) => s.clone(),
             _ => unreachable!(),
         };
-        Ok(Spanned {
+        let access = Spanned {
             span: left.span.merge(field_tok.span),
             item: Expression::field_access(left, field)
-        })
+        };
+        // `module.f<T>(...)`.
+        Self::try_type_args(parser, access)
     }
 }

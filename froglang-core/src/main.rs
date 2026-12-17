@@ -176,7 +176,7 @@ fn lower_for_object(
 }
 
 /// Exit with an error for each implicit copy the object compile made inside a
-/// `#deny(implicit-copy)` span.
+/// `#deny(implicit_copy)` span.
 fn exit_on_denied_copies(filename: &str, source: &str) {
     let denied = froglang_core::codegen::take_denied_copies();
     if denied.is_empty() { return; }

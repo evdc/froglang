@@ -174,7 +174,13 @@ fn check_no_nested_imports(stmts: &[Spanned<Expression>], path: &Path) -> Result
             Expression::Try(inner) | Expression::Unwrap(inner) | Expression::Arena(inner) => walk(&inner.item, path),
             Expression::Catch { value, handler } => { walk(&value.item, path)?; walk(&handler.item, path) }
             Expression::MutArg(name) => walk(&name.item, path),
-            Expression::DataDecl(_) | Expression::AnnotationDecl(_) | Expression::Literal(_) => Ok(()),
+            Expression::DataDecl(_) | Expression::AnnotationDecl(_) | Expression::Literal(_)
+            | Expression::AnnotationRef(_) => Ok(()),
+            Expression::ConstIf(_) | Expression::ConstFor(_) | Expression::StaticField { .. }
+            | Expression::TypeArgs { .. } => {
+                for c in expr.children() { walk(&c.item, path)?; }
+                Ok(())
+            }
             Expression::Decorated(d) => {
                 for a in &d.annotations {
                     for arg in &a.args { walk(&arg.item, path)?; }
@@ -602,6 +608,22 @@ fn rewrite_name(
     }
 }
 
+/// One annotation name, at a use (`#name(...)`) or a reference (`#name`):
+/// the whole (possibly dotted) name if this module declares or imports it,
+/// else `alias.member` through a qualified import (`#db.table` with
+/// `import "./db.frog" as db`).
+fn rewrite_annotation_name(name: &mut String, subst: &HashMap<String, String>, qualified: &ImportTables) {
+    if let Some(mangled) = subst.get(name.as_str()) {
+        *name = mangled.clone();
+        return;
+    }
+    if let Some((alias, member)) = name.split_once('.') {
+        if let Some(mangled) = qualified.qualified.get(alias).and_then(|m| m.names.get(member)) {
+            *name = mangled.clone();
+        }
+    }
+}
+
 /// Rewrite every `#name(...)` use's own name (never its dotted arguments'
 /// field names, which live in a different, per-annotation namespace) —
 /// `plans/DATA.md` Stage 6. Deliberately *not* `rewrite_name`: an
@@ -610,10 +632,20 @@ fn rewrite_name(
 /// `resolve_module`'s `self_prefix`, not an `alias.Member` qualified-import
 /// reference — `rewrite_name`'s dot-splitting would look "db" up as an
 /// import alias and silently fail to rewrite it.
-fn rewrite_annotation_uses(anns: &mut [AnnotationUse], subst: &HashMap<String, String>) {
+///
+/// Arguments are rewritten too: since `plans/COMPTIME.md` §5 they are const
+/// expressions, which can name a `const` or a fieldless variant declared in
+/// the module. A `field = value` argument's field name is the annotation's
+/// own, so only its value is rewritten.
+fn rewrite_annotation_uses(anns: &mut [AnnotationUse], subst: &HashMap<String, String>, qualified: &ImportTables) {
     for a in anns {
-        if let Some(mangled) = subst.get(&a.name) {
-            a.name = mangled.clone();
+        rewrite_annotation_name(&mut a.name, subst, qualified);
+        for arg in &mut a.args {
+            let mut shadow = HashSet::new();
+            match &mut arg.item {
+                Expression::Assign(assign) => rewrite(&mut assign.value.item, subst, qualified, &mut shadow, false),
+                other => rewrite(other, subst, qualified, &mut shadow, false),
+            }
         }
     }
 }
@@ -704,6 +736,7 @@ fn rewrite(
                 if let Some(ty) = &mut p.ty {
                     rewrite_type_expr(ty, subst, qualified);
                 }
+                rewrite_annotation_uses(&mut p.annotations, subst, qualified);
             }
             if let Some(rt) = &mut func.return_type {
                 rewrite_type_expr(rt, subst, qualified);
@@ -780,6 +813,41 @@ fn rewrite(
             rewrite(&mut inner.item, subst, qualified, shadow, track_let_shadow);
         }
 
+        Expression::ConstIf(c) => {
+            rewrite(&mut c.cond.item, subst, qualified, shadow, track_let_shadow);
+            rewrite(&mut c.true_branch.item, subst, qualified, shadow, track_let_shadow);
+            if let Some(fb) = &mut c.false_branch {
+                rewrite(&mut fb.item, subst, qualified, shadow, track_let_shadow);
+            }
+        }
+
+        Expression::ConstFor(fl) => {
+            rewrite(&mut fl.iterable.item, subst, qualified, shadow, track_let_shadow);
+            let already_shadowed = shadow.contains(&fl.var);
+            shadow.insert(fl.var.clone());
+            if let Some(cond) = &mut fl.cond {
+                rewrite(&mut cond.item, subst, qualified, shadow, track_let_shadow);
+            }
+            rewrite(&mut fl.body.item, subst, qualified, shadow, track_let_shadow);
+            if !already_shadowed {
+                shadow.remove(&fl.var);
+            }
+        }
+
+        Expression::StaticField { target, field } => {
+            rewrite(&mut target.item, subst, qualified, shadow, track_let_shadow);
+            rewrite(&mut field.item, subst, qualified, shadow, track_let_shadow);
+        }
+
+        // `#name` lives in the annotation namespace, mangled exactly like
+        // a `#name(...)` use (`rewrite_annotation_uses`).
+        Expression::AnnotationRef(name) => rewrite_annotation_name(name, subst, qualified),
+
+        Expression::TypeArgs { target, args } => {
+            rewrite(&mut target.item, subst, qualified, shadow, track_let_shadow);
+            for a in args { rewrite_type_expr(a, subst, qualified); }
+        }
+
         Expression::DataDecl(d) => {
             if !track_let_shadow {
                 if let Some(mangled) = subst.get(&d.name) {
@@ -793,12 +861,13 @@ fn rewrite(
             }
             for p in &mut d.fields {
                 rewrite_type_expr(&mut p.ty, subst, qualified);
-                rewrite_annotation_uses(&mut p.annotations, subst);
+                rewrite_annotation_uses(&mut p.annotations, subst, qualified);
             }
             for v in &mut d.variants {
+                rewrite_annotation_uses(&mut v.annotations, subst, qualified);
                 for p in &mut v.fields {
                     rewrite_type_expr(&mut p.ty, subst, qualified);
-                    rewrite_annotation_uses(&mut p.annotations, subst);
+                    rewrite_annotation_uses(&mut p.annotations, subst, qualified);
                 }
             }
             // A `provides` clause names traits, which are module-scoped
@@ -913,7 +982,7 @@ fn rewrite(
             }
         }
 
-        // Stripped by `TypeChecker::strip_and_validate_annotations` before
+        // Stripped by `TypeChecker::collect_annotations` before
         // any of this runs in practice — module rewriting happens earlier,
         // on the raw parsed AST, so a `Decorated` node can still reach
         // here. Its annotation arguments are literal constants (no
@@ -921,7 +990,7 @@ fn rewrite(
         // `annotation`-namespace reference, mangled the same way its
         // declaration site is above) and the wrapped declaration need it.
         Expression::Decorated(d) => {
-            rewrite_annotation_uses(&mut d.annotations, subst);
+            rewrite_annotation_uses(&mut d.annotations, subst, qualified);
             rewrite(&mut d.target.item, subst, qualified, shadow, track_let_shadow)
         }
     }

@@ -64,7 +64,7 @@ fn a_type_error_is_still_reported_as_an_error() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("Type error"));
 }
 
-const DENIED: &str = "#deny(implicit-copy)\nfunc f(): Int = {\n let a = [1, 2, 3]\n let b = a\n a[0] + b[0]\n}\nf()";
+const DENIED: &str = "#deny(implicit_copy)\nfunc f(): Int = {\n let a = [1, 2, 3]\n let b = a\n a[0] + b[0]\n}\nf()";
 
 #[test]
 fn copy_makes_an_explicit_deep_copy_that_is_not_reported() {
@@ -99,7 +99,7 @@ fn deny_turns_an_implicit_copy_into_an_error_at_the_same_location() {
 #[test]
 fn deny_accepts_an_explicit_copy_and_leaves_other_functions_alone() {
     let (out, ok) = copies(
-        "#deny(implicit-copy)\nfunc f(): Int = {\n let a = [1, 2, 3]\n let b = copy(a)\n a[0] + b[0]\n}\n\
+        "#deny(implicit_copy)\nfunc f(): Int = {\n let a = [1, 2, 3]\n let b = copy(a)\n a[0] + b[0]\n}\n\
          func g(): Int = {\n let a = [1]\n let b = a\n a[0] + b[0]\n}\nf() + g()");
     assert!(ok, "{out}");
     assert!(out.contains("1 implicit copy"), "{out}");
@@ -128,5 +128,24 @@ fn a_failed_denied_entry_leaves_the_state_usable() {
 fn an_unknown_lint_is_rejected() {
     let out = Command::new(FROG).args(["check", "#deny(nothing)\nfunc f(): Int = 1\nf()"]).output().unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("unknown lint"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("'nothing' is not a constant"));
+}
+
+#[test]
+fn the_old_dashed_lint_spelling_points_at_the_new_one() {
+    let out = Command::new(FROG).args(["check", "#deny(implicit-copy)\nfunc f(): Int = 1\nf()"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("did you mean `implicit_copy`?"), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn deny_is_an_ordinary_prelude_annotation() {
+    // Declared in the compiler prelude (`annotation deny(lints: List<Lint>)`),
+    // so the explicit list form and a qualified-free variant both work, and
+    // `Lint` is an ordinary type.
+    let (out, ok) = copies(&DENIED.replace("#deny(implicit_copy)", "#deny(lints = [implicit_copy])"));
+    assert!(!ok, "{out}");
+    assert!(out.contains("implicit-copy denied"), "{out}");
+    let out = Command::new(FROG).args(["run", "let l: Lint = implicit_copy\nprint(l)"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Lint.implicit_copy()");
 }

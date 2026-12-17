@@ -3,7 +3,7 @@
 Status: **design, nothing implemented.** Written 2026-12-15. Supersedes `plans/DATA.md`
 §Reflection (whose stated blocker, TRAITS.md stages 2–3, has shipped) and completes DATA.md
 stage 6, whose annotations are validated and then discarded. Uses the syntax in `plans/SYNTAX.md`
-(`type`, `=>`, braces, `implements`).
+(`type`, `=>`, braces, `is`, `when`).
 
 **Goal:** one consistent model for compile-time work that lets a *library* written in froglang
 do what only the compiler can do today. The motivating consumers are:

@@ -15,7 +15,7 @@
 //! shape mismatch records the *first* `(message, offset)` seen and returns
 //! an always-valid placeholder — a navigating accessor (`get`/`at`)
 //! returns the *same node it was given*, a leaf accessor a zero-ish value
-//! of its own type. That is what lets `build_read_json` synthesize one
+//! of its own type. That is what lets the prelude's `__json_read<T>` (`frontend/prelude.frog`) read one
 //! unconditional happy-path expression per type with no early-exit control
 //! flow, and check `frog_json_failed()` exactly once at the top.
 //!
@@ -82,7 +82,7 @@ fn null_doc() -> Json {
 // ── serialize leaves ─────────────────────────────────────────────────────────
 //
 // `json.to_str` is a fragment swap on `repr`'s typed-AST walk
-// (`TypeChecker::build_json`), so most of its leaves are `repr`'s own —
+// (the prelude's `__json_write<T>`), so most of its leaves are `repr`'s own —
 // `__repr_int` and `__repr_bool` already emit JSON-legal text. Only these
 // two differ, and both differ for a reason that is about JSON the format,
 // not about performance: frog notation and JSON have genuinely different
@@ -162,7 +162,7 @@ pub extern "C" fn frog_json_msg() -> i64 {
 /// each predicate slots straight into a `Conditional`'s `cond`.
 ///
 /// **None of these mark failure** — they are questions, not assertions.
-/// `build_read_json`'s union arms ask them in turn and only the final
+/// `__json_read`'s union arms ask them in turn and only the final
 /// "nothing matched" fallback (`frog_json_expect`) marks.
 macro_rules! json_is_kind {
     ($name:ident, $kind:expr) => {

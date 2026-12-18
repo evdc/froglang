@@ -24,6 +24,8 @@ use crate::frontend::typed_ast::{TypedExpr, TypedExprKind};
 /// 2. `monomorphize_generics`, then `lower_function_values` (needs every
 ///    type substituted), then `desugar_notation` (whose synthesized `Var`
 ///    callables `lower_function_values` must not see)
+///    and `splice_late_instances` (prelude template instances that
+///    `desugar_notation` itself called for)
 /// 3. `number_nodes`, which must follow both, so cloned and synthesized
 ///    nodes get ids
 /// 4. parameter conventions, then `insert_aborts`, which needs them (it
@@ -47,6 +49,7 @@ pub fn lower_checked(
     tc.desugar_operator_members(typed)?;
     tc.lower_function_values(typed)?;
     tc.desugar_notation(typed)?;
+    tc.splice_late_instances(typed)?;
     liveness::number_nodes(typed);
     let before_aborts = conventions::infer(typed, borrowers, prior);
     linear::insert_aborts(typed, tc, &before_aborts);

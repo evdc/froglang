@@ -437,11 +437,12 @@ fn test_nested_widening_reaches_block_tail_and_match_arms() {
 }
 
 #[test]
-fn test_widening_a_union_typed_call_result_is_still_rejected() {
-    let err = type_error(&format!("{}{}", NESTED_PRELUDE,
+fn test_widening_a_union_typed_call_result_retags_it() {
+    // A union-typed value (here a call's result) widens into a wider union
+    // by re-tagging: `lower_widen`'s `widen_union_value`.
+    assert_eq!(compile_and_run(&format!("{}{}", NESTED_PRELUDE,
         "func g(n: Int): Int | F = if n == 2 then F(b=2) else n\n\
          func f(n: Int): Int | E | F | G = if n == 1 then E(a=1) else g(n)\n\
-         cls(f(2))"
-    ));
-    assert!(err.contains("not yet supported"), "{}", err);
+         cls(f(2)) * 1000 + cls(f(7))"
+    )), 202007);
 }

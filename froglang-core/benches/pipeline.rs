@@ -69,6 +69,7 @@ use std::hint::black_box;
 use froglang_core::codegen::compile_and_run;
 use froglang_core::frontend::expression::Expression;
 use froglang_core::frontend::modules;
+use froglang_core::frontend::pipeline;
 use froglang_core::frontend::tokens::{Span, Spanned};
 use froglang_core::frontend::typeck::TypeChecker;
 
@@ -89,6 +90,26 @@ fn compile_only(src: &str) {
     black_box(typed);
 }
 
+/// `compile_only` plus every front-end pass after type checking
+/// (`pipeline::lower_checked`: monomorphization, notation desugaring and
+/// the prelude template instances it requests, ownership checks) — still
+/// no code generation. `json.to_str`/`json.parse` expand there, so this is
+/// the number that moves when their implementation does.
+fn front_end(src: &str) {
+    let base = std::env::temp_dir().join("<bench>");
+    let stmts = modules::resolve_source(src, &base).expect("benchmark program must parse");
+    let span = match (stmts.first(), stmts.last()) {
+        (Some(f), Some(l)) => f.span.merge(l.span),
+        _ => Span::new((0, 0), (0, 0)),
+    };
+    let mut tc = TypeChecker::new();
+    let mut typed = tc.check_and_lower(Spanned::from(Expression::Block(stmts), span))
+        .expect("benchmark program must type-check");
+    let conv = pipeline::lower_checked(&mut tc, &mut typed, &Default::default(), &Default::default(), &Default::default())
+        .expect("benchmark program must lower");
+    black_box((typed, conv));
+}
+
 // ── workloads ────────────────────────────────────────────────────────────────
 
 /// Naive recursion, zero allocation: isolates raw call and arithmetic
@@ -96,6 +117,30 @@ fn compile_only(src: &str) {
 const FIB: &str = "\
 func fib(n: Int): Int = if n <= 1 then n else fib(n - 1) + fib(n - 2)
 fib(24)
+";
+
+/// JSON round trips over a nested record, a list of records and a nominal
+/// union: every `json.to_str`/`json.parse` here expands a serializer or
+/// reader per type, so the `compile` number is the cost of that expansion
+/// (Rust builders before COMPTIME stage 6, prelude templates after).
+const JSON: &str = "\
+data Address(street: Str, city: Str, zip: Int?)
+data Tag is Plain(label: Str) | Weighted(label: Str, weight: Float) | Hidden
+data User(id: Int, name: Str, active: Bool, address: Address, tags: List<Tag>, scores: Dict<Str, Int>)
+data Team(name: Str, members: List<User>, lead: User?)
+
+func user(i: Int): User = User(id=i, name=\"user\", active=i > 3,
+    address=Address(street=\"main\", city=\"town\", zip=if i > 2 then i else none),
+    tags=[Plain(label=\"a\"), Weighted(label=\"b\", weight=1.5), Hidden], scores=[\"x\": i, \"y\": i * 2])
+
+mut total = 0
+for round in 0..40 do {
+    let team = Team(name=\"t\", members=[user(round), user(round + 1), user(round + 2)], lead=user(round))
+    let text = json.to_str(team)
+    let back: Team | JsonError = json.parse(text)
+    if back is Team then total = total + back.members.len() + text.len() else total = total - 1
+}
+total
 ";
 
 /// Structs, nominal unions with `match`, list comprehensions, and `?`/`catch`
@@ -476,7 +521,7 @@ z
 /// pairs: same computation, return-and-rebind vs `mut`-parameter/place
 /// write-back, so their ratio is the copy-elision headroom MUTABILITY.md
 /// §4 describes.
-fn runnable() -> [(&'static str, &'static str); 16] {
+fn runnable() -> [(&'static str, &'static str); 17] {
     [
         ("fib", FIB),
         ("structs", STRUCTS),
@@ -494,6 +539,7 @@ fn runnable() -> [(&'static str, &'static str); 16] {
         ("infallible", INFALLIBLE),
         ("fallible", FALLIBLE),
         ("orders", ORDERS),
+        ("json", JSON),
     ]
 }
 
@@ -514,6 +560,16 @@ fn bench_compile(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_front_end(c: &mut Criterion) {
+    let mut group = c.benchmark_group("front_end");
+    for (name, src) in runnable() {
+        group.bench_with_input(BenchmarkId::from_parameter(name), src, |b, src| {
+            b.iter(|| front_end(black_box(src)))
+        });
+    }
+    group.finish();
+}
+
 fn bench_end_to_end(c: &mut Criterion) {
     let mut group = c.benchmark_group("end_to_end");
     // `wide` and `deep` are deliberately absent: they exist to stress the
@@ -526,5 +582,5 @@ fn bench_end_to_end(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_compile, bench_end_to_end);
+criterion_group!(benches, bench_compile, bench_front_end, bench_end_to_end);
 criterion_main!(benches);

@@ -3365,6 +3365,17 @@ fn compile_binary(op: &Token, left: &Spanned<TypedExpr>, right: &Spanned<TypedEx
         return vec![negate_if_ne(op, eq, bcx)];
     }
 
+    // ── `None` equality: one value, so always equal ─────────────────
+    //
+    // Both sides still run, for their effects. Comparing their placeholder
+    // words numerically was wrong: a call returning `None` yields a dummy
+    // that needn't match a `none` literal's, so `f() == none` was false.
+    if left.item.ty == Type::None && right.item.ty == Type::None && matches!(op, Token::EqEq | Token::NotEq) {
+        compile_expr_multi(left, bcx, vars, ctx);
+        compile_expr_multi(right, bcx, vars, ctx);
+        return vec![bcx.ins().iconst(types::I8, if *op == Token::EqEq { 1 } else { 0 })];
+    }
+
     // ── Union equality (runtime tag dispatch — see `eq_union`) ──────
     //
     // `compile_expr_multi`, not `compile_expr`: an inline union occupies its
@@ -5287,8 +5298,8 @@ impl Codegen<JITModule> {
         builder.symbol("frog_read_dict_val_at", crate::runtime::read::frog_read_dict_val_at as *const u8);
         builder.symbol("frog_read_range_lo",  crate::runtime::read::frog_read_range_lo  as *const u8);
         builder.symbol("frog_read_range_hi",  crate::runtime::read::frog_read_range_hi  as *const u8);
-        // `json` (plans/DATA.md stage 8) — `TypeChecker::build_json` (serialize)
-        // and `build_read_json` (parse). `__repr_int`/`__repr_bool` are reused
+        // `json` (plans/DATA.md stage 8) — the prelude's `__json_write` (serialize)
+        // and `__json_read` (parse). `__repr_int`/`__repr_bool` are reused
         // as-is above: their output is already JSON-legal.
         builder.symbol("frog_json_escape",     crate::runtime::json::frog_json_escape     as *const u8);
         builder.symbol("frog_json_float_repr", crate::runtime::json::frog_json_float_repr as *const u8);
@@ -5467,8 +5478,8 @@ fn declare_runtime_imports(
     declare_rt(module, &mut func_ids, "frog_read_dict_val_at", "frog_read_dict_val_at", &[I64, I64], Some(I64));
     declare_rt(module, &mut func_ids, "frog_read_range_lo", "frog_read_range_lo", &[I64],           Some(I64));
     declare_rt(module, &mut func_ids, "frog_read_range_hi", "frog_read_range_hi", &[I64],           Some(I64));
-    // `json` (plans/DATA.md stage 8) — `build_json`'s two Tier-2 write
-    // leaves, then `build_read_json`'s accessors, which mirror `read`'s
+    // `json` (plans/DATA.md stage 8) — `__json_write`'s two Tier-2 write
+    // leaves, then `__json_read`'s accessors, which mirror `read`'s
     // above one for one. `__repr_int`/`__repr_bool` cover the other
     // scalars: their output is already JSON-legal.
     declare_rt(module, &mut func_ids, "frog_json_escape",     "__json_str",          &[I64],      Some(I64));

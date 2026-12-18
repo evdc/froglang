@@ -1,0 +1,198 @@
+// The compiler prelude (`plans/COMPTIME.md` §5–§6): declarations every
+// program starts with, written in froglang. Types and annotations are hoisted
+// like any block's. Every `func` here is a compile-time template, instantiated
+// (and so compiled) only where something calls it: a program that never
+// touches JSON pays nothing for the code below.
+//
+// The compiler consumes these annotations only through the annotation table,
+// like any library would.
+
+data Lint is implicit_copy
+annotation deny(lints: List<Lint>)
+
+// ── JSON (`plans/DATA.md` stage 8, ported to froglang by COMPTIME.md §6) ──
+//
+// `json.to_str(x)` calls `__json_write<T>(x)` and `json.parse(s): T |
+// JsonError` calls `__json_read<T>(node)` inside a frame the compiler keeps:
+// the document is parsed once into `runtime::json`'s DOM, read through
+// sticky-error accessors (`frog_json_*`: a shape mismatch records the first
+// error and returns a placeholder), and checked for failure once at the end.
+//
+// Shapes: a struct is an object (an array if its fields are positional), a
+// nominal union is externally tagged (`{"Circle":{"r":1}}`), or internally
+// tagged with `#json(tag = "type")` on the union (`{"type":"Circle","r":1}`).
+// An anonymous union writes each member as itself and reads by JSON kind.
+// `#json("name")` renames a field; `#json(skip)` leaves it out (reading
+// gives its default, or none). `Json` is a dynamic JSON value.
+
+annotation json(name: Str = "", skip: Bool = false, tag: Str = "")
+
+data Json is JsonNull | JsonBool(value: Bool) | JsonNum(value: Float) | JsonStr(value: Str) | JsonList(items: List<Json>) | JsonObject(fields: Dict<Str, Json>)
+
+func __json_write<T>(x: T): Str =
+    const if T == Json then __json_write_dynamic(x)
+    else const if T.kind == "str" then __json_str(x)
+    else const if T.kind == "int" then __repr_int(x)
+    else const if T.kind == "float" then __json_float(x)
+    else const if T.kind == "bool" then __repr_bool(x)
+    else const if T.kind == "none" then "null"
+    else const if T.kind == "range" then "{\"start\":" + __json_write<T.args[0]>(x.start) + ",\"end\":" + __json_write<T.args[0]>(x.end) + "}"
+    // A list or dict whose element type is still unknown is provably empty
+    // (`json.to_str([:])`).
+    else const if T.kind == "list" then (const if T.args[0].kind == "unknown" then "[]" else "[" + __str_join([for e in x do __json_write<T.args[0]>(e)], ",") + "]")
+    else const if T.kind == "dict" then (const if T.args[1].kind == "unknown" then "{}" else __json_write_dict<T>(x))
+    else const if T.kind == "struct" then __json_write_struct<T>(x)
+    else const if T.kind == "union" then __json_write_union<T>(x)
+    else const if T.kind == "anonymous_union" then __json_write_anon<T>(x)
+    else compile_error("${T.name} has no JSON form")
+
+func __json_write_dict<T>(x: T): Str = {
+    const if T.args[0] != Str then compile_error("json.to_str's Dict keys must be Str (JSON object keys are strings), got ${T.args[0].name}") else none
+    "{" + __str_join([for k in x.keys() do __json_str(k) + ":" + __json_write<T.args[1]>(x[k])], ",") + "}"
+}
+
+// A struct's own fields, as an object or (positional fields) an array.
+func __json_write_struct<T>(x: T): Str =
+    const if T.positional then "[" + __json_write_members<T>(x) + "]"
+    else "{" + __json_write_members<T>(x) + "}"
+
+// The comma-separated members of a struct or variant payload, without
+// brackets: `"a":1,"b":2`, or `1,2` for positional fields.
+func __json_write_members<T>(x: T): Str = {
+    mut parts: List<Str> = []
+    const for f in fields(T) if not (f.has(#json) and f.annotation(#json).skip) do {
+        const if T.positional then parts.push(__json_write<f.type>(x.[f]))
+        else const if f.has(#json) and f.annotation(#json).name != "" then
+            parts.push(__json_str(f.annotation(#json).name) + ":" + __json_write<f.type>(x.[f]))
+        else {
+            const KEY = "\"" + f.name + "\":"
+            parts.push(KEY + __json_write<f.type>(x.[f]))
+        }
+    }
+    __str_join(parts, ",")
+}
+
+func __json_write_union<T>(x: T): Str = {
+    mut out = ""
+    const if T.has(#json) and T.annotation(#json).tag != "" then {
+        const TAG = T.annotation(#json).tag
+        const for v in variants(T) do {
+            const if v.type.positional then compile_error("#json(tag = ...) on ${T.name} can't tag positional variant ${v.name}; give its fields names") else none
+            if x is v then {
+                let members = __json_write_members<v.type>(x)
+                out = "{" + __json_str(TAG) + ":" + __json_str(v.name) + (if members == "" then "" else "," + members) + "}"
+            } else none
+        }
+    } else {
+        const for v in variants(T) do {
+            const KEY = "{\"" + v.name + "\":"
+            if x is v then out = KEY + __json_write_struct<v.type>(x) + "}" else none
+        }
+    }
+    out
+}
+
+func __json_write_anon<T>(x: T): Str = {
+    mut out = ""
+    const for m in T.members do { if x is m then out = __json_write<m>(x) else none }
+    out
+}
+
+func __json_write_dynamic(j: Json): Str = match j {
+    is JsonNull then "null"
+    is JsonBool then __repr_bool(j.value)
+    is JsonNum then __json_float(j.value)
+    is JsonStr then __json_str(j.value)
+    is JsonList then "[" + __str_join([for e in j.items do __json_write_dynamic(e)], ",") + "]"
+    is JsonObject then "{" + __str_join([for k in j.fields.keys() do __json_str(k) + ":" + __json_write_dynamic(j.fields[k])], ",") + "}"
+}
+
+func __json_read<T>(n: Int): T =
+    const if T == Json then __json_read_dynamic(n)
+    else const if T.kind == "str" then frog_json_str(n)
+    else const if T.kind == "int" then frog_json_int(n)
+    else const if T.kind == "float" then frog_json_float(n)
+    else const if T.kind == "bool" then frog_json_bool(n)
+    else const if T.kind == "none" then none
+    else const if T.kind == "range" then construct<T>(f -> __json_read<f.type>(frog_json_get(n, f.name)))
+    else const if T.kind == "list" then [for i in 0..frog_json_len(n) do __json_read<T.args[0]>(frog_json_at(n, i))]
+    else const if T.kind == "dict" then __json_read_dict<T>(n)
+    else const if T.kind == "struct" then (const if T.is_variant then __json_read_bare_variant<T>(n) else __json_read_struct<T, T>(n))
+    else const if T.kind == "union" then __json_read_union<T>(n)
+    else const if T.kind == "anonymous_union" then __json_read_anon<T>(n)
+    else compile_error("${T.name} has no JSON form to parse")
+
+// Read struct (or variant) `S`'s fields off object/array node `n`, as a `U`:
+// `S` itself, or for a variant the union its constructor builds. A field
+// whose type admits `none` may be absent; a skipped one takes its default.
+func __json_read_struct<S, U>(n: Int): U = construct<S>(f ->
+    const if f.has(#json) and f.annotation(#json).skip then
+        (const if f.default != none then f.default
+         else const if None is f.type then none
+         else compile_error("#json(skip) field '${f.name}' of ${S.name} needs a default to parse"))
+    else const if f.positional then __json_read<f.type>(frog_json_at(n, f.index))
+    else {
+        const KEY = const if f.has(#json) and f.annotation(#json).name != "" then f.annotation(#json).name else f.name
+        const if None is f.type then (if frog_json_has(n, KEY) then __json_read<f.type>(frog_json_get(n, KEY)) else none)
+        else __json_read<f.type>(frog_json_get(n, KEY))
+    })
+
+// A variant type on its own (`Shape.Circle`, or a member of an anonymous
+// union): its bare payload, narrowed back from the union it constructs.
+func __json_read_bare_variant<V>(n: Int): V = {
+    let u = __json_read_struct<V, V.union>(n)
+    if u is V then u else panic("unreachable: a constructed variant is that variant")
+}
+
+func __json_read_union<T>(n: Int): T = {
+    const FIRST = variants(T)[0]
+    const if T.has(#json) and T.annotation(#json).tag != "" then {
+        const TAG = T.annotation(#json).tag
+        let tag = frog_json_str(frog_json_get(n, TAG))
+        const for v in variants(T) do { if tag == v.name then return __json_read_struct<v.type, T>(n) else none }
+        frog_json_expect(n, "expected a \"${TAG}\" naming a variant of ${T.name}")
+        __json_read_struct<FIRST.type, T>(n)
+    } else {
+        const for v in variants(T) do { if frog_json_has(n, v.name) then return __json_read_struct<v.type, T>(frog_json_get(n, v.name)) else none }
+        frog_json_expect(n, "expected an object tagged with a variant of ${T.name}")
+        __json_read_struct<FIRST.type, T>(frog_json_get(n, FIRST.name))
+    }
+}
+
+func __json_read_anon<T>(n: Int): T = {
+    const LAST = T.members[-1]
+    const for m in T.members do { if __json_is<m>(n) then return __json_read<m>(n) else none }
+    frog_json_expect(n, "expected ${T.name}")
+    __json_read<LAST>(n)
+}
+
+// Whether node `n` has the JSON kind `T` is written as.
+func __json_is<T>(n: Int): Bool =
+    const if T.kind == "int" then frog_json_is_int(n)
+    else const if T.kind == "float" then frog_json_is_number(n)
+    else const if T.kind == "bool" then frog_json_is_bool(n)
+    else const if T.kind == "str" then frog_json_is_str(n)
+    else const if T.kind == "none" then frog_json_is_null(n)
+    else const if T.kind == "list" or T.positional then frog_json_is_array(n)
+    else frog_json_is_object(n)
+
+func __json_read_dict<T>(n: Int): T = {
+    const if T.args[0] != Str then compile_error("json.parse's Dict keys must be Str (JSON object keys are strings), got ${T.args[0].name}") else none
+    mut d: T = [:]
+    for i in 0..frog_json_obj_len(n) do d[frog_json_key_at(n, i)] = __json_read<T.args[1]>(frog_json_val_at(n, i))
+    d
+}
+
+func __json_read_dynamic(n: Int): Json =
+    if frog_json_is_null(n) then JsonNull
+    else if frog_json_is_bool(n) then JsonBool(value = frog_json_bool(n))
+    else if frog_json_is_number(n) then JsonNum(value = frog_json_float(n))
+    else if frog_json_is_str(n) then JsonStr(value = frog_json_str(n))
+    else if frog_json_is_array(n) then JsonList(items = [for i in 0..frog_json_len(n) do __json_read_dynamic(frog_json_at(n, i))])
+    else JsonObject(fields = __json_read_object(n))
+
+func __json_read_object(n: Int): Dict<Str, Json> = {
+    mut d: Dict<Str, Json> = [:]
+    for i in 0..frog_json_obj_len(n) do d[frog_json_key_at(n, i)] = __json_read_dynamic(frog_json_val_at(n, i))
+    d
+}

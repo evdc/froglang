@@ -1114,16 +1114,50 @@ struct ComptimeTemplate {
     /// The declared signature over `binder_vars`.
     scheme_ty: Type,
     /// The scope at the declaration (froglang is declare-before-use), with
-    /// the template itself bound so it can recurse.
-    ctx: ScopeStack,
+    /// the template itself bound so it can recurse. Shared: every compiler
+    /// prelude template holds the same one.
+    ctx: Rc<ScopeStack>,
     span: Span,
 }
 
 /// Declarations every checker starts with, written in froglang. The
 /// compiler consumes these annotations only through the annotation table,
 /// like any library would (`plans/COMPTIME.md` §5).
-const COMPILER_PRELUDE: &str = "data Lint is implicit_copy\n\
-                                annotation deny(lints: List<Lint>)\n";
+const COMPILER_PRELUDE: &str = include_str!("prelude.frog");
+
+/// Runtime primitives the compiler prelude's code calls by name, with their
+/// froglang signatures: the same leaves and accessors the notation builders
+/// emit. Bound only in the prelude templates' own scope, never in user code's.
+fn prelude_runtime() -> Vec<(&'static str, Vec<Type>, Type)> {
+    use Type::{Bool, Float, Int, Str};
+    vec![
+        ("__json_str", vec![Str], Str),
+        ("__json_float", vec![Float], Str),
+        ("__repr_int", vec![Int], Str),
+        ("__repr_bool", vec![Bool], Str),
+        ("__str_join", vec![Type::list(Str), Str], Str),
+        ("frog_json_is_int", vec![Int], Bool),
+        ("frog_json_is_float", vec![Int], Bool),
+        ("frog_json_is_bool", vec![Int], Bool),
+        ("frog_json_is_str", vec![Int], Bool),
+        ("frog_json_is_null", vec![Int], Bool),
+        ("frog_json_is_array", vec![Int], Bool),
+        ("frog_json_is_object", vec![Int], Bool),
+        ("frog_json_is_number", vec![Int], Bool),
+        ("frog_json_has", vec![Int, Str], Bool),
+        ("frog_json_expect", vec![Int, Str], Int),
+        ("frog_json_int", vec![Int], Int),
+        ("frog_json_float", vec![Int], Float),
+        ("frog_json_bool", vec![Int], Bool),
+        ("frog_json_str", vec![Int], Str),
+        ("frog_json_get", vec![Int, Str], Int),
+        ("frog_json_at", vec![Int, Int], Int),
+        ("frog_json_len", vec![Int], Int),
+        ("frog_json_obj_len", vec![Int], Int),
+        ("frog_json_key_at", vec![Int, Int], Str),
+        ("frog_json_val_at", vec![Int, Int], Int),
+    ]
+}
 
 pub struct TypeChecker {
     /// Variable (value level) name -> Type, lexically scoped.
@@ -1245,6 +1279,9 @@ pub struct TypeChecker {
     /// names: what `functions(module, #a)` lists (`plans/COMPTIME.md` §4).
     /// A redeclaration (REPL) keeps its first position.
     declared_functions: Vec<(String, Vec<String>)>,
+    /// Compiler-prelude function name -> its template symbol, for the
+    /// compiler's own calls into the prelude (`prelude_call`).
+    prelude_symbols: HashMap<String, String>,
     /// Uses collected by the current `hoist_declarations` call, not yet
     /// validated. Always empty between calls.
     pending_annotations: Vec<PendingAnnotation>,
@@ -1620,7 +1657,7 @@ impl TypeChecker {
     /// `ctx`'s bindings — what `empty`/`new` and the trait bootstrap build
     /// on. The one place the full field list is spelled out.
     fn blank(ctx: HashMap<String, Type>) -> Self {
-        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), declared_functions: Vec::new(), pending_annotations: Vec::new(), pending_consts: HashMap::new(), hoisted_consts: Vec::new(), comptime_templates: HashMap::new(), annotated_templates: std::collections::HashSet::new(), skip_annotation_record: false, comptime_instances: HashMap::new(), pending_instances: Vec::new(), declared_binder_vars: HashMap::new(), declared_binder_names: HashMap::new(), notation_mode: NotationMode::Repr }
+        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), declared_functions: Vec::new(), prelude_symbols: HashMap::new(), pending_annotations: Vec::new(), pending_consts: HashMap::new(), hoisted_consts: Vec::new(), comptime_templates: HashMap::new(), annotated_templates: std::collections::HashSet::new(), skip_annotation_record: false, comptime_instances: HashMap::new(), pending_instances: Vec::new(), declared_binder_vars: HashMap::new(), declared_binder_names: HashMap::new(), notation_mode: NotationMode::Repr }
     }
 
     pub fn empty() -> Self {
@@ -1695,6 +1732,25 @@ impl TypeChecker {
         });
         let mut stmts = stmts.clone();
         self.hoist_declarations(&mut stmts, false).expect("the compiler prelude must type-check");
+        // Every prelude function is a template sharing one scope: the root
+        // scope plus the runtime primitives it calls.
+        let mut scope = self.ctx.clone();
+        for (name, params, result) in prelude_runtime() {
+            scope.insert(name.to_string(), Type::Function { params, result: Box::new(result) });
+        }
+        let shared = Rc::new(scope);
+        for s in stmts {
+            let span = s.span;
+            let Expression::Assign(a) = s.item else { continue };
+            let Some(name) = a.target.item.get_identifier().map(str::to_string) else { continue };
+            let Expression::Function(func) = a.value.item else { continue };
+            if let Err(e) = self.declare_template(name.clone(), func, span, Some(Rc::clone(&shared))) {
+                panic!("the compiler prelude's '{}' must declare: {}", name, e.item.msg);
+            }
+            if let Some(sym) = self.ctx.symbol(&name).map(str::to_string) {
+                self.prelude_symbols.insert(name, sym);
+            }
+        }
     }
 
     /// `Iterable<Item>`/`Container<Item>` (`RANGES.md` Stage 2) — seeded by
@@ -2531,8 +2587,15 @@ impl TypeChecker {
     /// `None` when its root isn't a constant.
     fn eval_const_path(&self, name: &str) -> Option<Result<ConstValue, String>> {
         let root_end = name.find(['.', '[']).unwrap_or(name.len());
-        let mut v = self.ctx.constant(&name[..root_end])?.clone();
+        let root = &name[..root_end];
         let mut rest = &name[root_end..];
+        let mut v = match self.ctx.constant(root) {
+            Some(v) => v.clone(),
+            // A template's type parameter, as the root of a path
+            // (`T.args[0]`); a bare `T` is resolved by the caller.
+            None if !rest.is_empty() && !self.ctx.contains_key(root) => ConstValue::Type(self.lookup(self.type_param_scope.get(root)?)),
+            None => return None,
+        };
         while !rest.is_empty() {
             let step = if let Some(r) = rest.strip_prefix('.') {
                 let end = r.find(['.', '[']).unwrap_or(r.len());
@@ -2680,18 +2743,93 @@ impl TypeChecker {
             // branches, each leaf's original `Widen` is peeled back off,
             // and the plain member underneath is boxed straight into
             // `target` under `target`'s own tag numbering.
-            if let Some(widened) = self.widen_into_branches(lowered, &target)? {
-                return Ok(widened);
+            let distributes = matches!(&lowered.item.kind,
+                TypedExprKind::Widen { .. } | TypedExprKind::Conditional { false_branch: Some(_), .. })
+                || matches!(&lowered.item.kind, TypedExprKind::Block(stmts) if !stmts.is_empty());
+            if distributes {
+                if let Some(widened) = self.widen_into_branches(lowered, &target)? {
+                    return Ok(widened);
+                }
+                unreachable!("widen_into_branches handles every shape `distributes` accepts");
             }
-            return Err(Spanned::from(TypeError {
-                msg: format!("widening a union-typed value ({}) into a different union ({}) is not yet supported", from, target)
-            }, span));
+            return self.widen_union_value(lowered, &from, &target);
         }
         let Some(tag) = members.iter().position(|m| *m == from) else { return Ok(lowered) };
         Ok(Spanned::from(
             TypedExpr { id: 0, ty: target.clone(), kind: TypedExprKind::Widen { value: Box::new(lowered), tag: tag as u32 } },
             span,
         ))
+    }
+
+    /// Widen a union-typed value into a wider union by re-tagging it: test
+    /// which member it holds and box that member into `target` under
+    /// `target`'s own tag. Every member of `from` must be a member of
+    /// `target`. A freshly built variant (`VariantInit`) is retyped as its
+    /// variant's struct and boxed directly. Anything else is bound to a
+    /// temporary and dispatched: a nominal union per variant (`IsVariant`,
+    /// then the variant rebuilt from its fields as match narrowing does),
+    /// an anonymous one per member (`TypeTag`/`Narrow`).
+    fn widen_union_value(&self, mut lowered: Spanned<TypedExpr>, from: &Type, target: &Type) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        static TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let span = lowered.span;
+        let (Type::Union(from_members), Type::Union(target_members)) = (from, target) else {
+            unreachable!("widen_union_value is only called for a union into a union")
+        };
+        let tag_in_target = |m: &Type| target_members.iter().position(|t| t == m);
+        if let Some(missing) = from_members.iter().find(|m| tag_in_target(m).is_none()) {
+            return Err(Spanned::from(TypeError {
+                msg: format!("can't widen {} into {}: {} is not a member of it", from, target, missing)
+            }, span));
+        }
+        let boxed = |value: Spanned<TypedExpr>, member: &Type| Spanned::from(TypedExpr {
+            id: 0, ty: target.clone(),
+            kind: TypedExprKind::Widen { value: Box::new(value), tag: tag_in_target(member).expect("checked above") as u32 },
+        }, span);
+        let nominal = self.resolve_union(from).map(|(n, d)| (n.to_string(), d.clone()));
+        if let (Some((enum_name, _)), TypedExprKind::VariantInit { variant, .. }) = (&nominal, &lowered.item.kind) {
+            let variant_ty = Type::strukt(format!("{}.{}", enum_name, variant));
+            lowered.item.ty = variant_ty.clone();
+            return Ok(boxed(lowered, &variant_ty));
+        }
+        let temp = format!("__widen{}", TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let var = || Spanned::from(TypedExpr { id: 0, ty: from.clone(), kind: TypedExprKind::Var(temp.clone()) }, span);
+        let assign = Spanned::from(TypedExpr { id: 0, ty: from.clone(), kind: TypedExprKind::Assign { name: temp.clone(), value: Box::new(lowered), decl: true } }, span);
+        // (test, boxed member) per member, in `from`'s own order.
+        let mut arms: Vec<(Spanned<TypedExpr>, Spanned<TypedExpr>)> = Vec::new();
+        match &nominal {
+            Some((enum_name, def)) => {
+                for (idx, (vname, vfields)) in def.variants.iter().enumerate() {
+                    let qualified = format!("{}.{}", enum_name, vname);
+                    let fields = def.common.iter().map(|(f, t)| (f.clone(), Box::new(Spanned::from(TypedExpr {
+                        id: 0, ty: t.clone(),
+                        kind: TypedExprKind::FieldAccess { target: Box::new(var()), field: f.clone(), enum_name: Some(enum_name.clone()) },
+                    }, span)))).chain(vfields.iter().map(|(f, t)| (f.clone(), Box::new(Spanned::from(TypedExpr {
+                        id: 0, ty: t.clone(),
+                        kind: TypedExprKind::VariantField { target: Box::new(var()), enum_name: enum_name.clone(), variant: vname.clone(), field: f.clone() },
+                    }, span))))).collect();
+                    let variant_ty = Type::strukt(qualified.clone());
+                    let value = Spanned::from(TypedExpr { id: 0, ty: variant_ty.clone(), kind: TypedExprKind::StructInit { name: qualified, fields } }, span);
+                    let test = Spanned::from(TypedExpr { id: 0, ty: Type::Bool, kind: TypedExprKind::IsVariant {
+                        target: Box::new(var()), enum_name: enum_name.clone(), variant: vname.clone(), tag: idx as u32,
+                    } }, span);
+                    arms.push((test, boxed(value, &variant_ty)));
+                }
+            }
+            None => {
+                for (idx, member) in from_members.iter().enumerate() {
+                    let value = Spanned::from(TypedExpr { id: 0, ty: member.clone(), kind: TypedExprKind::Narrow { value: Box::new(var()), tag: idx as u32 } }, span);
+                    let test = Spanned::from(TypedExpr { id: 0, ty: Type::Bool, kind: TypedExprKind::TypeTag { target: Box::new(var()), tag: idx as u32 } }, span);
+                    arms.push((test, boxed(value, member)));
+                }
+            }
+        }
+        let (_, mut chain) = arms.pop().expect("a union has members");
+        while let Some((test, value)) = arms.pop() {
+            chain = Spanned::from(TypedExpr { id: 0, ty: target.clone(), kind: TypedExprKind::Conditional {
+                cond: Box::new(test), true_branch: Box::new(value), false_branch: Some(Box::new(chain)),
+            } }, span);
+        }
+        Ok(Spanned::from(TypedExpr { id: 0, ty: target.clone(), kind: TypedExprKind::Block(vec![assign, chain]) }, span))
     }
 
     /// `lower_widen`'s union-to-union fallback: push a widening into
@@ -2968,9 +3106,9 @@ impl TypeChecker {
                 if !matches!(arg_ty, Type::TypeVar { .. }) {
                     self.check_json_serializable(&arg_ty, arg.span)?;
                 }
-                // A placeholder, expanded by `desugar_notation` into
-                // `build_json`'s per-type fragments — `repr`'s exact
-                // arrangement, and for the same post-monomorphization
+                // A placeholder, expanded by `desugar_notation` into a call
+                // to the prelude's `__json_write<T>` once `T` is concrete —
+                // `repr`'s arrangement, for the same post-monomorphization
                 // reasons (see `desugar_notation`'s own doc comment).
                 let callable = Spanned::from(TypedExpr {
                     id: 0,
@@ -3003,7 +3141,7 @@ impl TypeChecker {
                 msg: format!("{} has no JSON form — json.to_str needs Show", ty)
             }, span));
         }
-        self.check_no_recursive_union(ty, span, "json.to_str", "formats it field-by-field")
+        Ok(())
     }
 
     /// `read(s)` — a bare call to the reserved name, exactly the shape
@@ -5016,6 +5154,17 @@ impl TypeChecker {
                 let index = self.eval_const(&ix.index.item)?;
                 Self::const_index(&target, &index)
             }
+            // `if`/`const if` over a constant condition picks a branch; only
+            // that branch is evaluated.
+            Expression::Conditional(c) | Expression::ConstIf(c) => match self.eval_const(&c.cond.item)? {
+                ConstValue::Bool(true) => self.eval_const(&c.true_branch.item),
+                ConstValue::Bool(false) => match &c.false_branch {
+                    Some(fb) => self.eval_const(&fb.item),
+                    None => Ok(ConstValue::None),
+                },
+                other => Err(format!("a constant `if` needs a constant Bool, not {}", other)),
+            },
+            Expression::Block(stmts) if stmts.len() == 1 => self.eval_const(&stmts[0].item),
             // `T is Int`, `f.type is Str`: a subtype test on types.
             Expression::IsPattern(ip) if ip.pattern.binds.is_empty() => {
                 let ConstValue::Type(t) = self.eval_const(&ip.subject.item)? else {
@@ -5214,6 +5363,30 @@ impl TypeChecker {
         }
     }
 
+    /// `T.kind`: which shape of type `t` is, for code that dispatches on
+    /// it (`plans/COMPTIME.md` §6's derives). One of `int`, `float`,
+    /// `bool`, `str`, `none`, `list`, `dict`, `range`, `struct` (a union
+    /// variant's struct too), `union` (nominal), `anonymous_union`,
+    /// `function`, `unknown`.
+    fn type_kind(&self, t: &Type) -> &'static str {
+        let t = self.lookup(t);
+        if t.as_range_elem().is_some() { return "range"; }
+        if t.as_list_elem().is_some() { return "list"; }
+        if t.as_dict_kv().is_some() { return "dict"; }
+        match &t {
+            Type::Int => "int",
+            Type::Float => "float",
+            Type::Bool => "bool",
+            Type::Str => "str",
+            Type::None => "none",
+            Type::Named { .. } => "struct",
+            Type::Union(_) if self.resolve_union(&t).is_some() => "union",
+            Type::Union(_) => "anonymous_union",
+            Type::Function { .. } => "function",
+            Type::Never | Type::TypeVar { .. } => "unknown",
+        }
+    }
+
     /// A type as a diagnostic should name it: a nominal union by its
     /// declared name rather than its member list.
     fn type_label(&self, t: &Type) -> String {
@@ -5246,7 +5419,34 @@ impl TypeChecker {
                 Type::Union(_) => self.union_defs.iter().find(|(_, d)| d.ty == *t).map(|(n, _)| Self::declared_name(n)).unwrap_or_else(|| t.to_string()),
                 other => other.to_string(),
             })),
+            (ConstValue::Type(t), "kind") => Ok(ConstValue::Str(self.type_kind(t).to_string())),
+            (ConstValue::Type(t), "args") => Ok(ConstValue::List(match self.lookup(t) {
+                Type::Named { args, .. } => args.into_iter().map(ConstValue::Type).collect(),
+                _ => Vec::new(),
+            })),
+            (ConstValue::Type(t), "members") => match self.lookup(t) {
+                Type::Union(ms) => Ok(ConstValue::List(ms.into_iter().map(ConstValue::Type).collect())),
+                other => Err(format!("{} is not a union, so it has no members", self.type_label(&other))),
+            },
+            (ConstValue::Type(t), "union") => match self.lookup(t) {
+                Type::Named { name, args } if args.is_empty() => match name.rsplit_once('.') {
+                    Some((u, _)) if self.union_defs.contains_key(u) => Ok(ConstValue::Type(self.union_defs[u].ty.clone())),
+                    _ => Err(format!("{} is not a union variant, so it has no union", self.type_label(t))),
+                },
+                _ => Err(format!("{} is not a union variant, so it has no union", self.type_label(t))),
+            },
+            (ConstValue::Type(t), "is_variant") => Ok(ConstValue::Bool(matches!(self.lookup(t),
+                Type::Named { name, args } if args.is_empty() && name.rsplit_once('.').is_some_and(|(u, _)| self.union_defs.contains_key(u))))),
+            (ConstValue::Type(t), "positional") => Ok(ConstValue::Bool(match self.lookup(t) {
+                Type::Named { name, .. } => matches!(self.struct_templates.get(&name), Some(f) if !f.is_empty() && is_positional_fields(f)),
+                _ => false,
+            })),
             (ConstValue::Field { name, .. }, "name") => Ok(ConstValue::Str(name.clone())),
+            (ConstValue::Field { owner, name, .. }, "index") => self.struct_templates.get(owner)
+                .and_then(|fs| fs.iter().position(|(n, _)| n == name))
+                .map(|i| ConstValue::Int(i as i64)).ok_or_else(unknown),
+            (ConstValue::Field { owner, .. }, "positional") => Ok(ConstValue::Bool(
+                matches!(self.struct_templates.get(owner), Some(f) if !f.is_empty() && is_positional_fields(f)))),
             (ConstValue::Field { ty, .. }, "type") => Ok(ConstValue::Type(ty.clone())),
             (ConstValue::Field { owner, name, .. }, "default") => Ok(self.struct_field_defaults.get(owner)
                 .and_then(|m| m.get(name)).cloned().unwrap_or(ConstValue::None)),
@@ -5450,8 +5650,10 @@ impl TypeChecker {
                     // declares one), so compare the source spelling.
                     provided.push((Self::declared_name(fname), ConstValue::Bool(true)));
                 }
-                _ if ann.args.len() == 1 && field_defs.len() == 1 => {
-                    // Single positional value sugar: `#rename("x")`.
+                _ if ann.args.len() == 1 && !field_defs.is_empty() => {
+                    // Single positional value sugar: `#rename("x")`, or
+                    // `#json("firstName")` for the first of several fields
+                    // (the rest take their defaults).
                     let cv = self.eval_const(&arg.item).map_err(|msg| Spanned::from(TypeError {
                         msg: format!("annotation '{}': {}", ann.name, msg)
                     }, arg.span))?;
@@ -5796,6 +5998,37 @@ impl TypeChecker {
             }, span));
         }
         Ok(idx)
+    }
+
+    /// A pattern naming a compile-time value rather than a type or variant
+    /// (`x is v` with `v` from `variants(T)`, `x is m` with `m` from
+    /// `T.members`, `x is v.type`): rewritten to the variant's
+    /// `Union.Variant` form, which both the nominal and the anonymous paths
+    /// accept. A plain type constant needs no rewrite — `resolve_type_name`
+    /// already reads constants.
+    fn resolve_const_pattern(&self, p: &mut Pattern) {
+        if p.resolved_member.is_some() { return; }
+        let path = match &p.path {
+            Some(root) => format!("{}.{}", root, p.variant),
+            None => p.variant.clone(),
+        };
+        let value = match self.eval_const_path(&path) {
+            Some(Ok(v)) => v,
+            _ => return,
+        };
+        let (union, variant) = match value {
+            ConstValue::VariantDesc { union, variant } => (union, variant),
+            ConstValue::Type(t) => match self.lookup(&t) {
+                Type::Named { name, args } if args.is_empty() => match name.rsplit_once('.') {
+                    Some((u, v)) if self.union_defs.contains_key(u) => (u.to_string(), v.to_string()),
+                    _ => return,
+                },
+                _ => return,
+            },
+            _ => return,
+        };
+        p.path = Some(union);
+        p.variant = variant;
     }
 
     /// Validate a match/`is` pattern naming a bare type (`is Int`) against
@@ -9565,7 +9798,7 @@ impl TypeChecker {
                     if let (Mutability::Immutable, None, Expression::Function(func)) = (mutability, &a.typ, &a.value.item) {
                         if Self::is_comptime_template(func) {
                             let func = func.clone();
-                            return self.declare_template(name, func, span);
+                            return self.declare_template(name, func, span, None);
                         }
                     }
                     match &a.typ {
@@ -10023,7 +10256,7 @@ impl TypeChecker {
     /// signature (which must be fully annotated — there is no body to infer
     /// from until an instance exists) is bound as a generic scheme, and the
     /// untyped declaration is kept for `instantiate_template`. Emits nothing.
-    fn declare_template(&mut self, name: String, func: FunctionExpr, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+    fn declare_template(&mut self, name: String, func: FunctionExpr, span: Span, shared_ctx: Option<Rc<ScopeStack>>) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
         if let Some(p) = func.params.iter().find(|p| p.ty.is_none()) {
             return Err(Spanned::from(TypeError {
                 msg: format!("'{}' is expanded at compile time, so its parameters need types — '{}' has none", name, p.name)
@@ -10063,7 +10296,7 @@ impl TypeChecker {
             binder_vars,
             func,
             scheme_ty,
-            ctx: self.ctx.clone(),
+            ctx: shared_ctx.unwrap_or_else(|| Rc::new(self.ctx.clone())),
             span,
         };
         self.comptime_templates.insert(symbol, Rc::new(template));
@@ -10101,7 +10334,27 @@ impl TypeChecker {
             Some(Mutability::Immutable),
         ), tpl.span);
 
-        let saved_ctx = std::mem::replace(&mut self.ctx, tpl.ctx.clone());
+        let saved_ctx = std::mem::replace(&mut self.ctx, (*tpl.ctx).clone());
+        // Templates see each other regardless of declaration order, so they
+        // can be mutually recursive (a derive's walk over a type and its
+        // fields): every template not otherwise bound in the declaration's
+        // scope is bound here, the latest declaration of each name winning.
+        let mut latest: HashMap<&str, (u64, &str)> = HashMap::new();
+        for (sym, t) in &self.comptime_templates {
+            let id = sym.rsplit_once('#').and_then(|(_, n)| n.parse::<u64>().ok()).unwrap_or(0);
+            let entry = latest.entry(t.name.as_str()).or_insert((id, sym.as_str()));
+            if id > entry.0 { *entry = (id, sym.as_str()); }
+        }
+        let forward: Vec<(String, Type, Vec<(String, Vec<Trait>)>, String)> = latest.into_iter()
+            .filter(|(name, _)| !self.ctx.contains_key(name))
+            .map(|(name, (_, sym))| {
+                let t = &self.comptime_templates[sym];
+                (name.to_string(), t.scheme_ty.clone(), t.binder_vars.clone(), sym.to_string())
+            })
+            .collect();
+        for (name, ty, binders, sym) in forward {
+            self.ctx.insert_generalized(name, ty, binders, Some(sym));
+        }
         let mut scope = HashMap::new();
         for (binder, arg) in tpl.binder_names.iter().zip(args.iter()) {
             match arg {
@@ -10227,6 +10480,77 @@ impl TypeChecker {
         raw.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect()
     }
 
+    /// A call to compiler-prelude template `name` at `types`, with
+    /// `args` already lowered: the compiler's own way into prelude code
+    /// (`json.to_str` / `json.parse` call `__json_write` / `__json_read`).
+    /// An error inside the instance is reported at `span`, the user's call,
+    /// since the prelude's own source isn't the user's to look at.
+    fn prelude_call(&mut self, name: &str, types: Vec<Type>, args: Vec<Spanned<TypedExpr>>, result: Type, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        let symbol = self.prelude_symbols.get(name).cloned().unwrap_or_else(|| panic!("'{}' is declared by the compiler prelude", name));
+        // A type variable still unresolved here is an empty literal's
+        // element type (`json.to_str([:])`): `Never`, which reflection
+        // reports as kind `unknown`.
+        let types: Vec<Type> = types.iter().map(|t| {
+            let t = self.lookup(t);
+            let mut free = Vec::new();
+            self.free_vars(&t, &mut free);
+            let never: HashMap<String, Type> = free.into_iter().map(|(v, _)| (v, Type::Never)).collect();
+            t.substitute(&never)
+        }).collect();
+        let mangled = self.instantiate_template(&symbol, types.into_iter().map(ConstValue::Type).collect())
+            .map_err(|mut e| {
+                // The prelude's own instance frames (`in `__json_write<S>`: `)
+                // name internals; the message after them is the library's.
+                let mut msg = e.item.msg.as_str();
+                while let Some(rest) = msg.strip_prefix("in `__") {
+                    let Some(end) = rest.find('`') else { break };
+                    msg = rest[end + 1..].trim_start_matches([':', ',']).trim_start();
+                }
+                e.item.msg = msg.to_string();
+                Spanned::from(e.item, span)
+            })?;
+        let callable = Spanned::from(TypedExpr {
+            id: 0,
+            ty: Type::Function { params: args.iter().map(|a| a.item.ty.clone()).collect(), result: Box::new(result.clone()) },
+            kind: TypedExprKind::Var(mangled),
+        }, span);
+        Ok(Spanned::from(TypedExpr {
+            id: 0, ty: result,
+            kind: TypedExprKind::Call { callable: Box::new(callable), args: args.into_iter().map(Arg::Value).collect() },
+        }, span))
+    }
+
+    /// Splice template instances lowered *after* `monomorphize_generics`
+    /// (a `json.to_str` placeholder expands into a prelude template call in
+    /// `desugar_notation`) into the entry, giving each the passes the rest
+    /// of the entry already had. Instances are concrete, so they need no
+    /// monomorphization; a new one can expand further placeholders, hence
+    /// the loop.
+    pub fn splice_late_instances(&mut self, typed: &mut Spanned<TypedExpr>) -> Result<(), Spanned<TypeError>> {
+        let mut late = Vec::new();
+        loop {
+            let batch = self.take_pending_instances();
+            if batch.is_empty() { break; }
+            for mut inst in batch {
+                self.substitute_types_deep(&mut inst, &HashMap::new());
+                self.validate_codegen_constraints(&inst)?;
+                self.desugar_notation(&mut inst)?;
+                late.push(inst);
+            }
+        }
+        if late.is_empty() { return Ok(()); }
+        let span = typed.span;
+        let mut stmts = match std::mem::replace(&mut typed.item.kind, TypedExprKind::NoneLit) {
+            TypedExprKind::Block(s) => s,
+            other => vec![Spanned::from(TypedExpr { id: 0, ty: typed.item.ty.clone(), kind: other }, span)],
+        };
+        let tail = stmts.pop();
+        stmts.extend(late);
+        stmts.extend(tail);
+        typed.item.kind = TypedExprKind::Block(stmts);
+        Ok(())
+    }
+
     /// Instances lowered since the last call, for the caller to splice into
     /// the program (`monomorphize_generics`).
     fn take_pending_instances(&mut self) -> Vec<Spanned<TypedExpr>> {
@@ -10270,6 +10594,21 @@ impl TypeChecker {
             }
             explicit = Some(tys);
             c.callable = target;
+        }
+        // `compile_error("...")`: a library's own compile-time rejection
+        // (`plans/COMPTIME.md` §5: a consumer that can't use what it's
+        // given raises its own error). Only reached when lowered, so it
+        // belongs in a `const if` branch.
+        if c.callable.item.get_identifier() == Some("compile_error") && !self.ctx.contains_key("compile_error") && explicit.is_none() {
+            let msg = match c.args.as_slice() {
+                [arg] => match self.eval_const(&arg.item) {
+                    Ok(ConstValue::Str(m)) => m,
+                    Ok(other) => format!("{}", other),
+                    Err(e) => format!("compile_error needs a constant message: {}", e),
+                },
+                _ => "compile_error takes one constant message".to_string(),
+            };
+            return Err(Spanned::from(TypeError { msg }, span));
         }
         if c.callable.item.get_identifier() == Some("construct") && !self.ctx.contains_key("construct") {
             return self.lower_construct(c, explicit, &descriptors, span);
@@ -10349,14 +10688,32 @@ impl TypeChecker {
                     }, span));
                 }
             }
+            // The instance's own signature: the scheme at these binders. An
+            // explicit type argument can be wider than the argument passed
+            // (`show<Int | Str>("hi")`), so each argument is widened into
+            // its parameter's type here.
+            let subst: HashMap<String, Type> = binders.iter().zip(concrete.iter())
+                .map(|((v, _), t)| (v.clone(), t.clone())).collect();
+            let instance_ty = self.lookup(&scheme_ty).substitute(&subst);
             let args: Vec<ConstValue> = concrete.into_iter().enumerate()
                 .map(|(i, t)| descriptors.get(i).cloned().flatten().unwrap_or(ConstValue::Type(t)))
                 .collect();
             let mangled = self.instantiate_template(symbol.as_deref().expect("a template has a symbol"), args)?;
-            let TypedExprKind::Call { callable, .. } = &mut typed.item.kind else { unreachable!("matched above") };
+            let TypedExprKind::Call { callable, args: call_args } = &mut typed.item.kind else { unreachable!("matched above") };
             callable.item.kind = TypedExprKind::Var(mangled);
-            callable.item.ty = self.lookup(&callable.item.ty);
-            typed.item.ty = self.lookup(&typed.item.ty);
+            if let Type::Function { params, result } = &instance_ty {
+                for (arg, pty) in call_args.iter_mut().zip(params.iter()) {
+                    if let Arg::Value(v) = arg {
+                        let taken = std::mem::replace(v, Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::NoneLit }, span));
+                        *v = self.lower_widen(taken, pty)?;
+                    }
+                }
+                callable.item.ty = instance_ty.clone();
+                typed.item.ty = (**result).clone();
+            } else {
+                callable.item.ty = self.lookup(&callable.item.ty);
+                typed.item.ty = self.lookup(&typed.item.ty);
+            }
         }
         Ok(typed)
     }
@@ -12280,7 +12637,8 @@ impl TypeChecker {
     // `then`-scope for them to enter (`if subject is P then ...` is
     // intercepted by `lower_conditional`, which routes through
     // `lower_match` so its binds *are* reachable).
-    fn lower_is_pattern(&mut self, ip: IsPatternExpr, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+    fn lower_is_pattern(&mut self, mut ip: IsPatternExpr, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        self.resolve_const_pattern(&mut ip.pattern);
         let subject_span = ip.subject.span;
         let target = self.check_and_lower(*ip.subject)?;
         let resolved = self.lookup(&target.item.ty);
@@ -12584,7 +12942,8 @@ impl TypeChecker {
     /// `lower_match` with the subject already lowered. Validates the arms
     /// against the subject union (pattern names, bind arity, exhaustiveness)
     /// and then desugars.
-    fn lower_match_lowered(&mut self, subject: Spanned<TypedExpr>, narrow_target: Option<String>, subject_span: Span, arms: Vec<MatchArm>, default: Option<Box<Spanned<Expression>>>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+    fn lower_match_lowered(&mut self, subject: Spanned<TypedExpr>, narrow_target: Option<String>, subject_span: Span, mut arms: Vec<MatchArm>, default: Option<Box<Spanned<Expression>>>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        for arm in arms.iter_mut() { self.resolve_const_pattern(&mut arm.pattern); }
         let resolved_subject = self.lookup(&subject.item.ty);
         let Some((enum_name, def)) = self.resolve_union(&resolved_subject).map(|(n, d)| (n.to_string(), d.clone())) else {
             if !matches!(&resolved_subject, Type::Union(_)) {
@@ -13168,12 +13527,10 @@ impl TypeChecker {
     /// synthesized node's `id: 0` is fine — the next pass assigns real ones.
     pub fn desugar_notation(&mut self, expr: &mut Spanned<TypedExpr>) -> Result<(), Spanned<TypeError>> {
         self.desugar_notation_children(&mut expr.item.kind)?;
-        // Two placeholders, one pass: `repr(x)` and `json.to_str(x)` are
-        // the same walk over the same types with different fragments
-        // (`DATA.md`'s "one lowering serves repr, json.to_str, ... by
-        // swapping the fragments"), so they expand at the same point, under
-        // the same post-monomorphization guarantees, and `build_json`'s
-        // arms mirror `build_repr`'s one for one.
+        // Two placeholders, one pass: `repr(x)` and `json.to_str(x)` expand
+        // at the same point, under the same post-monomorphization
+        // guarantees. `repr` is still built here (`build_repr`); JSON calls
+        // the prelude's `__json_write<T>`.
         let placeholder = match &expr.item.kind {
             TypedExprKind::Call { callable, .. } => match &callable.item.kind {
                 TypedExprKind::Var(name) if name == Notation::Repr.callee()   => Notation::Repr,
@@ -13252,7 +13609,7 @@ impl TypeChecker {
                 self.notation_mode = outer;
                 built?
             }
-            Notation::Json => self.build_json(&ty, temp_var, span)?,
+            Notation::Json => self.prelude_call("__json_write", vec![ty.clone()], vec![temp_var], Type::Str, span)?,
         };
         *expr = Spanned::from(TypedExpr { id: 0, ty: Type::Str, kind: TypedExprKind::Block(vec![temp_assign, body]) }, span);
         Ok(())
@@ -13843,632 +14200,17 @@ impl TypeChecker {
         Ok(tail.expect("an anonymous union always has at least two members"))
     }
 
-    // ── `json.to_str` (`plans/DATA.md` stage 8) ─────────────────────────────
+    // ── JSON (`plans/DATA.md` stage 8) ──────────────────────────────────────
     //
-    // The same walk as `build_repr` above, arm for arm, with different
-    // fragments — which is the concrete cash value of DATA.md's "one
-    // lowering serves `repr`, `json.to_str`, ... by swapping the
-    // fragments", and the reason `repr` was built as a typed-AST desugar
-    // rather than a fourth `print_value`-shaped codegen walk. Nothing here
-    // is a new mechanism: `str_cat`, `str_lit`, `build_str_join`,
-    // `Comprehension`, `IsVariant`/`VariantField`, `TypeTag`/`Narrow` are
-    // all `build_repr`'s, unchanged.
-    //
-    // Where the two genuinely differ, they differ because JSON is a
-    // different format, not because this is a different compiler:
-    //
-    //  - `Str` escapes with JSON's table (`__json_str`), never frog
-    //    notation's (`DATA.md`'s two tiers must not share a mechanism).
-    //  - `Float` has no spelling for `inf`/`nan`, so `__json_float` emits
-    //    `null` — `json.to_str` returns `Str`, not `Str | JsonError`.
-    //  - A struct is an object (`{"f":...}`) or, if its fields are
-    //    positional, an array.
-    //  - A nominal union is **externally tagged**: `{"Circle":{"r":1}}`.
-    //    Uniform across named, positional and nullary variants, ambiguous
-    //    for none of them, and it reserves no field name — internal
-    //    tagging cannot represent a positional or non-object payload at
-    //    all, so it could not be the default without there being two
-    //    incompatible default shapes. (`#json(tag="kind")` is the deferred
-    //    way to ask for the other one.)
-    //  - `Int` and `Bool` reuse `__repr_int`/`__repr_bool` outright: their
-    //    output is already JSON-legal, and a second pair of leaves that
-    //    happened to agree would just be two things to keep in agreement.
-
-    /// `json.to_str`'s per-type dispatch, mirroring `build_repr`'s
-    /// (including its arm *order*, which `Range`-before-struct depends on).
-    /// `ty` must already be `self.lookup`-resolved — same contract.
-    fn build_json(&mut self, ty: &Type, v: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        if let Some(elem_ty) = ty.as_range_elem().cloned() {
-            self.materialize_struct(ty);
-            let start = Spanned::from(TypedExpr { id: 0, ty: elem_ty.clone(), kind: TypedExprKind::FieldAccess { target: Box::new(v.clone()), field: "start".to_string(), enum_name: None } }, span);
-            let end   = Spanned::from(TypedExpr { id: 0, ty: elem_ty.clone(), kind: TypedExprKind::FieldAccess { target: Box::new(v),         field: "end".to_string(),   enum_name: None } }, span);
-            let start_json = self.build_json(&elem_ty, start, span)?;
-            let end_json   = self.build_json(&elem_ty, end, span)?;
-            return Ok(Self::str_cat(vec![
-                Self::str_lit("{\"start\":", span), start_json,
-                Self::str_lit(",\"end\":", span), end_json,
-                Self::str_lit("}", span),
-            ], span));
-        }
-        // Unlike `build_repr_struct`, the name is not needed: JSON writes
-        // an object or an array, never `Name(...)`.
-        if ty.as_struct_name().is_some() {
-            return self.build_json_struct(ty, v, span);
-        }
-        if let Some(elem_ty) = ty.as_list_elem().cloned() {
-            return self.build_json_list(&elem_ty, v, span);
-        }
-        if let Some((key_ty, val_ty)) = ty.as_dict_kv() {
-            let (key_ty, val_ty) = (key_ty.clone(), val_ty.clone());
-            if key_ty != Type::Str && !matches!(key_ty, Type::TypeVar { .. }) {
-                return Err(Spanned::from(TypeError {
-                    msg: format!("json.to_str's Dict keys must be Str (JSON object keys are strings), got {}", key_ty)
-                }, span));
-            }
-            return self.build_json_dict(&val_ty, v, span);
-        }
-        match ty {
-            Type::Union(members) => {
-                let members = members.clone();
-                self.build_json_union(&members, v, span)
-            }
-            Type::Str   => Ok(Self::repr_leaf_call("__json_str", Type::Str, v, span)),
-            Type::None  => Ok(Self::str_lit("null", span)),
-            Type::Int   => Ok(Self::repr_leaf_call("__repr_int", Type::Int, v, span)),
-            Type::Float => Ok(Self::repr_leaf_call("__json_float", Type::Float, v, span)),
-            Type::Bool  => Ok(Self::repr_leaf_call("__repr_bool", Type::Bool, v, span)),
-            // An empty list's element type, reached from `build_json_list`
-            // only when there provably are no elements — same reasoning as
-            // `build_repr`'s arm, which explains the asymmetry.
-            Type::TypeVar { .. } => Err(Spanned::from(TypeError {
-                msg: "cannot infer the type of json.to_str's argument; annotate the expected type".to_string()
-            }, span)),
-            other => Err(Spanned::from(TypeError { msg: format!("{} has no JSON form", other) }, span)),
-        }
-    }
-
-    /// `{"f":...,"g":...}`, or `[...]` if the fields are positional — a
-    /// "tuple struct" (`data Lit(Int)`) has no field names to key an object
-    /// by, and inventing `"0"`/`"1"` would put froglang's own internal
-    /// synthetic field-name keys on the wire.
-    fn build_json_struct(&mut self, ty: &Type, v: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let fields = self.materialize_struct(ty);
-        let accessors = fields.iter().map(|(fname, fty)| {
-            let fv = Spanned::from(TypedExpr {
-                id: 0, ty: fty.clone(),
-                kind: TypedExprKind::FieldAccess { target: Box::new(v.clone()), field: fname.clone(), enum_name: None },
-            }, span);
-            (fname.clone(), fty.clone(), fv)
-        }).collect::<Vec<_>>();
-        self.build_json_fields(&accessors, span)
-    }
-
-    /// The shared "these fields, as an object or an array" body — used by
-    /// both an ordinary struct and a nominal union variant's payload, which
-    /// is the whole reason external tagging is uniform across variant
-    /// shapes.
-    fn build_json_fields(&mut self, fields: &[(String, Type, Spanned<TypedExpr>)], span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let names: Vec<(String, Type)> = fields.iter().map(|(n, t, _)| (n.clone(), t.clone())).collect();
-        // `is_positional_fields` is vacuously true for a nullary variant
-        // (`data Shape is ... | Blank()`), which would put `[]` on the wire
-        // for something that is conceptually a record with no fields. `{}`
-        // is the right empty payload, and keeps every *named* variant's
-        // shape an object whether or not it happens to have fields today.
-        let positional = !names.is_empty() && is_positional_fields(&names);
-        let (open, close) = if positional { ("[", "]") } else { ("{", "}") };
-        let mut parts = vec![Self::str_lit(open, span)];
-        for (i, (fname, fty, fv)) in fields.iter().enumerate() {
-            if i != 0 { parts.push(Self::str_lit(",", span)); }
-            if !positional {
-                // The key is JSON-escaped at build time, not at runtime:
-                // it is a compile-time-known declared name, so escaping it
-                // here folds into the surrounding `StrLit` and costs
-                // nothing at all at run time.
-                parts.push(Self::str_lit(format!("{}:", crate::runtime::json::dom::escape(fname)), span));
-            }
-            parts.push(self.build_json(fty, fv.clone(), span)?);
-        }
-        parts.push(Self::str_lit(close, span));
-        Ok(Self::str_cat(parts, span))
-    }
-
-    /// `[e0,e1,...]` — `build_repr_list`'s twin, down to the two
-    /// temporaries and the transient comprehension read. See its doc
-    /// comment for why both exist.
-    fn build_json_list(&mut self, elem_ty: &Type, v: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        if matches!(elem_ty, Type::TypeVar { .. }) {
-            return Ok(Self::str_lit("[]", span));
-        }
-        let list_name = format!("__json_l{}", self.next_id); self.next_id += 1;
-        let elem_name = format!("__json_e{}", self.next_id); self.next_id += 1;
-        let list_ty = Type::list(elem_ty.clone());
-
-        let list_assign = Spanned::from(TypedExpr { id: 0, ty: list_ty.clone(), kind: TypedExprKind::Assign { name: list_name.clone(), value: Box::new(v), decl: true } }, span);
-        let list_var = Spanned::from(TypedExpr { id: 0, ty: list_ty, kind: TypedExprKind::Var(list_name) }, span);
-        let elem_var = Spanned::from(TypedExpr { id: 0, ty: elem_ty.clone(), kind: TypedExprKind::Var(elem_name.clone()) }, span);
-        let elem_json = self.build_json(elem_ty, elem_var, span)?;
-
-        let comprehension = Spanned::from(TypedExpr {
-            id: 0, ty: Type::list(Type::Str),
-            kind: TypedExprKind::Comprehension { var: elem_name, iterable: Box::new(list_var), cond: None, body: Box::new(elem_json), iter_via: None },
-        }, span);
-        let joined = Self::build_str_join(comprehension, Self::str_lit(",", span), span);
-        let cat = Self::str_cat(vec![Self::str_lit("[", span), joined, Self::str_lit("]", span)], span);
-        Ok(Spanned::from(TypedExpr { id: 0, ty: Type::Str, kind: TypedExprKind::Block(vec![list_assign, cat]) }, span))
-    }
-
-    /// `{"k0":v0,...}` — `Dict<Str, V>` JSON notation. Caller (`build_json`)
-    /// has already rejected a non-`Str` key, so this only ever builds a
-    /// genuine JSON object. No empty-object special case is needed the way
-    /// `build_repr_dict` needs one for `[:]`: `{}` is unambiguous, JSON has
-    /// no separate empty-array-vs-empty-object collision to disambiguate.
-    fn build_json_dict(&mut self, val_ty: &Type, v: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        // Only reachable for a provably empty dict (`json.to_str([:])`) —
-        // same reasoning as `build_json_list`'s identical guard.
-        if matches!(val_ty, Type::TypeVar { .. }) {
-            return Ok(Self::str_lit("{}", span));
-        }
-        let dict_name = format!("__json_d{}", self.next_id); self.next_id += 1;
-        let key_name = format!("__json_k{}", self.next_id); self.next_id += 1;
-        let dict_ty = Type::dict(Type::Str, val_ty.clone());
-
-        let dict_var = |name: &str| Spanned::from(TypedExpr { id: 0, ty: dict_ty.clone(), kind: TypedExprKind::Var(name.to_string()) }, span);
-        let dict_assign = Spanned::from(TypedExpr { id: 0, ty: dict_ty.clone(), kind: TypedExprKind::Assign { name: dict_name.clone(), value: Box::new(v), decl: true } }, span);
-
-        let keys_call = self.finish_keys_values(dict_var(&dict_name), true, span, span)?;
-        let key_var = Spanned::from(TypedExpr { id: 0, ty: Type::Str, kind: TypedExprKind::Var(key_name.clone()) }, span);
-        // The key is JSON-escaped at *runtime* here, unlike a struct
-        // field's compile-time-known name (`build_json_fields`) — a
-        // `Dict` key is an ordinary runtime `Str` value.
-        let key_json = Self::repr_leaf_call("__json_str", Type::Str, key_var, span);
-        let index_expr = Spanned::from(TypedExpr {
-            id: 0, ty: val_ty.clone(),
-            kind: TypedExprKind::Index {
-                target: Box::new(dict_var(&dict_name)),
-                index: Box::new(Spanned::from(TypedExpr { id: 0, ty: Type::Str, kind: TypedExprKind::Var(key_name.clone()) }, span)),
-            },
-        }, span);
-        let val_json = self.build_json(val_ty, index_expr, span)?;
-        let pair = Self::str_cat(vec![key_json, Self::str_lit(":", span), val_json], span);
-
-        let comprehension = Spanned::from(TypedExpr {
-            id: 0, ty: Type::list(Type::Str),
-            kind: TypedExprKind::Comprehension { var: key_name, iterable: Box::new(keys_call), cond: None, body: Box::new(pair), iter_via: None },
-        }, span);
-        let joined = Self::build_str_join(comprehension, Self::str_lit(",", span), span);
-        let cat = Self::str_cat(vec![Self::str_lit("{", span), joined, Self::str_lit("}", span)], span);
-        Ok(Spanned::from(TypedExpr { id: 0, ty: Type::Str, kind: TypedExprKind::Block(vec![dict_assign, cat]) }, span))
-    }
-
-    /// `build_repr_union`'s twin — same temp-binding, same nominal /
-    /// anonymous split.
-    fn build_json_union(&mut self, members: &[Type], v: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let union_ty = Type::Union(members.to_vec());
-        let subj_name = format!("__json_u{}", self.next_id); self.next_id += 1;
-        let subj_assign = Spanned::from(TypedExpr { id: 0, ty: union_ty.clone(), kind: TypedExprKind::Assign { name: subj_name.clone(), value: Box::new(v), decl: true } }, span);
-
-        let resolved = self.resolve_union(&union_ty).map(|(n, d)| (n.to_string(), d.clone()));
-        let body = match resolved {
-            Some((enum_name, def)) => self.build_json_nominal_union(&enum_name, &def, &subj_name, &union_ty, span)?,
-            None => self.build_json_anon_union(members, &subj_name, &union_ty, span)?,
-        };
-        Ok(Spanned::from(TypedExpr { id: 0, ty: Type::Str, kind: TypedExprKind::Block(vec![subj_assign, body]) }, span))
-    }
-
-    /// `{"Variant":<payload>}` — external tagging. The payload is the
-    /// variant's common-then-own fields through `build_json_fields`, so a
-    /// named variant is an object, a positional one an array, and a nullary
-    /// one the empty object `{}`. Right-to-left fold over `IsVariant` with
-    /// the last variant as the bare else, exactly `build_repr_nominal_union`.
-    fn build_json_nominal_union(&mut self, enum_name: &str, def: &UnionDef, subj_name: &str, subj_ty: &Type, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let common = def.common.clone();
-        let variants = def.variants.clone();
-        let mut tail: Option<Spanned<TypedExpr>> = None;
-        for (idx, (vname, vfields)) in variants.iter().enumerate().rev() {
-            let subject_var = Spanned::from(TypedExpr { id: 0, ty: subj_ty.clone(), kind: TypedExprKind::Var(subj_name.to_string()) }, span);
-
-            let flat: Vec<(String, Type)> = common.iter().chain(vfields.iter()).cloned().collect();
-            let accessors = flat.iter().enumerate().map(|(i, (fname, fty))| {
-                let fv = if i < common.len() {
-                    Spanned::from(TypedExpr {
-                        id: 0, ty: fty.clone(),
-                        kind: TypedExprKind::FieldAccess { target: Box::new(subject_var.clone()), field: fname.clone(), enum_name: Some(enum_name.to_string()) },
-                    }, span)
-                } else {
-                    Spanned::from(TypedExpr {
-                        id: 0, ty: fty.clone(),
-                        kind: TypedExprKind::VariantField { target: Box::new(subject_var.clone()), enum_name: enum_name.to_string(), variant: vname.clone(), field: fname.clone() },
-                    }, span)
-                };
-                (fname.clone(), fty.clone(), fv)
-            }).collect::<Vec<_>>();
-            let payload = self.build_json_fields(&accessors, span)?;
-            let body = Self::str_cat(vec![
-                Self::str_lit(format!("{{{}:", crate::runtime::json::dom::escape(vname)), span),
-                payload,
-                Self::str_lit("}", span),
-            ], span);
-
-            if tail.is_none() {
-                tail = Some(body);
-                continue;
-            }
-            let cond = Spanned::from(TypedExpr {
-                id: 0, ty: Type::Bool,
-                kind: TypedExprKind::IsVariant { target: Box::new(subject_var), enum_name: enum_name.to_string(), variant: vname.clone(), tag: idx as u32 },
-            }, span);
-            tail = Some(Spanned::from(TypedExpr {
-                id: 0, ty: Type::Str,
-                kind: TypedExprKind::Conditional { cond: Box::new(cond), true_branch: Box::new(body), false_branch: tail.map(Box::new) },
-            }, span));
-        }
-        Ok(tail.expect("a nominal union always declares at least one variant"))
-    }
-
-    /// Anonymous unions serialize **permissively** — each member as its own
-    /// JSON, with no tag at all (`Int | None` is a number or `null`). Only
-    /// `json.parse` restricts them (`check_json_readable`), because only
-    /// reading needs to tell them apart again; writing does not, and
-    /// refusing to write a value froglang can perfectly well describe would
-    /// be a restriction with nothing behind it. `DATA.md` stage 8's
-    /// "serialization stays permissive".
-    fn build_json_anon_union(&mut self, members: &[Type], subj_name: &str, subj_ty: &Type, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let mut tail: Option<Spanned<TypedExpr>> = None;
-        for (idx, member_ty) in members.iter().enumerate().rev() {
-            let subject_var = Spanned::from(TypedExpr { id: 0, ty: subj_ty.clone(), kind: TypedExprKind::Var(subj_name.to_string()) }, span);
-            let narrowed = if *member_ty == Type::None {
-                Self::str_lit("null", span)
-            } else {
-                let narrow_val = Spanned::from(TypedExpr {
-                    id: 0, ty: member_ty.clone(),
-                    kind: TypedExprKind::Narrow { value: Box::new(subject_var.clone()), tag: idx as u32 },
-                }, span);
-                self.build_json(member_ty, narrow_val, span)?
-            };
-
-            if tail.is_none() {
-                tail = Some(narrowed);
-                continue;
-            }
-            let cond = Spanned::from(TypedExpr {
-                id: 0, ty: Type::Bool,
-                kind: TypedExprKind::TypeTag { target: Box::new(subject_var), tag: idx as u32 },
-            }, span);
-            tail = Some(Spanned::from(TypedExpr {
-                id: 0, ty: Type::Str,
-                kind: TypedExprKind::Conditional { cond: Box::new(cond), true_branch: Box::new(narrowed), false_branch: tail.map(Box::new) },
-            }, span));
-        }
-        Ok(tail.expect("an anonymous union always has at least two members"))
-    }
-
-    // ── `json.parse` (`plans/DATA.md` stage 8) ──────────────────────────────
-    //
-    // `build_read_json` is to `build_json` what `build_read` is to
-    // `build_repr`, and it is built against the same runtime contract:
-    // `runtime/json`'s accessors are sticky-error-and-continue, so this
-    // synthesizes one unconditional happy-path expression per type with no
-    // early-exit control flow, and `lower_json_parse` checks
-    // `frog_json_failed()` exactly once at the top.
-    //
-    // Two things here have no counterpart in `build_read`:
-    //
-    //  - **Absent vs. `null`** (DATA.md stage 8's semantics decision 1).
-    //    A named field whose type admits `None` may be missing entirely;
-    //    `frog_json_has` (the one probe that does *not* mark failure) is
-    //    what asks. A *present* `null` needs no special case at all — the
-    //    field's own `T | None` dispatch already tests `frog_json_is_null`
-    //    — so the whole rule is one `Conditional` around the ordinary read.
-    //  - **External tagging**, which makes "is this the `Circle` variant?"
-    //    into "does this object have a `Circle` key?" — `frog_json_has`
-    //    again, in place of `read`'s `frog_read_is_call`.
-
-    /// `json.parse`'s per-type dispatch, `build_json`'s inverse and
-    /// `build_read`'s twin. `node` is a `Type::Int`-typed opaque handle
-    /// into `runtime::json`'s parsed document.
-    fn build_read_json(&mut self, ty: &Type, node: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        if let Some(elem_ty) = ty.as_range_elem().cloned() {
-            self.materialize_struct(ty);
-            let lo_node = Self::read_call2("frog_json_get", Type::Int, Type::Str, Type::Int, node.clone(), Self::str_lit("start", span), span);
-            let hi_node = Self::read_call2("frog_json_get", Type::Int, Type::Str, Type::Int, node, Self::str_lit("end", span), span);
-            let lo = self.build_read_json(&elem_ty, lo_node, span)?;
-            let hi = self.build_read_json(&elem_ty, hi_node, span)?;
-            let name = ty.as_struct_name().expect("Range is a struct name").to_string();
-            return Ok(Spanned::from(TypedExpr {
-                id: 0, ty: ty.clone(),
-                kind: TypedExprKind::StructInit { name, fields: vec![("start".to_string(), Box::new(lo)), ("end".to_string(), Box::new(hi))] },
-            }, span));
-        }
-        if let Some(name) = ty.as_struct_name().map(str::to_string) {
-            return self.build_read_json_struct(&name, ty, node, span);
-        }
-        if let Some(elem_ty) = ty.as_list_elem().cloned() {
-            return self.build_read_json_list(&elem_ty, node, span);
-        }
-        if let Some((key_ty, val_ty)) = ty.as_dict_kv() {
-            let (key_ty, val_ty) = (key_ty.clone(), val_ty.clone());
-            if key_ty != Type::Str {
-                return Err(Spanned::from(TypeError {
-                    msg: format!("json.parse's Dict keys must be Str (JSON object keys are strings), got {}", key_ty)
-                }, span));
-            }
-            return self.build_read_json_dict(&val_ty, node, span);
-        }
-        match ty {
-            Type::Union(members) => {
-                let members = members.clone();
-                let union_ty = Type::Union(members.clone());
-                self.build_read_json_union_as(&members, node, &union_ty, span)
-            }
-            Type::Str   => Ok(Self::read_leaf_call("frog_json_str", Type::Int, Type::Str, node, span)),
-            Type::None  => Ok(Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::NoneLit }, span)),
-            Type::Int   => Ok(Self::read_leaf_call("frog_json_int", Type::Int, Type::Int, node, span)),
-            Type::Float => Ok(Self::read_leaf_call("frog_json_float", Type::Int, Type::Float, node, span)),
-            Type::Bool  => Ok(Self::read_leaf_call("frog_json_bool", Type::Int, Type::Bool, node, span)),
-            other => Err(Spanned::from(TypeError { msg: format!("{} has no JSON form to parse", other) }, span)),
-        }
-    }
-
-    /// An object keyed by declared field name, or an array if the fields
-    /// are positional — `build_json_struct`'s inverse. Keys are fetched by
-    /// name, so key order in the input is irrelevant for free.
-    fn build_read_json_struct(&mut self, name: &str, ty: &Type, node: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let fields = self.materialize_struct(ty);
-        // The node is read once per field, so bind it — `node` may be an
-        // arbitrary accessor call, and re-evaluating `frog_json_get(...)`
-        // per field would re-navigate (and re-mark) each time.
-        let node_name = format!("__json_s{}", self.next_id); self.next_id += 1;
-        let node_assign = Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::Assign { name: node_name.clone(), value: Box::new(node), decl: true } }, span);
-        let out = self.build_read_json_fields(&fields, &node_name, span)?;
-        let init = Spanned::from(TypedExpr { id: 0, ty: ty.clone(), kind: TypedExprKind::StructInit { name: name.to_string(), fields: out } }, span);
-        Ok(Spanned::from(TypedExpr { id: 0, ty: ty.clone(), kind: TypedExprKind::Block(vec![node_assign, init]) }, span))
-    }
-
-    /// The shared "read these fields off this node" body — `build_json_fields`'
-    /// inverse, used by both a struct and a nominal variant's payload, and
-    /// where DATA.md stage 8's absent-vs-`null` rule lives.
-    fn build_read_json_fields(&mut self, fields: &[(String, Type)], node_name: &str, span: Span) -> Result<Vec<(String, Box<Spanned<TypedExpr>>)>, Spanned<TypeError>> {
-        let positional = !fields.is_empty() && is_positional_fields(fields);
-        let mut out = Vec::with_capacity(fields.len());
-        for (i, (fname, fty)) in fields.iter().enumerate() {
-            let fnode = if positional {
-                Self::read_call2("frog_json_at", Type::Int, Type::Int, Type::Int, Self::node_var(node_name, span), Self::int_lit(i as i64, span), span)
-            } else {
-                Self::read_call2("frog_json_get", Type::Int, Type::Str, Type::Int, Self::node_var(node_name, span), Self::str_lit(fname.clone(), span), span)
-            };
-            let fval = self.build_read_json(fty, fnode, span)?;
-            // Absent is permitted iff the type admits `None`, and yields
-            // `none` — serde's rule, and the only one under which an
-            // optional field is actually optional. A *present* `null` is
-            // already handled by `fty`'s own union dispatch, so this is
-            // only about absence. A positional field can't be absent
-            // (there is no name to be missing) — the array either has the
-            // element or it doesn't, which is a shape error.
-            let fval = if !positional && Self::admits_none(fty) {
-                let has = Self::read_call2("frog_json_has", Type::Int, Type::Str, Type::Bool, Self::node_var(node_name, span), Self::str_lit(fname.clone(), span), span);
-                let none_lit = Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::NoneLit }, span);
-                let absent = self.lower_widen(none_lit, fty)?;
-                Spanned::from(TypedExpr {
-                    id: 0, ty: fty.clone(),
-                    kind: TypedExprKind::Conditional { cond: Box::new(has), true_branch: Box::new(fval), false_branch: Some(Box::new(absent)) },
-                }, span)
-            } else {
-                fval
-            };
-            out.push((fname.clone(), Box::new(fval)));
-        }
-        Ok(out)
-    }
-
-    /// Does `ty` have `none` among its possible values? Union
-    /// normalization flattens and dedups, so this is the whole question —
-    /// froglang structurally cannot express serde's `Option<Option<T>>`,
-    /// which is exactly why absent and `null` have to mean the same thing
-    /// (DATA.md stage 8's decision 1 and its rejection of a distinct
-    /// `missing`).
-    fn admits_none(ty: &Type) -> bool {
-        matches!(ty, Type::Union(members) if members.contains(&Type::None))
-    }
-
-    /// `[for i in 0..len(node) do read(at(node, i))]` — `build_read_list`'s
-    /// twin, including the `Range<Int>` (not `List<Int>`) iterable.
-    fn build_read_json_list(&mut self, elem_ty: &Type, node: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let node_name = format!("__json_n{}", self.next_id); self.next_id += 1;
-        let idx_name = format!("__json_i{}", self.next_id); self.next_id += 1;
-        let node_assign = Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::Assign { name: node_name.clone(), value: Box::new(node), decl: true } }, span);
-
-        let len_call = Self::read_leaf_call("frog_json_len", Type::Int, Type::Int, Self::node_var(&node_name, span), span);
-        let range = Spanned::from(TypedExpr {
-            id: 0, ty: Type::range(Type::Int),
-            kind: TypedExprKind::Range { start: Box::new(Self::int_lit(0, span)), end: Box::new(len_call) },
-        }, span);
-        let elem_node = Self::read_call2("frog_json_at", Type::Int, Type::Int, Type::Int, Self::node_var(&node_name, span), Self::node_var(&idx_name, span), span);
-        let elem_val = self.build_read_json(elem_ty, elem_node, span)?;
-
-        let comprehension = Spanned::from(TypedExpr {
-            id: 0, ty: Type::list(elem_ty.clone()),
-            kind: TypedExprKind::Comprehension { var: idx_name, iterable: Box::new(range), cond: None, body: Box::new(elem_val), iter_via: None },
-        }, span);
-        Ok(Spanned::from(TypedExpr { id: 0, ty: Type::list(elem_ty.clone()), kind: TypedExprKind::Block(vec![node_assign, comprehension]) }, span))
-    }
-
-    /// `Dict<Str, V>` JSON parsing — `build_json_dict`'s inverse,
-    /// `build_read_dict`'s twin with `frog_json_*` accessors in place of
-    /// `frog_read_*` ones. Builds the `Dict` with the same unrolled-loop
-    /// shape `build_read_dict` uses, for the same reason (a runtime pair
-    /// count, no comprehension-shaped `Dict` builder to reuse).
-    fn build_read_json_dict(&mut self, val_ty: &Type, node: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let node_name = format!("__json_dn{}", self.next_id); self.next_id += 1;
-        let node_assign = Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::Assign { name: node_name.clone(), value: Box::new(node), decl: true } }, span);
-
-        let len_call = Self::read_leaf_call("frog_json_obj_len", Type::Int, Type::Int, Self::node_var(&node_name, span), span);
-        let len_name = format!("__json_dl{}", self.next_id); self.next_id += 1;
-        let len_assign = Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::Assign { name: len_name.clone(), value: Box::new(len_call), decl: true } }, span);
-
-        let range = Spanned::from(TypedExpr {
-            id: 0, ty: Type::range(Type::Int),
-            kind: TypedExprKind::Range { start: Box::new(Self::int_lit(0, span)), end: Box::new(Self::node_var(&len_name, span)) },
-        }, span);
-        let idx_name = format!("__json_di{}", self.next_id); self.next_id += 1;
-
-        let dict_name = format!("__json_dd{}", self.next_id); self.next_id += 1;
-        let dict_ty = Type::dict(Type::Str, val_ty.clone());
-        let alloc_dict = Spanned::from(TypedExpr { id: 0, ty: dict_ty.clone(), kind: TypedExprKind::Dict(Vec::new()) }, span);
-        let dict_assign = Spanned::from(TypedExpr { id: 0, ty: dict_ty.clone(), kind: TypedExprKind::Assign { name: dict_name.clone(), value: Box::new(alloc_dict), decl: true } }, span);
-
-        // `frog_json_key_at` returns a fresh `Str` directly (no further
-        // `build_read_json` dispatch needed — it's already the right leaf
-        // type), unlike `frog_json_val_at`, which returns an opaque node
-        // handle `build_read_json(val_ty, ...)` still has to interpret.
-        let key_val = Self::read_call2("frog_json_key_at", Type::Int, Type::Int, Type::Str, Self::node_var(&node_name, span), Self::node_var(&idx_name, span), span);
-        let val_node = Self::read_call2("frog_json_val_at", Type::Int, Type::Int, Type::Int, Self::node_var(&node_name, span), Self::node_var(&idx_name, span), span);
-        let val_val = self.build_read_json(val_ty, val_node, span)?;
-
-        let place = Place { root: dict_name.clone(), path: vec![PlaceSeg::Index {
-            index: Box::new(key_val),
-            elem_ty: val_ty.clone(),
-            is_dict: true,
-        }] };
-        let insert = Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::PlaceAssign { place, value: Box::new(val_val) } }, span);
-
-        let loop_body = Spanned::from(TypedExpr {
-            id: 0, ty: Type::None,
-            kind: TypedExprKind::ForLoop { var: idx_name, iterable: Box::new(range), cond: None, body: Box::new(insert), iter_via: None },
-        }, span);
-
-        let dict_var = Spanned::from(TypedExpr { id: 0, ty: dict_ty, kind: TypedExprKind::Var(dict_name) }, span);
-        Ok(Spanned::from(TypedExpr {
-            id: 0, ty: dict_var.item.ty.clone(),
-            kind: TypedExprKind::Block(vec![node_assign, len_assign, dict_assign, loop_body, dict_var]),
-        }, span))
-    }
-
-    /// `build_read_union_as`'s twin, and it exists for the same reason —
-    /// see that function's doc comment for why `json.parse(s): Shape |
-    /// JsonError` has to be built against the *wide* type from the start
-    /// rather than widened into it afterward.
-    fn build_read_json_union_as(&mut self, members: &[Type], node: Spanned<TypedExpr>, target_ty: &Type, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let union_ty = Type::Union(members.to_vec());
-        let node_name = format!("__json_u{}", self.next_id); self.next_id += 1;
-        let node_assign = Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::Assign { name: node_name.clone(), value: Box::new(node), decl: true } }, span);
-
-        let resolved = self.resolve_union(&union_ty).map(|(n, d)| (n.to_string(), d.clone()));
-        let body = match resolved {
-            Some((enum_name, def)) => self.build_read_json_nominal_union(&enum_name, &def, &node_name, target_ty, span)?,
-            None => self.build_read_json_anon_union(members, &node_name, target_ty, span)?,
-        };
-        Ok(Spanned::from(TypedExpr { id: 0, ty: target_ty.clone(), kind: TypedExprKind::Block(vec![node_assign, body]) }, span))
-    }
-
-    /// External tagging's inverse: `frog_json_has(node, "Variant")` picks
-    /// the arm, `frog_json_get(node, "Variant")` is the payload. Every
-    /// variant is tested (the input might name none of them) with a real
-    /// `frog_json_expect` fallback, exactly as `build_read_nominal_union`
-    /// does and for the same reason. The `nominal_target` split is also
-    /// that function's — see its comment for why a `VariantInit` cannot
-    /// simply be stamped with a wider union.
-    fn build_read_json_nominal_union(&mut self, enum_name: &str, def: &UnionDef, node_name: &str, union_ty: &Type, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let common = def.common.clone();
-        let variants = def.variants.clone();
-        let nominal_target = self.resolve_union(union_ty).map(|(n, _)| n) == Some(enum_name);
-        let Type::Union(target_members) = union_ty else {
-            unreachable!("build_read_json_nominal_union's union_ty is always a Type::Union")
-        };
-        let target_members = target_members.clone();
-
-        let mut constructions: Vec<Spanned<TypedExpr>> = Vec::with_capacity(variants.len());
-        for (idx, (vname, vfields)) in variants.iter().enumerate() {
-            let flat: Vec<(String, Type)> = common.iter().chain(vfields.iter()).cloned().collect();
-            // The payload object is bound once per arm: every field of the
-            // variant reads it, and re-navigating to it per field would
-            // re-mark on a malformed input as well as being wasteful.
-            let payload_name = format!("__json_p{}", self.next_id); self.next_id += 1;
-            let payload = Self::read_call2("frog_json_get", Type::Int, Type::Str, Type::Int, Self::node_var(node_name, span), Self::str_lit(vname.clone(), span), span);
-            let payload_assign = Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::Assign { name: payload_name.clone(), value: Box::new(payload), decl: true } }, span);
-            let fields_out = self.build_read_json_fields(&flat, &payload_name, span)?;
-
-            let variant_ty = Type::strukt(format!("{}.{}", enum_name, vname));
-            let init = Spanned::from(TypedExpr {
-                id: 0, ty: if nominal_target { union_ty.clone() } else { variant_ty.clone() },
-                kind: TypedExprKind::VariantInit { enum_name: enum_name.to_string(), variant: vname.clone(), tag: idx as u32, fields: fields_out },
-            }, span);
-            let built = if nominal_target { init } else {
-                let tag = target_members.iter().position(|m| *m == variant_ty)
-                    .expect("every variant of the union being parsed is a member of the target union") as u32;
-                Spanned::from(TypedExpr { id: 0, ty: union_ty.clone(), kind: TypedExprKind::Widen { value: Box::new(init), tag } }, span)
-            };
-            constructions.push(Spanned::from(TypedExpr {
-                id: 0, ty: union_ty.clone(), kind: TypedExprKind::Block(vec![payload_assign, built]),
-            }, span));
-        }
-
-        let last = constructions.len() - 1;
-        let fail = Self::read_call2("frog_json_expect", Type::Int, Type::Str, Type::Int, Self::node_var(node_name, span), Self::str_lit(format!("expected an object tagged with a variant of {}", enum_name), span), span);
-        let mut tail = Spanned::from(TypedExpr {
-            id: 0, ty: union_ty.clone(), kind: TypedExprKind::Block(vec![fail, constructions[last].clone()]),
-        }, span);
-        for idx in (0..variants.len()).rev() {
-            let vname = &variants[idx].0;
-            let test = Self::read_call2("frog_json_has", Type::Int, Type::Str, Type::Bool, Self::node_var(node_name, span), Self::str_lit(vname.clone(), span), span);
-            tail = Spanned::from(TypedExpr {
-                id: 0, ty: union_ty.clone(),
-                kind: TypedExprKind::Conditional { cond: Box::new(test), true_branch: Box::new(constructions[idx].clone()), false_branch: Some(Box::new(tail)) },
-            }, span);
-        }
-        Ok(tail)
-    }
-
-    /// Anonymous unions dispatch on the JSON *kind* of the node, one
-    /// `frog_json_is_*` per member — which only works while no two members
-    /// share a kind (`check_json_union_readable`).
-    fn build_read_json_anon_union(&mut self, members: &[Type], node_name: &str, union_ty: &Type, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let Type::Union(target_members) = union_ty else {
-            unreachable!("build_read_json_anon_union's union_ty is always a Type::Union")
-        };
-        let target_members = target_members.clone();
-        // `members`, not `union_ty`: the *dispatch set* is what has to be
-        // unambiguous, and `lower_json_parse`'s `T | JsonError` hatch
-        // additionally carries `JsonError`, which is never dispatched on.
-        // Checked here, at the point of descent, rather than by walking the
-        // type up front — same reasoning as `check_union_readable`.
-        self.check_json_union_readable(&Type::Union(members.to_vec()), span)?;
-
-        let mut constructions: Vec<Spanned<TypedExpr>> = Vec::with_capacity(members.len());
-        for member_ty in members {
-            let value = if *member_ty == Type::None {
-                Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::NoneLit }, span)
-            } else {
-                self.build_read_json(member_ty, Self::node_var(node_name, span), span)?
-            };
-            constructions.push(value);
-        }
-        let widened: Vec<Spanned<TypedExpr>> = constructions.into_iter().zip(members.iter())
-            .map(|(v, mty)| {
-                let tag = target_members.iter().position(|m| m == mty)
-                    .expect("every dispatch member is present in its own target union") as u32;
-                Spanned::from(TypedExpr { id: 0, ty: union_ty.clone(), kind: TypedExprKind::Widen { value: Box::new(v), tag } }, span)
-            })
-            .collect();
-
-        let last = widened.len() - 1;
-        let fail = Self::read_call2("frog_json_expect", Type::Int, Type::Str, Type::Int, Self::node_var(node_name, span), Self::str_lit(format!("expected {}", union_ty), span), span);
-        let mut tail = Spanned::from(TypedExpr {
-            id: 0, ty: union_ty.clone(), kind: TypedExprKind::Block(vec![fail, widened[last].clone()]),
-        }, span);
-        for idx in (0..members.len()).rev() {
-            let predicate = self.json_kind_predicate(&members[idx]);
-            let test = Self::read_leaf_call(predicate, Type::Int, Type::Bool, Self::node_var(node_name, span), span);
-            tail = Spanned::from(TypedExpr {
-                id: 0, ty: union_ty.clone(),
-                kind: TypedExprKind::Conditional { cond: Box::new(test), true_branch: Box::new(widened[idx].clone()), false_branch: Some(Box::new(tail)) },
-            }, span);
-        }
-        Ok(tail)
-    }
+    // The per-type walks are froglang now: `__json_write<T>` and
+    // `__json_read<T>` in the compiler prelude (`prelude.frog`,
+    // `plans/COMPTIME.md` §6). What stays here is the frame (`lower_json_call`,
+    // `lower_json_parse`) and the checks that need a user-facing span: the
+    // `Show` gate and anonymous-union readability.
 
     /// Does `ty` occupy JSON's *array* shape rather than its object shape?
     /// A list does — and so does a positional ("tuple") struct, which
-    /// `build_json_fields` writes as `[...]` because it has no field names
+    /// `__json_write_struct` writes as `[...]` because it has no field names
     /// to key an object by. The two must agree exactly: a value that
     /// dispatches as an object but was written as an array cannot parse
     /// back from its own `json.to_str` output.
@@ -14478,43 +14220,15 @@ impl TypeChecker {
     /// every instantiation — no `&mut self` materialization needed. A
     /// nominal union's *variant* type (`Shape.Circle`) is a registered
     /// struct here too, and correctly so: reached on its own it is written
-    /// as its bare payload by the same `build_json_fields`. Reached as a
-    /// member of its own union it is externally tagged and never asks this
-    /// question, because `build_read_json_nominal_union` dispatches on the
-    /// tag key instead.
+    /// as its bare payload. Reached as a member of its own union it is
+    /// externally tagged and never asks this question: the reader
+    /// dispatches on the tag key instead.
     fn json_is_array_shape(&self, ty: &Type) -> bool {
         if ty.as_list_elem().is_some() { return true }
         let Some(name) = ty.as_struct_name() else { return false };
         // Vacuously positional for a nullary struct, which
-        // `build_json_fields` writes as `{}` — same guard, same reason.
+        // the writer writes as `{}`.
         matches!(self.struct_templates.get(name), Some(f) if !f.is_empty() && is_positional_fields(f))
-    }
-
-    /// Which `frog_json_is_*` predicate identifies `ty` on the wire. Two
-    /// members of an anonymous union that answer to the same predicate
-    /// cannot be told apart, so this doubles as the ambiguity key for
-    /// `check_json_union_readable`.
-    ///
-    /// `Int` and `Float` deliberately share `"number"` as an ambiguity key
-    /// even though `frog_json_is_int`/`_is_float` can distinguish them:
-    /// they do so by whether the *producer* wrote a `.`, and JSON has one
-    /// number type, so treating `1` in an `Int | Float` slot as decisive
-    /// would make the result depend on a spelling choice no schema
-    /// constrains. DATA.md stage 8's decision 3 rejects `Int | Float` for
-    /// exactly this. `Float` therefore dispatches on the *whole* number
-    /// kind (`frog_json_is_number`), matching what `frog_json_float`
-    /// accepts; `Int` keeps the strict `frog_json_is_int`, matching
-    /// `frog_json_int`. Since no union may hold both, the two never meet.
-    fn json_kind_predicate(&self, ty: &Type) -> &'static str {
-        match ty {
-            Type::Int   => "frog_json_is_int",
-            Type::Float => "frog_json_is_number",
-            Type::Bool  => "frog_json_is_bool",
-            Type::Str   => "frog_json_is_str",
-            Type::None  => "frog_json_is_null",
-            t if self.json_is_array_shape(t) => "frog_json_is_array",
-            _ => "frog_json_is_object",
-        }
     }
 
     /// The ambiguity key `check_json_union_readable` groups by — the
@@ -14531,10 +14245,27 @@ impl TypeChecker {
         }
     }
 
-    /// `json.parse`'s gate, `check_readable`'s twin.
-    fn check_json_readable(&self, ty: &Type, span: Span) -> Result<(), Spanned<TypeError>> {
-        self.check_no_recursive_union(ty, span, "json.parse", "constructs it field-by-field")?;
-        self.check_json_union_readable(ty, span)
+    /// `json.parse`'s gate: every anonymous union reachable from `ty`
+    /// must be readable (`check_json_union_readable`). Recursive types are
+    /// fine — the prelude's reader recurses through template instances.
+    fn check_json_readable(&mut self, ty: &Type, span: Span) -> Result<(), Spanned<TypeError>> {
+        let mut seen = Vec::new();
+        self.check_json_readable_deep(ty, span, &mut seen)
+    }
+
+    fn check_json_readable_deep(&mut self, ty: &Type, span: Span, seen: &mut Vec<Type>) -> Result<(), Spanned<TypeError>> {
+        let ty = self.lookup(ty);
+        if seen.contains(&ty) { return Ok(()); }
+        seen.push(ty.clone());
+        self.check_json_union_readable(&ty, span)?;
+        let inner: Vec<Type> = match &ty {
+            Type::Named { args, .. } if ty.as_list_elem().is_some() || ty.as_dict_kv().is_some() || ty.as_range_elem().is_some() => args.clone(),
+            Type::Named { .. } => self.materialize_struct(&ty).into_iter().map(|(_, t)| t).collect(),
+            Type::Union(members) => members.clone(),
+            _ => Vec::new(),
+        };
+        for t in inner { self.check_json_readable_deep(&t, span, seen)?; }
+        Ok(())
     }
 
     /// An anonymous union is parseable only while its members occupy
@@ -14601,17 +14332,13 @@ impl TypeChecker {
         let open_call = Self::read_leaf_call("frog_json_open", Type::Str, Type::Int, arg, span);
         let open_assign = Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::Assign { name: node_name.clone(), value: Box::new(open_call), decl: true } }, span);
 
-        let happy_widened = if t_members.len() == 1 {
-            let t = t_members.into_iter().next().expect("len checked above");
-            self.check_json_readable(&t, span)?;
-            let happy = self.build_read_json(&t, Self::node_var(&node_name, span), span)?;
-            self.lower_widen(happy, expected)?
-        } else {
-            let t = Type::Union(t_members.clone()).normalize();
-            self.check_json_readable(&t, span)?;
-            let Type::Union(normalized_members) = t else { unreachable!("normalize of >1 members is always a Union") };
-            self.build_read_json_union_as(&normalized_members, Self::node_var(&node_name, span), expected, span)?
-        };
+        // The per-type walk is prelude code (`__json_read<T>`); this frame
+        // opens the document, checks for a sticky failure once, and
+        // builds the `T | JsonError` result.
+        let t = if t_members.len() == 1 { t_members.into_iter().next().expect("len checked above") } else { Type::Union(t_members).normalize() };
+        self.check_json_readable(&t, span)?;
+        let happy = self.prelude_call("__json_read", vec![t.clone()], vec![Self::node_var(&node_name, span)], t, span)?;
+        let happy_widened = self.lower_widen(happy, expected)?;
 
         let msg_call = Self::read_call0("frog_json_msg", Type::Str, span);
         let offset_call = Self::read_call0("frog_json_offset", Type::Int, span);

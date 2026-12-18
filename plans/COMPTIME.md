@@ -1,6 +1,7 @@
 # Compile-time code: `const`, reflection, and annotation consumers
 
-Status: **§9 stages 1–3 implemented (2026-12-16), stage 4 (2026-12-17); stages 5–6 open.** See §10–§11 for what was built
+Status: **§9 stages 1–3 implemented (2026-12-16), stage 4 (2026-12-17), stage 6's json port
+(2026-12-18); stage 5 and the rest of stage 6 open.** See §10–§12 for what was built
 and where it differs from the design below. Written 2026-12-15. Supersedes `plans/DATA.md`
 §Reflection (whose stated blocker, TRAITS.md stages 2–3, has shipped) and completes DATA.md
 stage 6, whose annotations are validated and then discarded. Uses the syntax in `plans/SYNTAX.md`
@@ -474,3 +475,38 @@ Tests: the stage-4 section of `froglang-core/tests/test_comptime.rs`.
   `return` in `value` act on the enclosing function. That is what `query<T>` in §7 needs:
   `construct<T>(f -> r.get(column_name<f>())?)`.
 
+## 12. Implementation notes (stage 6, json port, 2026-12-18)
+
+Tests: the stage-6 section of `froglang-core/tests/test_comptime.rs`, plus the existing JSON
+suites (`test_json.rs`, `test_notation_law.rs`) unchanged.
+
+- **The compiler prelude.** `froglang-core/src/frontend/prelude.frog` is compiled into the
+  binary. Its `annotation`/`data` declarations are ordinary, so user code can name `Json`,
+  `#json` and `#deny`. Every `func` in it is a template; the templates share one scope, which
+  also holds the runtime leaves (`frog_json_*`, `__json_str`, `__str_join`, …). They are
+  instantiated on demand by `TypeChecker::prelude_call`. `json` is now a reserved annotation
+  name.
+- **Late instances.** `json.to_str`/`json.parse` are desugared after monomorphization, so the
+  instances they request are spliced in by `TypeChecker::splice_late_instances`, which runs in
+  `pipeline.rs` after `desugar_notation`.
+- **What JSON gained by the move:**
+  - `#json("wireName")`, `#json(skip)` (the field's default is used on read), and
+    `#json(tag = "type")` (internally tagged unions; positional variants are rejected with
+    `compile_error`).
+  - Recursive types serialize and parse. The old builders rejected them.
+  - A dynamic `Json` document type.
+  - About 600 lines of Rust builders (`build_json*`, `build_read_json*`) deleted.
+- **Language additions the port needed:**
+  - Union-to-union widening.
+  - `T.kind`/`args`/`members`/`positional`/`union`/`is_variant` and `f.index`/`f.positional`.
+  - A member descriptor in an `is` pattern.
+  - Forward-referencing and mutually recursive templates.
+  - `compile_error("msg")`.
+  - A single positional annotation argument fills the first field.
+  - Explicit-union type arguments widen the call's arguments.
+- **Fixed on the way:** `None == None` compared false in codegen (`f() == none`).
+- **Compile time** (`benches/pipeline.rs`, `front_end` group = type check + every lowering pass,
+  no codegen; `json` case new): unchanged — json 2.52 ms → 2.49 ms, fib/structs/orders within
+  ±5%. `end_to_end/json` is ~5.5% slower (53.4 → 56.3 ms): the template-generated code costs a
+  little more to compile or run than the hand-built trees did. Loading the prelude adds no
+  measurable cost to programs that don't use JSON.

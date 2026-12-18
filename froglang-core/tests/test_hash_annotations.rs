@@ -180,11 +180,11 @@ print("unreachable")
 #[test]
 fn a_valid_annotation_use_compiles_with_no_runtime_effect() {
     let out = run(r#"
-annotation json(name: Str? = none, skip: Bool = false, required: Bool = false)
+annotation wire(name: Str? = none, skip: Bool = false, required: Bool = false)
 
-#json(name="lastName")
+#wire(name="lastName")
 data Person(
-    id: Int          #json(skip)
+    id: Int          #wire(skip)
     last_name: Str
 )
 print("ok")
@@ -206,8 +206,8 @@ print("unreachable")
 #[test]
 fn an_annotation_field_of_the_wrong_type_is_an_error() {
     let out = run_raw(r#"
-annotation json(name: Str)
-#json(name=5)
+annotation wire(name: Str)
+#wire(name=5)
 data Person(name: Str)
 print("unreachable")
 "#);
@@ -218,8 +218,8 @@ print("unreachable")
 #[test]
 fn a_missing_required_annotation_field_is_an_error() {
     let out = run_raw(r#"
-annotation json(name: Str)
-#json()
+annotation wire(name: Str)
+#wire()
 data Person(name: Str)
 print("unreachable")
 "#);
@@ -230,8 +230,8 @@ print("unreachable")
 #[test]
 fn an_unknown_field_on_a_known_annotation_is_an_error() {
     let out = run_raw(r#"
-annotation json(name: Str)
-#json(namee="x")
+annotation wire(name: Str)
+#wire(namee="x")
 data Person(name: Str)
 print("unreachable")
 "#);
@@ -242,8 +242,8 @@ print("unreachable")
 #[test]
 fn a_duplicate_field_in_one_annotation_use_is_an_error() {
     let out = run_raw(r#"
-annotation json(name: Str = "x")
-#json(name="a", name="b")
+annotation wire(name: Str = "x")
+#wire(name="a", name="b")
 data Person(name: Str)
 print("unreachable")
 "#);
@@ -254,8 +254,8 @@ print("unreachable")
 #[test]
 fn bare_identifier_sugar_sets_a_bool_field_true() {
     let out = run(r#"
-annotation json(skip: Bool = false)
-data Person(id: Int #json(skip))
+annotation wire(skip: Bool = false)
+data Person(id: Int #wire(skip))
 print("ok")
 "#);
     assert_eq!(out, "ok\n");
@@ -295,7 +295,7 @@ print("ok")
 #[test]
 fn annotation_fields_must_be_named() {
     let out = run_raw(r#"
-annotation json(Str)
+annotation wire(Str)
 print("unreachable")
 "#);
     assert_ne!(out.status, Some(0));
@@ -359,8 +359,8 @@ print("ok")
 #[test]
 fn a_second_declaration_of_the_same_annotation_name_is_an_error() {
     let out = run_raw(r#"
-annotation json(name: Str = "x")
-annotation json(other: Int = 0)
+annotation wire(name: Str = "x")
+annotation wire(other: Int = 0)
 print("unreachable")
 "#);
     assert_ne!(out.status, Some(0));

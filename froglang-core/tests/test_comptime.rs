@@ -905,3 +905,127 @@ fn functions_in_the_repl_sees_earlier_entries() {
     let (v, _) = st.eval("func run_all(n: Int): Int = {\n  mut t = 0\n  const for g in functions(#tool) do { t = t + g(n) }\n  t\n}\nrun_all(10)").unwrap();
     assert_eq!(v.display_str(), "31");
 }
+
+// ---- stage 6 language support: what the prelude JSON port leans on ----
+
+#[test]
+fn type_descriptors_report_their_kind_and_parts() {
+    assert_eq!(out(r#"
+data P(a: Int, b: Str)
+data Q(Int, Str)
+data U is A(x: Int) | B
+func k<T>(): Str = T.kind
+print(k<Int>() + k<Float>() + k<Bool>() + k<Str>() + k<None>())
+print(k<List<Int>>() + k<Dict<Str, Int>>() + k<P>() + k<U>() + k<Int | Str>())
+func first_arg<T>(): Str = T.args[0].name
+print(first_arg<List<Bool>>())
+func names<T>(): Str = {
+  mut s = ""
+  const for m in T.members do { s = s + m.name + ";" }
+  s
+}
+print(names<U>())
+print(names<Int | Str>())
+func pos<T>(): Bool = T.positional
+print(pos<P>())
+print(pos<Q>())
+func idx<T>(): Str = {
+  mut s = ""
+  const for f in fields(T) do { s = s + f.name + "@" + repr(f.index) + " " }
+  s
+}
+print(idx<Q>())
+"#), "intfloatboolstrnone\nlistdictstructunionanonymous_union\nBool\nU.A;U.B;\nInt;Str;\nfalse\ntrue\n0@0 1@1 \n");
+}
+
+#[test]
+fn a_member_descriptor_works_as_an_is_pattern() {
+    assert_eq!(out(r#"
+data U is A(x: Int) | B(y: Str)
+func describe<T>(v: T): Str = {
+  mut s = "?"
+  const for m in T.members do {
+    if v is m then s = m.name else none
+  }
+  s
+}
+print(describe<U>(U.B(y = "q")))
+print(describe<Int | Str>(3))
+"#), "U.B\nInt\n");
+}
+
+#[test]
+fn templates_can_be_mutually_recursive() {
+    assert_eq!(out(r#"
+func even<T>(n: Int): Bool = if n == 0 then true else odd<T>(n - 1)
+func odd<T>(n: Int): Bool = if n == 0 then false else even<T>(n - 1)
+print(even<Int>(10))
+print(odd<Int>(7))
+"#), "true\ntrue\n");
+}
+
+#[test]
+fn compile_error_reports_at_expansion() {
+    let e = err("func only_ints<T>(x: T): T = const if T.kind == \"int\" then x else compile_error(\"only Int, got \" + T.name)\nprint(only_ints<Str>(\"a\"))");
+    assert!(e.contains("only Int, got Str"), "{e}");
+    assert_eq!(out("func only_ints<T>(x: T): T = const if T.kind == \"int\" then x else compile_error(\"no\")\nprint(only_ints<Int>(4))"), "4\n");
+}
+
+#[test]
+fn a_single_positional_annotation_argument_fills_the_first_field() {
+    assert_eq!(out(r#"
+annotation col(name: Str = "", primary: Bool = false)
+data P(#col("ID") id: Int)
+func n<T>(): Str = fields(T)[0].annotation(#col).name
+print(n<P>())
+"#), "ID\n");
+}
+
+#[test]
+fn widening_a_nominal_union_into_a_larger_union() {
+    assert_eq!(out(r#"
+data U is A(x: Int) | B
+func mk(i: Int): U = if i > 0 then U.A(x = i) else B
+let v: U | Str = mk(3)
+print(v)
+let w: U | Str = mk(0)
+print(w)
+"#), "U.A(x=3)\nU.B()\n");
+}
+
+#[test]
+fn comparing_two_none_values() {
+    assert_eq!(out("func f(): None = none\nprint(f() == none)\nprint(f() != none)"), "true\nfalse\n");
+}
+
+#[test]
+fn json_annotations_rename_skip_and_tag() {
+    assert_eq!(out(r#"
+data Person(#json("firstName") first: Str, #json(skip) cache: Int = 7, age: Int)
+let p = Person(first = "Ann", cache = 1, age = 30)
+print(json.to_str(p))
+let back: Person | JsonError = json.parse("{\"firstName\": \"Bo\", \"age\": 4}")
+print(back)
+#json(tag = "type")
+data Ev is Click(x: Int) | Key(code: Str)
+print(json.to_str(Ev.Click(x = 2)))
+let e: Ev | JsonError = json.parse("{\"type\": \"Key\", \"code\": \"k\"}")
+print(e)
+"#), "{\"firstName\":\"Ann\",\"age\":30}\nPerson(first=\"Bo\", cache=7, age=4)\n{\"type\":\"Click\",\"x\":2}\nEv.Key(code=\"k\")\n");
+}
+
+#[test]
+fn an_internal_tag_on_a_positional_variant_is_an_error() {
+    let e = err("#json(tag = \"t\")\ndata Ev is P(Int) | Q\nprint(json.to_str(Q))");
+    assert!(e.contains("positional"), "{e}");
+}
+
+#[test]
+fn the_json_prelude_type_holds_any_document() {
+    assert_eq!(out(r#"
+let j: Json | JsonError = json.parse("{\"a\": [1, true, null, \"s\"]}")
+let d = j!
+if d is JsonObject then print(d.fields.len()) else print("no")
+print(json.to_str(d))
+"#), "1\n{\"a\":[1.0,true,null,\"s\"]}\n");
+}

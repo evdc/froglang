@@ -1029,3 +1029,64 @@ if d is JsonObject then print(d.fields.len()) else print("no")
 print(json.to_str(d))
 "#), "1\n{\"a\":[1.0,true,null,\"s\"]}\n");
 }
+
+// ---- stage 6: repr/read/Eq on the prelude ----
+
+#[test]
+fn malformed_input_for_a_recursive_type_is_an_error_not_a_hang() {
+    // The readers' fallback after a mismatch builds a placeholder with
+    // `__zero<T>` instead of re-reading fields off the bad node, which
+    // never terminated for a recursive type.
+    assert_eq!(out(r#"
+data Tree is Branch(l: Tree, r: Tree) | Leaf
+let a: Tree | ReadError = read("Tree.Nope()")
+print(if a is ReadError then a.msg else "ok")
+let b: Tree | JsonError = json.parse("{\"Nope\": 1}")
+print(if b is JsonError then b.msg else "ok")
+let c: (Int | Str) | ReadError = read("[1]")
+print(if c is ReadError then "err" else "ok")
+"#), "expected a variant of Tree\nexpected an object tagged with a variant of Tree\nerr\n");
+}
+
+#[test]
+fn zero_member_picks_a_member_buildable_without_the_type_itself() {
+    assert_eq!(out(r#"
+data Tree is Branch(l: Tree, r: Tree) | Leaf
+data Node(v: Int, kids: List<Node>)
+data N2 is More(n: N2, k: Node) | Stop(k: Node)
+func z<T>(): Str = T.zero_member.name
+print(z<Tree>())
+print(z<N2>())
+print(z<Int | Str>())
+"#), "Tree.Leaf\nN2.Stop\nInt\n");
+}
+
+#[test]
+fn has_show_and_has_message_see_user_bodies() {
+    assert_eq!(out(r#"
+data Money(cents: Int) provides Show {
+    func show(m: Money): Str = "$" + repr(m.cents)
+}
+data Plain(x: Int)
+func f<T>(): Bool = T.has_show
+print(f<Money>())
+print(f<Plain>())
+print("${[Money(cents=5)]}")
+print(repr(Money(cents=5)))
+"#), "true\nfalse\n[$5]\nMoney(cents=5)\n");
+}
+
+#[test]
+fn structural_equality_reaches_every_compound_kind() {
+    assert_eq!(out(r#"
+data P(a: Int, b: List<Str>)
+data U is A(p: P) | B
+func same<T: Eq>(x: T, y: T): Bool = x == y
+print(P(a=1, b=["x"]) == P(a=1, b=["x"]))
+print(U.A(p=P(a=1, b=[])) != U.A(p=P(a=2, b=[])))
+print(same(["k": [1]], ["k": [1]]))
+print(same(B, B))
+let o: P? = none
+print(o == none)
+"#), "true\ntrue\ntrue\ntrue\ntrue\n");
+}

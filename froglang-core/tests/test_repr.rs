@@ -189,10 +189,12 @@ fn repr_of_a_function_typed_field_is_rejected() {
 }
 
 #[test]
-fn repr_of_a_recursive_union_is_rejected_with_a_span() {
-    let src = "data Node(v: Int, kids: List<Node>)\nrepr(Node(v=1, kids=[]))";
-    let err = type_error(src);
-    assert!(err.to_lowercase().contains("recursive"), "unexpected: {}", err);
+fn repr_of_a_recursive_type_recurses() {
+    // The prelude's `__fmt<M, T>` recurses through template instances, so
+    // recursive types (once rejected here) have a notation.
+    let src = "data Node(v: Int, kids: List<Node>)\ndata Tree is Leaf | Branch(l: Tree, r: Tree)\n\
+               print(repr(Node(v=1, kids=[Node(v=2, kids=[])])))\nprint(\"${Branch(l=Leaf, r=Branch(l=Leaf, r=Leaf))}\")";
+    assert_eq!(run(src), "Node(v=1, kids=[Node(v=2, kids=[])])\nTree.Branch(l=Tree.Leaf(), r=Tree.Branch(l=Tree.Leaf(), r=Tree.Leaf()))\n");
 }
 
 #[test]

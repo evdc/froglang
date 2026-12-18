@@ -178,33 +178,31 @@ fn a_nominal_union_compares_against_a_bare_variant() {
     assert!(eval_bool(&format!("{}Circle(r=2) == pick(false)", decl)));
 }
 
-// ── the limit ────────────────────────────────────────────────────────────────
+// ── recursive types ─────────────────────────────────────────────────────────
 
-/// A union that encloses itself would need an unbounded dispatch tree. It is
-/// still structurally `Eq` — what's missing is a way to emit the comparison
-/// — so this is a spanned error from `check_comparable` at the operator, not
-/// a "requires Eq" from the trait check, and above all not a codegen panic.
+/// A union that encloses itself is compared by the prelude's `__eq<T>`,
+/// which recurses through template instances rather than unrolling.
 #[test]
-fn a_recursive_union_is_a_clean_error() {
+fn a_recursive_union_compares_structurally() {
     let mut s = FrogState::new();
-    let err = s.eval("data Node is Lit(v: Int) | Add(lhs: Node, rhs: Node)\nLit(v=1) == Lit(v=2)")
-        .unwrap_err();
-    let msg = format!("{:?}", err);
-    assert!(msg.contains("recursive") && msg.contains("comparing"), "unexpected error: {}", msg);
+    s.eval("data Node is Lit(v: Int) | Add(lhs: Node, rhs: Node)\n1").unwrap();
+    for (src, want) in [
+        ("Lit(v=1) == Lit(v=2)", "false"),
+        ("Add(lhs=Lit(v=1), rhs=Lit(v=2)) == Add(lhs=Lit(v=1), rhs=Lit(v=2))", "true"),
+        ("Add(lhs=Lit(v=1), rhs=Lit(v=2)) == Add(lhs=Lit(v=1), rhs=Lit(v=3))", "false"),
+    ] {
+        let (v, _) = s.eval(src).unwrap();
+        assert_eq!(v.display_str(), want, "{src}");
+    }
 }
 
-/// The same limit, but the cycle only closes through a *type argument*:
-/// `Node` holds a `Box<Node>`. The guard resolves each struct's fields the
-/// way codegen does — substituting the instantiation's `args` into the
-/// declared template — because the bare `Box` template's field is still the
-/// binder `T`, and a walk over that closes no cycle and would let
-/// `eq_value` recurse until the compiler's own stack ran out.
+/// The cycle can also close only through a *type argument*: `Node` holds a
+/// `Box<Node>`.
 #[test]
-fn a_recursive_generic_instantiation_is_a_clean_error() {
+fn a_recursive_generic_instantiation_compares_structurally() {
     let mut s = FrogState::new();
-    let err = s.eval(
-        "data Box<T>(v: List<T>)\n         data Node(x: Int, b: Box<Node>)\n         Node(x=1, b=Box(v=[])) == Node(x=1, b=Box(v=[]))",
-    ).unwrap_err();
-    let msg = format!("{:?}", err);
-    assert!(msg.contains("recursive") && msg.contains("comparing"), "unexpected error: {}", msg);
+    let (v, _) = s.eval(
+        "data Box<T>(v: List<T>)\n         data Node(x: Int, b: Box<Node>)\n         Node(x=1, b=Box(v=[Node(x=2, b=Box(v=[]))])) == Node(x=1, b=Box(v=[Node(x=2, b=Box(v=[]))]))",
+    ).unwrap();
+    assert_eq!(v.display_str(), "true");
 }

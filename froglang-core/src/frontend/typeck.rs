@@ -1136,6 +1136,32 @@ fn prelude_runtime() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("__repr_int", vec![Int], Str),
         ("__repr_bool", vec![Bool], Str),
         ("__str_join", vec![Type::list(Str), Str], Str),
+        ("__repr_str", vec![Str], Str),
+        ("__repr_float", vec![Float], Str),
+        ("frog_read_is_int", vec![Int], Bool),
+        ("frog_read_is_float", vec![Int], Bool),
+        ("frog_read_is_bool", vec![Int], Bool),
+        ("frog_read_is_str", vec![Int], Bool),
+        ("frog_read_is_none", vec![Int], Bool),
+        ("frog_read_is_list", vec![Int], Bool),
+        ("frog_read_is_dict", vec![Int], Bool),
+        ("frog_read_is_range", vec![Int], Bool),
+        ("frog_read_is_struct", vec![Int], Bool),
+        ("frog_read_expect", vec![Int, Str], Int),
+        ("frog_read_int", vec![Int], Int),
+        ("frog_read_float", vec![Int], Float),
+        ("frog_read_bool", vec![Int], Bool),
+        ("frog_read_str", vec![Int], Str),
+        ("frog_read_field", vec![Int, Str], Int),
+        ("frog_read_arg", vec![Int, Int], Int),
+        ("frog_read_is_call", vec![Int, Str], Bool),
+        ("frog_read_list_len", vec![Int], Int),
+        ("frog_read_list_at", vec![Int, Int], Int),
+        ("frog_read_dict_len", vec![Int], Int),
+        ("frog_read_dict_key_at", vec![Int, Int], Int),
+        ("frog_read_dict_val_at", vec![Int, Int], Int),
+        ("frog_read_range_lo", vec![Int], Int),
+        ("frog_read_range_hi", vec![Int], Int),
         ("frog_json_is_int", vec![Int], Bool),
         ("frog_json_is_float", vec![Int], Bool),
         ("frog_json_is_bool", vec![Int], Bool),
@@ -1312,9 +1338,6 @@ pub struct TypeChecker {
     /// The source names of `declared_binder_vars`' binders (`T`), same
     /// keys and order, for diagnostics.
     declared_binder_names: HashMap<String, Vec<String>>,
-    /// Which formatter `build_repr` is currently expanding — see
-    /// `NotationMode`. Set by `desugar_notation` around each expansion.
-    notation_mode: NotationMode,
     /// Literal default values for `annotation_defs`' fields, keyed the same
     /// way, field name -> its evaluated `ConstValue`. Only fields that
     /// declared `= default` appear; a field absent here is required at
@@ -1490,19 +1513,6 @@ struct FnTemplate {
 #[derive(Clone, Copy, PartialEq)]
 enum Notation { Repr, Json, Interp, Message }
 
-/// The leaf policy `build_repr` applies to a declared type (`TRAITS.md`
-/// Stage 6, user `Show`):
-///
-/// * `Repr` — canonical notation, always structural. A user `show` never
-///   takes part, or `read(repr(x)) == x` (`plans/DATA.md`) would break.
-/// * `Display` — `print` and interpolation: a type with a user
-///   `provides Show { func show(...) }` formats through it, at any depth.
-/// * `Message` — `Error.message`: a type's own `message` member if it has
-///   one, else `Display`. Only the value itself (or each member of a union
-///   of errors) is asked for a message; its fields are displayed.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum NotationMode { Repr, Display, Message }
-
 impl Notation {
     /// The synthetic callee name that marks a placeholder of this notation.
     /// Unspellable for the two internal ones; `repr` is a real builtin.
@@ -1657,7 +1667,7 @@ impl TypeChecker {
     /// `ctx`'s bindings — what `empty`/`new` and the trait bootstrap build
     /// on. The one place the full field list is spelled out.
     fn blank(ctx: HashMap<String, Type>) -> Self {
-        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), declared_functions: Vec::new(), prelude_symbols: HashMap::new(), pending_annotations: Vec::new(), pending_consts: HashMap::new(), hoisted_consts: Vec::new(), comptime_templates: HashMap::new(), annotated_templates: std::collections::HashSet::new(), skip_annotation_record: false, comptime_instances: HashMap::new(), pending_instances: Vec::new(), declared_binder_vars: HashMap::new(), declared_binder_names: HashMap::new(), notation_mode: NotationMode::Repr }
+        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), declared_functions: Vec::new(), prelude_symbols: HashMap::new(), pending_annotations: Vec::new(), pending_consts: HashMap::new(), hoisted_consts: Vec::new(), comptime_templates: HashMap::new(), annotated_templates: std::collections::HashSet::new(), skip_annotation_record: false, comptime_instances: HashMap::new(), pending_instances: Vec::new(), declared_binder_vars: HashMap::new(), declared_binder_names: HashMap::new() }
     }
 
     pub fn empty() -> Self {
@@ -1893,9 +1903,8 @@ impl TypeChecker {
     ///
     /// A structural derivation must recurse into field types
     /// (`TRAITS.md` Part 3, `plans/DATA.md` stage 1): `data W(xs: List<Int>)`
-    /// used to satisfy `Eq` because *any* struct did, and
-    /// `build_struct_eq`'s synthesized per-field `Binary` nodes are never
-    /// re-checked, so `W(xs=[1]) == W(xs=[1])` compiled into a raw pointer
+    /// used to satisfy `Eq` because *any* struct did, and the
+    /// synthesized per-field comparisons were never re-checked, so `W(xs=[1]) == W(xs=[1])` compiled into a raw pointer
     /// comparison and answered `false` — a silent wrong answer, exactly
     /// what the trait check exists to prevent. Recursing here reports at the
     /// struct instead, before any comparison is synthesized.
@@ -1931,12 +1940,10 @@ impl TypeChecker {
                 _ => self.granted(ty, tr),
             },
             // A union satisfies a trait iff every variant does. For `Eq`
-            // that is decided at runtime by `codegen::eq_union`: compare the
-            // two tags, then that member's payload. A *recursive* union is
-            // the one case that rule can't reach — the dispatch would need
-            // unbounded branch trees — and it is rejected at the operator by
-            // `check_comparable`, with a span, rather than here: "not `Eq`"
-            // would be the wrong reason.
+            // that is decided at runtime by the prelude's `__eq_union` /
+            // `__eq_anon`: test which member each side holds, then compare
+            // that member's payload. Recursive unions included — the
+            // template recurses through instances.
             Type::Union(variants) => variants.iter().all(|v| self.type_implements_rec(v, tr, seen)),
             // `Error` and every user-declared trait are *granted*, never
             // structural — a deliberate design choice, not a gap (`ERRORS.md`,
@@ -1966,7 +1973,7 @@ impl TypeChecker {
             // `Dict<K, V>` is `Eq`/`Show` iff both `K` and `V` are — same
             // "structural, args undetermined counts as satisfied" rule as
             // `List` above. Equality is order-independent (`eq_dict`);
-            // `repr` prints in insertion order (`build_repr_dict`).
+            // `repr` prints in insertion order (the prelude's `__fmt_dict`).
             Type::Named { name, args } if name == DICT_NAME && matches!(tr, Trait::Eq | Trait::Show) => {
                 if seen.contains(ty) { return true; }
                 seen.push(ty.clone());
@@ -1975,9 +1982,8 @@ impl TypeChecker {
                 seen.pop();
                 ok
             },
-            // Structs get structural `==`/`!=`, desugared into a per-field
-            // conjunction at lowering time — see `TypeChecker::desugar_struct_eq`
-            // in `check_and_lower`'s `Binary` arm — so a struct satisfies
+            // Structs get structural `==`/`!=` (the prelude's `__eq_fields`,
+            // via `desugar_notation`), so a struct satisfies
             // `Eq` iff every one of its fields does, and iff every one of
             // its generic `args` does (`TRAITS.md` Stage 3a; vacuously true
             // for a non-generic struct's empty `args`). The `args` check is
@@ -3192,29 +3198,13 @@ impl TypeChecker {
         let open_call = Self::read_leaf_call("frog_read_open", Type::Str, Type::Int, arg, span);
         let open_assign = Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::Assign { name: node_name.clone(), value: Box::new(open_call), decl: true } }, span);
 
-        // `t_members.len() == 1` — an ordinary single-type `read`
-        // (`Int | ReadError`, `Person | ReadError`, ...): build against
-        // that one type and widen the single member into `expected`,
-        // which `lower_widen` supports directly.
-        //
-        // `t_members.len() > 1` — `T` is *itself* a union (`Shape |
-        // ReadError`, where `Shape` is `Circle | Rect`): build directly
-        // against `expected` instead, via `build_read_union_as` — see its
-        // own doc comment for why `lower_widen` can't take the widening
-        // step from here (union-into-union widening isn't supported, and
-        // building against the wider type from the start sidesteps rather
-        // than needs that support).
-        let happy_widened = if t_members.len() == 1 {
-            let t = t_members.into_iter().next().expect("len checked above");
-            self.check_readable(&t, span)?;
-            let happy = self.build_read(&t, Self::node_var(&node_name, span), span)?;
-            self.lower_widen(happy, expected)?
-        } else {
-            let t = Type::Union(t_members.clone()).normalize();
-            self.check_readable(&t, span)?;
-            let Type::Union(normalized_members) = t else { unreachable!("normalize of >1 members is always a Union") };
-            self.build_read_union_as(&normalized_members, Self::node_var(&node_name, span), expected, span)?
-        };
+        // The per-type walk is the prelude's `__read<T>`; `T` is the one
+        // member besides `ReadError`, or (`Shape | Int | ReadError`) their
+        // union, widened into `expected` afterwards.
+        let t = if t_members.len() == 1 { t_members.into_iter().next().expect("len checked above") } else { Type::Union(t_members).normalize() };
+        self.check_readable(&t, span)?;
+        let happy = self.prelude_call("__read", vec![t.clone()], vec![Self::node_var(&node_name, span)], t, span)?;
+        let happy_widened = self.lower_widen(happy, expected)?;
 
         let msg_call = Self::read_call0("frog_read_msg", Type::Str, span);
         let offset_call = Self::read_call0("frog_read_offset", Type::Int, span);
@@ -5387,6 +5377,32 @@ impl TypeChecker {
         }
     }
 
+    /// Whether a placeholder of `ty` can be built (`__zero<T>` in the
+    /// prelude) without re-entering a type on `path` — the readers'
+    /// failure fallback for a recursive type, which must terminate. Lists
+    /// and dicts are empty, so they break every cycle.
+    fn zero_constructible(&self, ty: &Type, path: &mut Vec<Type>) -> bool {
+        let ty = self.lookup(ty);
+        if path.contains(&ty) { return false; }
+        match &ty {
+            Type::Int | Type::Float | Type::Bool | Type::Str | Type::None => true,
+            _ if ty.as_list_elem().is_some() || ty.as_dict_kv().is_some() => true,
+            Type::Union(ms) => {
+                path.push(ty.clone());
+                let ok = ms.iter().any(|m| self.zero_constructible(m, path));
+                path.pop();
+                ok
+            }
+            Type::Named { name, args } => {
+                path.push(ty.clone());
+                let ok = self.struct_field_types(name, args).iter().all(|f| self.zero_constructible(f, path));
+                path.pop();
+                ok
+            }
+            _ => false,
+        }
+    }
+
     /// A type as a diagnostic should name it: a nominal union by its
     /// declared name rather than its member list.
     fn type_label(&self, t: &Type) -> String {
@@ -5419,6 +5435,22 @@ impl TypeChecker {
                 Type::Union(_) => self.union_defs.iter().find(|(_, d)| d.ty == *t).map(|(n, _)| Self::declared_name(n)).unwrap_or_else(|| t.to_string()),
                 other => other.to_string(),
             })),
+            (ConstValue::Type(t), "has_show") => Ok(ConstValue::Bool(self.user_member_symbol(&self.lookup(t), "Show", "show").is_some())),
+            (ConstValue::Type(t), "has_message") => Ok(ConstValue::Bool(self.user_member_symbol(&self.lookup(t), "Error", "message").is_some())),
+            (ConstValue::Type(t), "zero_member") => match self.lookup(t) {
+                Type::Union(ms) => {
+                    // Declaration order for a nominal union (`variants(T)`),
+                    // member order for an anonymous one.
+                    let order: Vec<Type> = match self.resolve_union(&Type::Union(ms.clone())) {
+                        Some((name, def)) => def.variants.iter().map(|(v, _)| Type::strukt(format!("{}.{}", name, v))).collect(),
+                        None => ms,
+                    };
+                    let mut path = vec![self.lookup(t)];
+                    order.into_iter().find(|m| self.zero_constructible(m, &mut path)).map(ConstValue::Type)
+                        .ok_or_else(|| format!("{} has no member that can be built without a value of {} itself", self.type_label(t), self.type_label(t)))
+                }
+                other => Err(format!("{} is not a union, so it has no zero_member", self.type_label(&other))),
+            },
             (ConstValue::Type(t), "kind") => Ok(ConstValue::Str(self.type_kind(t).to_string())),
             (ConstValue::Type(t), "args") => Ok(ConstValue::List(match self.lookup(t) {
                 Type::Named { args, .. } => args.into_iter().map(ConstValue::Type).collect(),
@@ -8856,20 +8888,6 @@ impl TypeChecker {
         self.check_no_recursive_union(ty, span, "printing", "formats it field-by-field")
     }
 
-    /// The same prediction for `codegen::eq_union` (guard: `ctx.comparing_
-    /// unions`), which dispatches on both operands' tags and then compares
-    /// that member's payload — recursing through a struct member's fields
-    /// exactly as printing does, and hitting exactly the same wall on a
-    /// recursive union.
-    ///
-    /// This is why `type_implements` can keep saying a recursive union *is*
-    /// `Eq`: it is, structurally — what's missing is a way to emit the
-    /// comparison, which is a codegen limit and deserves to be reported as
-    /// one, at the operator.
-    fn check_comparable(&self, ty: &Type, span: Span) -> Result<(), Spanned<TypeError>> {
-        self.check_no_recursive_union(ty, span, "comparing", "compares it field-by-field")
-    }
-
     /// The field list codegen will actually walk for `ty`, with a generic
     /// struct's type arguments already substituted in — the read-only
     /// counterpart of `materialize_struct`, for callers that only have
@@ -8893,7 +8911,7 @@ impl TypeChecker {
         Some(template.iter().map(|(f, fty)| (f.clone(), fty.substitute(&mapping))).collect())
     }
 
-    /// Shared body of `check_printable`/`check_comparable`: walk `ty` the way
+    /// Body of `check_printable`: walk `ty` the way
     /// the corresponding codegen walk does — through a list's static element
     /// type, through a struct's fields, through a union's members — and fail
     /// if it reaches a type it is already inside.
@@ -9184,7 +9202,7 @@ impl TypeChecker {
     ) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
         let span = arg.span;
         let arg_ty = self.lookup(&arg.item.ty);
-        // A bare (still-generic) `TypeVar` defers both checks to
+        // A bare (still-generic) `TypeVar` defers the check to
         // `desugar_notation` time, once monomorphization has produced
         // a concretely-typed clone of this call site to check instead
         // — the same "don't reject at the unresolved binder, check
@@ -9194,14 +9212,8 @@ impl TypeChecker {
         // `func show<T>(x: T): Str = repr(x)` could never type-check
         // for *any* concrete `T`, since `Show` isn't yet inferable as
         // a bound the way `<T: Num>`/`<T: Eq>` are.
-        if !matches!(arg_ty, Type::TypeVar { .. }) {
-            if !self.type_implements(&arg_ty, &Trait::Show) {
-                return Err(Spanned::from(TypeError { msg: notation.needs_show(&arg_ty) }, arg.span));
-            }
-            // Same prediction `check_printable` makes for `print`, at
-            // the same span — see `is_repr`'s own comment on why this
-            // happens here rather than in `validate_codegen_constraints`.
-            self.check_no_recursive_union(&arg_ty, arg.span, "repr", "formats it field-by-field")?;
+        if !matches!(arg_ty, Type::TypeVar { .. }) && !self.type_implements(&arg_ty, &Trait::Show) {
+            return Err(Spanned::from(TypeError { msg: notation.needs_show(&arg_ty) }, arg.span));
         }
         let callable = Spanned::from(TypedExpr {
             id: 0,
@@ -9358,28 +9370,18 @@ impl TypeChecker {
             let right_ty = self.lookup(&right.item.ty);
             // When either side is union-typed, both are widened into the
             // joined union exactly as `lower_conditional` widens its
-            // branches — `codegen::eq_union` dispatches on a tag and reads
-            // the union's full layout width from *both* operands, so a bare
-            // member (`x == none`, `x == 1`) has to be boxed on the way in
-            // or codegen reads slots the operand doesn't have.
-            let (left, right, resolved) =
+            // branches, so `__eq<T>` sees one type on both sides (`x ==
+            // none`, `x == 1`). A compound `==` stays a `Binary` here and
+            // becomes the prelude's `__eq<T>` in `desugar_notation`, once
+            // monomorphization has made every operand type concrete.
+            let (left, right) =
                 if matches!(left_ty, Type::Union(_)) || matches!(right_ty, Type::Union(_)) {
                     let joined = self.join_types(&left_ty, &right_ty);
-                    let left  = self.lower_widen(left,  &joined)?;
-                    let right = self.lower_widen(right, &joined)?;
-                    (left, right, joined)
+                    (self.lower_widen(left, &joined)?, self.lower_widen(right, &joined)?)
                 } else {
-                    (left, right, left_ty)
+                    (left, right)
                 };
-            // `codegen::eq_union`'s tag dispatch can't be emitted for a
-            // union that encloses itself — the same wall `print_union` hits.
-            // Reported here, at the operator, rather than as "not Eq".
-            self.check_comparable(&resolved, span)?;
-            if resolved.as_struct_name().is_some() {
-                self.desugar_struct_eq(b.op, left, right, &resolved, span)
-            } else {
-                TypedExprKind::Binary { op: b.op, left: Box::new(left), right: Box::new(right) }
-            }
+            TypedExprKind::Binary { op: b.op, left: Box::new(left), right: Box::new(right) }
         } else {
             TypedExprKind::Binary { op: b.op, left: Box::new(left), right: Box::new(right) }
         };
@@ -10609,6 +10611,19 @@ impl TypeChecker {
                 _ => "compile_error takes one constant message".to_string(),
             };
             return Err(Spanned::from(TypeError { msg }, span));
+        }
+        // `__user_show(x)` / `__user_message(x)`: a call to the user's own
+        // `Show.show` / `Error.message` body for `x`'s type — the prelude's
+        // notation templates (`__fmt`) reach user formatters through these,
+        // guarded by `T.has_show` / `T.has_message`.
+        if let Some(hook @ ("__user_show" | "__user_message")) = c.callable.item.get_identifier() {
+            let (trait_name, member) = if hook == "__user_show" { ("Show", "show") } else { ("Error", "message") };
+            let [arg] = <[_; 1]>::try_from(std::mem::take(&mut c.args)).map_err(|_| Spanned::from(TypeError { msg: format!("{hook} takes one argument") }, span))?;
+            let arg = self.check_and_lower(arg)?;
+            let ty = self.lookup(&arg.item.ty);
+            let symbol = self.user_member_symbol(&ty, trait_name, member)
+                .ok_or_else(|| Spanned::from(TypeError { msg: format!("{} has no {}.{} of its own", self.type_label(&ty), trait_name, member) }, span))?;
+            return Ok(Self::member_call(&symbol, ty, Type::Str, arg, span));
         }
         if c.callable.item.get_identifier() == Some("construct") && !self.ctx.contains_key("construct") {
             return self.lower_construct(c, explicit, &descriptors, span);
@@ -12067,7 +12082,7 @@ impl TypeChecker {
         }
 
         // `x.show()` / `e.message()` on a type with no body for them: the
-        // built-in behaviour, as a notation placeholder (`NotationMode`).
+        // built-in behaviour, as a notation placeholder (`__fmt`'s modes).
         // A free function of the same name still wins unless the call is
         // trait-qualified (`Show.show(x)`).
         if member_hit.is_none() && rest_args.is_empty()
@@ -12903,8 +12918,8 @@ impl TypeChecker {
     /// representation of its own: it desugars entirely into ordinary
     /// `Conditional`/`Assign`/`IsVariant`/`VariantField` nodes, built
     /// right-to-left so each arm's "else" is the chain already built for
-    /// the arms after it. `subject` is bound to a temporary first (mirrors
-    /// `desugar_struct_eq`) so a side-effecting subject expression is only
+    /// the arms after it. `subject` is bound to a temporary first so a
+    /// side-effecting subject expression is only
     /// evaluated once, not once per arm's tag test.
     fn lower_match(&mut self, subject: Spanned<Expression>, arms: Vec<MatchArm>, default: Option<Box<Spanned<Expression>>>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
         let (subject, narrow_target, subject_span) = self.lower_match_subject(subject)?;
@@ -13433,63 +13448,6 @@ impl TypeChecker {
         Ok(Self::finish_match_chain(subject_assign, tail, span))
     }
 
-    /// Desugar `left == right` / `left != right` (both already lowered, same
-    /// struct type `struct_ty`) into a per-field structural comparison.
-    /// `left`/`right` are bound to fresh temporaries first so a
-    /// side-effecting operand (e.g. a function call returning a struct)
-    /// is only evaluated once, not once per field.
-    fn desugar_struct_eq(&mut self, op: Token, left: Spanned<TypedExpr>, right: Spanned<TypedExpr>, struct_ty: &Type, span: Span) -> TypedExprKind {
-        let l_name = format!("__struct_eq_l{}", self.next_id); self.next_id += 1;
-        let r_name = format!("__struct_eq_r{}", self.next_id); self.next_id += 1;
-        let left_ty = left.item.ty.clone();
-        let right_ty = right.item.ty.clone();
-
-        let l_assign = Spanned::from(TypedExpr { id: 0, ty: left_ty.clone(), kind: TypedExprKind::Assign { name: l_name.clone(), value: Box::new(left), decl: true } }, span);
-        let r_assign = Spanned::from(TypedExpr { id: 0, ty: right_ty.clone(), kind: TypedExprKind::Assign { name: r_name.clone(), value: Box::new(right), decl: true } }, span);
-        let l_var = Spanned::from(TypedExpr { id: 0, ty: left_ty, kind: TypedExprKind::Var(l_name) }, span);
-        let r_var = Spanned::from(TypedExpr { id: 0, ty: right_ty, kind: TypedExprKind::Var(r_name) }, span);
-
-        let eq_expr = self.build_struct_eq(struct_ty, l_var, r_var, span);
-        let result = if op == Token::NotEq {
-            Spanned::from(TypedExpr { id: 0, ty: Type::Bool, kind: TypedExprKind::Unary { op: Token::Not, expr: Box::new(eq_expr) } }, span)
-        } else {
-            eq_expr
-        };
-
-        TypedExprKind::Block(vec![l_assign, r_assign, result])
-    }
-
-    /// Build `l.f1 == r.f1 and l.f2 == r.f2 and ...` for every field of the
-    /// struct type `struct_ty`, recursing for nested-struct fields. `l`/`r`
-    /// are assumed cheap to duplicate (a `Var` or `FieldAccess` chain —
-    /// never something that could re-run a side effect).
-    ///
-    /// Takes the whole resolved `Type`, not the bare declared name: for a
-    /// generic struct (`TRAITS.md` Stage 3a) the name alone keys the
-    /// *template*, whose field types are still binder `TypeVar`s, and
-    /// stamping those onto the synthesized `FieldAccess` nodes would make
-    /// codegen compare every field as a raw `I64` — silently wrong for a
-    /// `Str` or nested-struct field. `materialize_struct` gives this
-    /// instantiation's concrete layout instead (and is what registers it
-    /// under `struct_key` for codegen).
-    fn build_struct_eq(&mut self, struct_ty: &Type, l: Spanned<TypedExpr>, r: Spanned<TypedExpr>, span: Span) -> Spanned<TypedExpr> {
-        let fields = self.materialize_struct(struct_ty);
-        let mut chain: Option<Spanned<TypedExpr>> = None;
-        for (fname, fty) in &fields {
-            let lf = Spanned::from(TypedExpr { id: 0, ty: fty.clone(), kind: TypedExprKind::FieldAccess { target: Box::new(l.clone()), field: fname.clone(), enum_name: None } }, span);
-            let rf = Spanned::from(TypedExpr { id: 0, ty: fty.clone(), kind: TypedExprKind::FieldAccess { target: Box::new(r.clone()), field: fname.clone(), enum_name: None } }, span);
-            let sub = match fty.as_struct_name() {
-                Some(_) => self.build_struct_eq(fty, lf, rf, span),
-                None => Spanned::from(TypedExpr { id: 0, ty: Type::Bool, kind: TypedExprKind::Binary { op: Token::EqEq, left: Box::new(lf), right: Box::new(rf) } }, span),
-            };
-            chain = Some(match chain {
-                None => sub,
-                Some(prev) => Spanned::from(TypedExpr { id: 0, ty: Type::Bool, kind: TypedExprKind::Binary { op: Token::And, left: Box::new(prev), right: Box::new(sub) } }, span),
-            });
-        }
-        chain.unwrap_or_else(|| Spanned::from(TypedExpr { id: 0, ty: Type::Bool, kind: TypedExprKind::BoolLit(true) }, span))
-    }
-
     // ── `repr` (`plans/DATA.md` stage 5) ───────────────────────────────────
     //
     // `repr(x)` lowers (`is_repr` above) to a placeholder `Call{callable:
@@ -13498,16 +13456,14 @@ impl TypeChecker {
     // once per entry after `monomorphize_generics` (`state.rs`'s
     // `eval_with_base`, `codegen::compile_and_run`) and before
     // `liveness::number_nodes`, that finds every one of those placeholders
-    // and replaces it with `build_repr`'s per-type expansion. It has to run
+    // and replaces it with a call to the prelude's `__fmt<M, T>`. It has to run
     // after monomorphization, not during `lower_call`, for two reasons
     // (both concrete failures, not just tidiness):
     //
     //  - A struct/union field's `Type` is only guaranteed fully substituted
     //    (no leftover generic binder `TypeVar`s) once monomorphization has
-    //    cloned and specialized every instantiation — `desugar_struct_eq`
-    //    gets away with running during ordinary lowering because `==`'s
-    //    operand types are already concrete at that point in a way a
-    //    generic function *body*'s `repr(x)` is not.
+    //    cloned and specialized every instantiation (structural `==`
+    //    expands here too, for the same reason).
     //  - `self.lookup(&arg.item.ty)` at placeholder-build time would return
     //    an unresolved `TypeVar` for something like `mut xs = []` — whose
     //    binding gets a concrete `List<Int>` type only after the rest of
@@ -13522,15 +13478,29 @@ impl TypeChecker {
     /// Walk every node reachable from `expr` (mirroring
     /// `liveness::number_nodes`'s exhaustive structural recursion — nested
     /// `Function` bodies included, since a lambda can call `repr` too),
-    /// replacing each `repr(...)` placeholder found along the way with
-    /// `build_repr`'s expansion. Runs before `number_nodes`, so every
+    /// replacing each `repr(...)` placeholder found along the way with a
+    /// prelude template call. Runs before `number_nodes`, so every
     /// synthesized node's `id: 0` is fine — the next pass assigns real ones.
     pub fn desugar_notation(&mut self, expr: &mut Spanned<TypedExpr>) -> Result<(), Spanned<TypeError>> {
         self.desugar_notation_children(&mut expr.item.kind)?;
-        // Two placeholders, one pass: `repr(x)` and `json.to_str(x)` expand
-        // at the same point, under the same post-monomorphization
-        // guarantees. `repr` is still built here (`build_repr`); JSON calls
-        // the prelude's `__json_write<T>`.
+        // Structural `==`/`!=` on a struct, list, dict, range or union: the
+        // prelude's `__eq<T>`. Scalars stay a `Binary` for codegen.
+        if let TypedExprKind::Binary { op: Token::EqEq | Token::NotEq, left, .. } = &expr.item.kind {
+            let ty = self.lookup(&left.item.ty);
+            if matches!(ty, Type::Union(_) | Type::Named { .. }) {
+                let span = expr.span;
+                let TypedExprKind::Binary { op, left, right } = std::mem::replace(&mut expr.item.kind, TypedExprKind::NoneLit) else { unreachable!("matched above") };
+                let call = self.prelude_call("__eq", vec![ty], vec![*left, *right], Type::Bool, span)?;
+                *expr = if op == Token::NotEq {
+                    Spanned::from(TypedExpr { id: 0, ty: Type::Bool, kind: TypedExprKind::Unary { op: Token::Not, expr: Box::new(call) } }, span)
+                } else { call };
+                return Ok(());
+            }
+        }
+        // Every placeholder expands at the same point, under the same
+        // post-monomorphization guarantees, into a prelude template call:
+        // `__fmt<M, T>` for `repr`/interpolation/`message` (`M` the mode),
+        // `__json_write<T>` for `json.to_str`.
         let placeholder = match &expr.item.kind {
             TypedExprKind::Call { callable, .. } => match &callable.item.kind {
                 TypedExprKind::Var(name) if name == Notation::Repr.callee()   => Notation::Repr,
@@ -13580,7 +13550,6 @@ impl TypeChecker {
                 if !self.type_implements(&ty, &Trait::Show) {
                     return Err(Spanned::from(TypeError { msg: placeholder.needs_show(&ty) }, arg.span));
                 }
-                self.check_no_recursive_union(&ty, arg.span, "repr", "formats it field-by-field")?;
             }
             Notation::Json => self.check_json_serializable(&ty, arg.span)?,
         }
@@ -13600,14 +13569,11 @@ impl TypeChecker {
         let body = match placeholder {
             Notation::Repr | Notation::Interp | Notation::Message => {
                 let mode = match placeholder {
-                    Notation::Repr => NotationMode::Repr,
-                    Notation::Message => NotationMode::Message,
-                    _ => NotationMode::Display,
+                    Notation::Repr => "as_repr",
+                    Notation::Message => "as_message",
+                    _ => "as_display",
                 };
-                let outer = std::mem::replace(&mut self.notation_mode, mode);
-                let built = self.build_repr(&ty, temp_var, span);
-                self.notation_mode = outer;
-                built?
+                self.prelude_call("__fmt", vec![Type::strukt(format!("__Notation.{mode}")), ty.clone()], vec![temp_var], Type::Str, span)?
             }
             Notation::Json => self.prelude_call("__json_write", vec![ty.clone()], vec![temp_var], Type::Str, span)?,
         };
@@ -13712,10 +13678,6 @@ impl TypeChecker {
         Ok(())
     }
 
-    fn str_lit(s: impl Into<String>, span: Span) -> Spanned<TypedExpr> {
-        Spanned::from(TypedExpr { id: 0, ty: Type::Str, kind: TypedExprKind::StrLit(s.into()) }, span)
-    }
-
     /// `TypedExpr` counterpart of `ConstValue` — the "natural" scalar type
     /// (`Int`/`Float`/`Bool`/`Str`/`None`), never a union. Callers that need
     /// the value in a wider slot (an annotation/struct field typed `T?`, a
@@ -13804,34 +13766,6 @@ impl TypeChecker {
         self.lower_widen(base, target)
     }
 
-    /// Left-fold `parts` (every one `Str`-typed) into a `Str + Str + ...`
-    /// chain, merging adjacent `StrLit`s at build time first instead of
-    /// emitting a `Binary` node for them — halves the fragment/allocation
-    /// count for a struct's field-name/punctuation literals at zero
-    /// runtime cost (`plans/DATA.md` stage 5's known O(n^2)-in-fragment-
-    /// count risk; this doesn't fix the underlying shape, `Sink`/`StrBuf`
-    /// does, but it's a free partial mitigation). `parts` must be non-empty.
-    fn str_cat(parts: Vec<Spanned<TypedExpr>>, span: Span) -> Spanned<TypedExpr> {
-        let mut folded: Vec<Spanned<TypedExpr>> = Vec::with_capacity(parts.len());
-        for p in parts {
-            let mut merged = false;
-            if let TypedExprKind::StrLit(s) = &p.item.kind {
-                if let Some(last) = folded.last_mut() {
-                    if let TypedExprKind::StrLit(prev) = &mut last.item.kind {
-                        prev.push_str(s);
-                        merged = true;
-                    }
-                }
-            }
-            if !merged { folded.push(p); }
-        }
-        let mut iter = folded.into_iter();
-        let first = iter.next().expect("str_cat: parts must be non-empty");
-        iter.fold(first, |acc, p| {
-            Spanned::from(TypedExpr { id: 0, ty: Type::Str, kind: TypedExprKind::Binary { op: Token::Plus, left: Box::new(acc), right: Box::new(p) } }, span)
-        })
-    }
-
     /// `symbol(v)` — a one-argument call to a compiled trait member.
     fn member_call(symbol: &str, param_ty: Type, result: Type, v: Spanned<TypedExpr>, span: Span) -> Spanned<TypedExpr> {
         let callable = Spanned::from(TypedExpr {
@@ -13868,336 +13802,6 @@ impl TypeChecker {
         };
         seen.pop();
         found
-    }
-
-    /// `Call{Var(rt_name), [v]}` — one of the allocating scalar `repr`
-    /// leaves (`runtime/ffi.rs`'s `frog_{int,float,bool,str}_repr`,
-    /// registered under these exact `func_ids` keys in `codegen/mod.rs`).
-    fn repr_leaf_call(rt_name: &str, param_ty: Type, v: Spanned<TypedExpr>, span: Span) -> Spanned<TypedExpr> {
-        let callable = Spanned::from(TypedExpr {
-            id: 0,
-            ty: Type::Function { params: vec![param_ty], result: Box::new(Type::Str) },
-            kind: TypedExprKind::Var(rt_name.to_string()),
-        }, span);
-        Spanned::from(TypedExpr {
-            id: 0, ty: Type::Str,
-            kind: TypedExprKind::Call { callable: Box::new(callable), args: vec![Arg::Value(v)] },
-        }, span)
-    }
-
-    /// `Call{Var("__str_join"), [list, sep]}` — `List<T>`'s `repr` arm
-    /// reduces its per-element fragments this way instead of an O(depth)
-    /// `+` chain (`runtime/ffi.rs::frog_str_join`).
-    fn build_str_join(list: Spanned<TypedExpr>, sep: Spanned<TypedExpr>, span: Span) -> Spanned<TypedExpr> {
-        let callable = Spanned::from(TypedExpr {
-            id: 0,
-            ty: Type::Function { params: vec![Type::list(Type::Str), Type::Str], result: Box::new(Type::Str) },
-            kind: TypedExprKind::Var("__str_join".to_string()),
-        }, span);
-        Spanned::from(TypedExpr {
-            id: 0, ty: Type::Str,
-            kind: TypedExprKind::Call { callable: Box::new(callable), args: vec![Arg::Value(list), Arg::Value(sep)] },
-        }, span)
-    }
-
-    /// `repr`'s per-type dispatch. `ty` must already be `self.lookup`-
-    /// resolved (every caller either resolves it just before calling, or
-    /// receives it already resolved from a caller that did) — this never
-    /// re-resolves `v`'s own stored `.ty`, so a caller that skips that step
-    /// gets whatever `TypeVar` was in `ty` back out, unhelpfully.
-    fn build_repr(&mut self, ty: &Type, v: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        // User `Show`/`Error.message` bodies (`NotationMode`). Never in
-        // `Repr` mode: the canonical notation stays structural.
-        if self.notation_mode == NotationMode::Message {
-            if let Some(symbol) = self.user_member_symbol(ty, "Error", "message") {
-                return Ok(Self::member_call(&symbol, ty.clone(), Type::Str, v, span));
-            }
-        }
-        if self.notation_mode != NotationMode::Repr {
-            if let Some(symbol) = self.user_member_symbol(ty, "Show", "show") {
-                return Ok(Self::member_call(&symbol, ty.clone(), Type::Str, v, span));
-            }
-        }
-        // Only the value itself — or each member of a union of errors — is
-        // asked for a `message`; anything inside it is displayed.
-        if self.notation_mode == NotationMode::Message && !matches!(ty, Type::Union(_)) {
-            self.notation_mode = NotationMode::Display;
-            let built = self.build_repr_structural(ty, v, span);
-            self.notation_mode = NotationMode::Message;
-            return built;
-        }
-        self.build_repr_structural(ty, v, span)
-    }
-
-    /// `build_repr` past its user-member hooks: the structural per-type
-    /// dispatch.
-    fn build_repr_structural(&mut self, ty: &Type, v: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        // `Range` first: it is structurally a 2-field struct to
-        // `as_struct_name` below, exactly the ordering `print_value`
-        // itself needs and explains (`codegen/mod.rs`).
-        if let Some(elem_ty) = ty.as_range_elem().cloned() {
-            // Registers `Range<elem>`'s flattened layout in `struct_defs`
-            // (if this is the first time this instantiation is seen) —
-            // needed for codegen to resolve the `FieldAccess` nodes below,
-            // the same reason `build_struct_eq` calls it for a struct.
-            self.materialize_struct(ty);
-            let start = Spanned::from(TypedExpr { id: 0, ty: elem_ty.clone(), kind: TypedExprKind::FieldAccess { target: Box::new(v.clone()), field: "start".to_string(), enum_name: None } }, span);
-            let end   = Spanned::from(TypedExpr { id: 0, ty: elem_ty.clone(), kind: TypedExprKind::FieldAccess { target: Box::new(v),         field: "end".to_string(),   enum_name: None } }, span);
-            let start_repr = self.build_repr(&elem_ty, start, span)?;
-            let end_repr   = self.build_repr(&elem_ty, end, span)?;
-            return Ok(Self::str_cat(vec![start_repr, Self::str_lit("..", span), end_repr], span));
-        }
-        if let Some(name) = ty.as_struct_name().map(str::to_string) {
-            return self.build_repr_struct(&name, ty, v, span);
-        }
-        if let Some(elem_ty) = ty.as_list_elem().cloned() {
-            return self.build_repr_list(&elem_ty, v, span);
-        }
-        if let Some((key_ty, val_ty)) = ty.as_dict_kv() {
-            let (key_ty, val_ty) = (key_ty.clone(), val_ty.clone());
-            return self.build_repr_dict(&key_ty, &val_ty, v, span);
-        }
-        match ty {
-            Type::Union(members) => {
-                let members = members.clone();
-                self.build_repr_union(&members, v, span)
-            }
-            Type::Str   => Ok(Self::repr_leaf_call("__repr_str", Type::Str, v, span)),
-            Type::None  => Ok(Self::str_lit("none", span)),
-            Type::Int   => Ok(Self::repr_leaf_call("__repr_int", Type::Int, v, span)),
-            Type::Float => Ok(Self::repr_leaf_call("__repr_float", Type::Float, v, span)),
-            Type::Bool  => Ok(Self::repr_leaf_call("__repr_bool", Type::Bool, v, span)),
-            // Only reachable for a bare (non-list-element) argument whose
-            // type inference never pinned down — which, for a `Show`-
-            // checked argument, means it was never actually observed at a
-            // concrete type anywhere in the program. `List<T>`'s own arm
-            // (`build_repr_list`) handles the one case that legitimately
-            // happens in working programs (an empty list literal) before
-            // ever calling back in here with a bare `TypeVar`.
-            Type::TypeVar { .. } => Err(Spanned::from(TypeError {
-                msg: "cannot infer the type of repr's argument; annotate the expected type".to_string()
-            }, span)),
-            other => Err(Spanned::from(TypeError { msg: format!("{} has no notation", other) }, span)),
-        }
-    }
-
-    /// `Name(f=repr(v.f), ...)` / `Name(repr(v.0), ...)` — struct notation,
-    /// matching `print_value`'s exact struct arm (`codegen/mod.rs`):
-    /// positional fields (`is_positional_fields`) print bare, named fields
-    /// print `f=`-prefixed.
-    fn build_repr_struct(&mut self, name: &str, ty: &Type, v: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let fields = self.materialize_struct(ty);
-        let positional = is_positional_fields(&fields);
-        let mut parts = vec![Self::str_lit(format!("{}(", name), span)];
-        for (i, (fname, fty)) in fields.iter().enumerate() {
-            if i != 0 { parts.push(Self::str_lit(", ", span)); }
-            if !positional { parts.push(Self::str_lit(format!("{}=", fname), span)); }
-            let fv = Spanned::from(TypedExpr {
-                id: 0, ty: fty.clone(),
-                kind: TypedExprKind::FieldAccess { target: Box::new(v.clone()), field: fname.clone(), enum_name: None },
-            }, span);
-            parts.push(self.build_repr(fty, fv, span)?);
-        }
-        parts.push(Self::str_lit(")", span));
-        Ok(Self::str_cat(parts, span))
-    }
-
-    /// `[repr(e0), repr(e1), ...]` — `List<T>` notation. Binds `v` to a
-    /// temporary first (`__repr_l{n}`), since the loop reads it as an
-    /// iterable and it may otherwise be an arbitrary (possibly
-    /// side-effecting) expression; the per-element loop body reads a
-    /// second temporary (`__repr_e{n}`), the `Comprehension`'s own bound
-    /// variable. The iterable read is an ordinary `for`-loop-shaped one
-    /// (`Var` fed straight into `Comprehension::iterable`), so it is
-    /// transient under the existing liveness analysis exactly like any
-    /// user-written `[for x in xs do ...]` — no `repr`-specific plumbing
-    /// needed there (`MUTABILITY.md`'s O(n^2) trap this avoids).
-    fn build_repr_list(&mut self, elem_ty: &Type, v: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        // An element type inference never fixed — only possible for a
-        // provably empty list (`repr([])`), since any element would have
-        // fixed the variable. The comprehension body below would be dead
-        // code, so skip it and emit the same `[]` a literal empty list
-        // reprs as, rather than building a loop over a type that doesn't
-        // exist yet — mirrors `print_value`'s `TypeVar` arm's reasoning.
-        if matches!(elem_ty, Type::TypeVar { .. }) {
-            return Ok(Self::str_lit("[]", span));
-        }
-        let list_name = format!("__repr_l{}", self.next_id); self.next_id += 1;
-        let elem_name = format!("__repr_e{}", self.next_id); self.next_id += 1;
-        let list_ty = Type::list(elem_ty.clone());
-
-        let list_assign = Spanned::from(TypedExpr { id: 0, ty: list_ty.clone(), kind: TypedExprKind::Assign { name: list_name.clone(), value: Box::new(v), decl: true } }, span);
-        let list_var = Spanned::from(TypedExpr { id: 0, ty: list_ty, kind: TypedExprKind::Var(list_name) }, span);
-        let elem_var = Spanned::from(TypedExpr { id: 0, ty: elem_ty.clone(), kind: TypedExprKind::Var(elem_name.clone()) }, span);
-        let elem_repr = self.build_repr(elem_ty, elem_var, span)?;
-
-        let comprehension = Spanned::from(TypedExpr {
-            id: 0, ty: Type::list(Type::Str),
-            kind: TypedExprKind::Comprehension { var: elem_name, iterable: Box::new(list_var), cond: None, body: Box::new(elem_repr), iter_via: None },
-        }, span);
-        let joined = Self::build_str_join(comprehension, Self::str_lit(", ", span), span);
-        let cat = Self::str_cat(vec![Self::str_lit("[", span), joined, Self::str_lit("]", span)], span);
-        Ok(Spanned::from(TypedExpr { id: 0, ty: Type::Str, kind: TypedExprKind::Block(vec![list_assign, cat]) }, span))
-    }
-
-    /// `["k0": repr(v0), ...]` — `Dict<K, V>` notation, `build_repr_list`'s
-    /// twin: binds `v` to a temporary (`__repr_d{n}`), iterates its keys
-    /// (`.keys()` — insertion order, `FrogDict`'s doc comment) via the
-    /// same comprehension-plus-join shape, each pair rendered
-    /// `repr(k) + ": " + repr(d[k])`. The empty case is a runtime branch,
-    /// not just the static-`TypeVar` shortcut `build_repr_list` gets away
-    /// with: `[:]` is the *only* reading a dict can ever be empty at
-    /// (unlike `[]`, which is also every other collection's empty form),
-    /// so it must print that way even for a concretely-typed dict that
-    /// just happens to be empty right now, e.g. after every entry has
-    /// been `.remove`d.
-    fn build_repr_dict(&mut self, key_ty: &Type, val_ty: &Type, v: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        if matches!(key_ty, Type::TypeVar { .. }) {
-            return Ok(Self::str_lit("[:]", span));
-        }
-        let dict_name = format!("__repr_d{}", self.next_id); self.next_id += 1;
-        let key_name = format!("__repr_k{}", self.next_id); self.next_id += 1;
-        let dict_ty = Type::dict(key_ty.clone(), val_ty.clone());
-
-        let dict_var = |name: &str| Spanned::from(TypedExpr { id: 0, ty: dict_ty.clone(), kind: TypedExprKind::Var(name.to_string()) }, span);
-        let dict_assign = Spanned::from(TypedExpr { id: 0, ty: dict_ty.clone(), kind: TypedExprKind::Assign { name: dict_name.clone(), value: Box::new(v), decl: true } }, span);
-
-        let keys_call = self.finish_keys_values(dict_var(&dict_name), true, span, span)?;
-        let key_var = Spanned::from(TypedExpr { id: 0, ty: key_ty.clone(), kind: TypedExprKind::Var(key_name.clone()) }, span);
-        let key_repr = self.build_repr(key_ty, key_var, span)?;
-        let index_expr = Spanned::from(TypedExpr {
-            id: 0, ty: val_ty.clone(),
-            kind: TypedExprKind::Index {
-                target: Box::new(dict_var(&dict_name)),
-                index: Box::new(Spanned::from(TypedExpr { id: 0, ty: key_ty.clone(), kind: TypedExprKind::Var(key_name.clone()) }, span)),
-            },
-        }, span);
-        let val_repr = self.build_repr(val_ty, index_expr, span)?;
-        let pair = Self::str_cat(vec![key_repr, Self::str_lit(": ", span), val_repr], span);
-
-        let comprehension = Spanned::from(TypedExpr {
-            id: 0, ty: Type::list(Type::Str),
-            kind: TypedExprKind::Comprehension { var: key_name, iterable: Box::new(keys_call), cond: None, body: Box::new(pair), iter_via: None },
-        }, span);
-        let joined = Self::build_str_join(comprehension, Self::str_lit(", ", span), span);
-        let nonempty = Self::str_cat(vec![Self::str_lit("[", span), joined, Self::str_lit("]", span)], span);
-
-        let len_call = self.finish_len(dict_var(&dict_name), span, span)?;
-        let is_empty = Spanned::from(TypedExpr {
-            id: 0, ty: Type::Bool,
-            kind: TypedExprKind::Binary { op: Token::EqEq, left: Box::new(len_call), right: Box::new(Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::IntLit(0) }, span)) },
-        }, span);
-        let cond = Spanned::from(TypedExpr {
-            id: 0, ty: Type::Str,
-            kind: TypedExprKind::Conditional { cond: Box::new(is_empty), true_branch: Box::new(Self::str_lit("[:]", span)), false_branch: Some(Box::new(nonempty)) },
-        }, span);
-
-        Ok(Spanned::from(TypedExpr { id: 0, ty: Type::Str, kind: TypedExprKind::Block(vec![dict_assign, cond]) }, span))
-    }
-
-    /// Union notation, nominal or anonymous. Binds `v` to a temporary
-    /// first (`__repr_u{n}`) — every member arm below reads the subject at
-    /// least once, some (a nominal variant's own fields) more than once,
-    /// so it must be cheap to duplicate — then dispatches on whether the
-    /// (already-normalized) member list resolves to a declared `data ...
-    /// is ...` union.
-    fn build_repr_union(&mut self, members: &[Type], v: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let union_ty = Type::Union(members.to_vec());
-        let subj_name = format!("__repr_u{}", self.next_id); self.next_id += 1;
-        let subj_assign = Spanned::from(TypedExpr { id: 0, ty: union_ty.clone(), kind: TypedExprKind::Assign { name: subj_name.clone(), value: Box::new(v), decl: true } }, span);
-
-        let resolved = self.resolve_union(&union_ty).map(|(n, d)| (n.to_string(), d.clone()));
-        let body = match resolved {
-            Some((enum_name, def)) => self.build_repr_nominal_union(&enum_name, &def, &subj_name, &union_ty, span)?,
-            None => self.build_repr_anon_union(members, &subj_name, &union_ty, span)?,
-        };
-        Ok(Spanned::from(TypedExpr { id: 0, ty: Type::Str, kind: TypedExprKind::Block(vec![subj_assign, body]) }, span))
-    }
-
-    /// `Enum.Variant(f=repr(v.f), ...)`, folded right-to-left into a nested
-    /// `Conditional` over `IsVariant` — exactly `fold_match_arm`'s "the
-    /// rightmost arm needs no tag test" shape (`lower_match_lowered`) and
-    /// `print_union_body`'s declared-order dispatch (`codegen/mod.rs`),
-    /// since every branch here already agrees on its result type (`Str`)
-    /// there is no need for `fold_match_arm`'s own `joined_conditional`
-    /// widening machinery — a plain `Conditional` node suffices.
-    fn build_repr_nominal_union(&mut self, enum_name: &str, def: &UnionDef, subj_name: &str, subj_ty: &Type, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let common = def.common.clone();
-        let variants = def.variants.clone();
-        let mut tail: Option<Spanned<TypedExpr>> = None;
-        for (idx, (vname, vfields)) in variants.iter().enumerate().rev() {
-            let subject_var = Spanned::from(TypedExpr { id: 0, ty: subj_ty.clone(), kind: TypedExprKind::Var(subj_name.to_string()) }, span);
-
-            let flat: Vec<(String, Type)> = common.iter().chain(vfields.iter()).cloned().collect();
-            let positional = is_positional_fields(&flat);
-            let mut parts = vec![Self::str_lit(format!("{}.{}(", enum_name, vname), span)];
-            for (i, (fname, fty)) in flat.iter().enumerate() {
-                if i != 0 { parts.push(Self::str_lit(", ", span)); }
-                if !positional { parts.push(Self::str_lit(format!("{}=", fname), span)); }
-                let fv = if i < common.len() {
-                    Spanned::from(TypedExpr {
-                        id: 0, ty: fty.clone(),
-                        kind: TypedExprKind::FieldAccess { target: Box::new(subject_var.clone()), field: fname.clone(), enum_name: Some(enum_name.to_string()) },
-                    }, span)
-                } else {
-                    Spanned::from(TypedExpr {
-                        id: 0, ty: fty.clone(),
-                        kind: TypedExprKind::VariantField { target: Box::new(subject_var.clone()), enum_name: enum_name.to_string(), variant: vname.clone(), field: fname.clone() },
-                    }, span)
-                };
-                parts.push(self.build_repr(fty, fv, span)?);
-            }
-            parts.push(Self::str_lit(")", span));
-            let body = Self::str_cat(parts, span);
-
-            if tail.is_none() {
-                tail = Some(body);
-                continue;
-            }
-            let cond = Spanned::from(TypedExpr {
-                id: 0, ty: Type::Bool,
-                kind: TypedExprKind::IsVariant { target: Box::new(subject_var), enum_name: enum_name.to_string(), variant: vname.clone(), tag: idx as u32 },
-            }, span);
-            tail = Some(Spanned::from(TypedExpr {
-                id: 0, ty: Type::Str,
-                kind: TypedExprKind::Conditional { cond: Box::new(cond), true_branch: Box::new(body), false_branch: tail.map(Box::new) },
-            }, span));
-        }
-        Ok(tail.expect("a nominal union always declares at least one variant"))
-    }
-
-    /// Anonymous union notation — `TypeTag`/`Narrow` in place of
-    /// `IsVariant`/`VariantField`, same right-to-left fold as the nominal
-    /// case above. A `None` member needs no `Narrow`: there is no payload
-    /// to unbox, and its own tag test already proved which member it is.
-    fn build_repr_anon_union(&mut self, members: &[Type], subj_name: &str, subj_ty: &Type, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let mut tail: Option<Spanned<TypedExpr>> = None;
-        for (idx, member_ty) in members.iter().enumerate().rev() {
-            let subject_var = Spanned::from(TypedExpr { id: 0, ty: subj_ty.clone(), kind: TypedExprKind::Var(subj_name.to_string()) }, span);
-            let narrowed = if *member_ty == Type::None {
-                Self::str_lit("none", span)
-            } else {
-                let narrow_val = Spanned::from(TypedExpr {
-                    id: 0, ty: member_ty.clone(),
-                    kind: TypedExprKind::Narrow { value: Box::new(subject_var.clone()), tag: idx as u32 },
-                }, span);
-                self.build_repr(member_ty, narrow_val, span)?
-            };
-
-            if tail.is_none() {
-                tail = Some(narrowed);
-                continue;
-            }
-            let cond = Spanned::from(TypedExpr {
-                id: 0, ty: Type::Bool,
-                kind: TypedExprKind::TypeTag { target: Box::new(subject_var), tag: idx as u32 },
-            }, span);
-            tail = Some(Spanned::from(TypedExpr {
-                id: 0, ty: Type::Str,
-                kind: TypedExprKind::Conditional { cond: Box::new(cond), true_branch: Box::new(narrowed), false_branch: tail.map(Box::new) },
-            }, span));
-        }
-        Ok(tail.expect("an anonymous union always has at least two members"))
     }
 
     // ── JSON (`plans/DATA.md` stage 8) ──────────────────────────────────────
@@ -14249,22 +13853,26 @@ impl TypeChecker {
     /// must be readable (`check_json_union_readable`). Recursive types are
     /// fine — the prelude's reader recurses through template instances.
     fn check_json_readable(&mut self, ty: &Type, span: Span) -> Result<(), Spanned<TypeError>> {
-        let mut seen = Vec::new();
-        self.check_json_readable_deep(ty, span, &mut seen)
+        self.check_unions_deep(ty, span, Self::check_json_union_readable, &mut Vec::new())
     }
 
-    fn check_json_readable_deep(&mut self, ty: &Type, span: Span, seen: &mut Vec<Type>) -> Result<(), Spanned<TypeError>> {
+    /// Run `check` on every union reachable from `ty` (fields, elements,
+    /// members), each type once — recursive types terminate on `seen`.
+    /// The readers' ambiguity gates (`check_json_readable`,
+    /// `check_readable`): the prelude reader for a nested union is a
+    /// template instance whose own errors would carry no useful span.
+    fn check_unions_deep(&mut self, ty: &Type, span: Span, check: fn(&Self, &Type, Span) -> Result<(), Spanned<TypeError>>, seen: &mut Vec<Type>) -> Result<(), Spanned<TypeError>> {
         let ty = self.lookup(ty);
         if seen.contains(&ty) { return Ok(()); }
         seen.push(ty.clone());
-        self.check_json_union_readable(&ty, span)?;
+        check(self, &ty, span)?;
         let inner: Vec<Type> = match &ty {
             Type::Named { args, .. } if ty.as_list_elem().is_some() || ty.as_dict_kv().is_some() || ty.as_range_elem().is_some() => args.clone(),
             Type::Named { .. } => self.materialize_struct(&ty).into_iter().map(|(_, t)| t).collect(),
             Type::Union(members) => members.clone(),
             _ => Vec::new(),
         };
-        for t in inner { self.check_json_readable_deep(&t, span, seen)?; }
+        for t in inner { self.check_unions_deep(&t, span, check, seen)?; }
         Ok(())
     }
 
@@ -14371,30 +13979,11 @@ impl TypeChecker {
 
     // ── `read` (`plans/DATA.md` stage 5) ────────────────────────────────────
     //
-    // `read`'s inverse relationship to `repr` is exact at the desugar layer
-    // too: `build_read(ty, node, span)` has the same per-type dispatch shape
-    // as `build_repr(ty, v, span)`, with the direction of data flow
-    // reversed — instead of consuming a real froglang *value* and producing
-    // `Str` fragments, it consumes a *node handle* (always `Type::Int` at
-    // the froglang level — an opaque pointer into `runtime::read`'s parsed
-    // `Expression` tree, `runtime/read.rs`'s own doc comment) and produces
-    // a real froglang value. Every `frog_read_*` accessor is
-    // sticky-error-tolerant (records the *first* mismatch, keeps going with
-    // some always-valid placeholder — `runtime/read.rs` again), which is
-    // what lets this build one unconditional "happy path" expression per
-    // type with no early-exit control flow of its own: the caller
-    // (`lower_read`, below) checks `frog_read_failed()` exactly once, after
-    // the whole tree has been built, and discards the result in favor of a
-    // `ReadError` if it has.
-    //
-    // Unlike `build_repr`, a union's dispatch here cannot skip a test for
-    // the "last" alternative: `repr`'s own output is exhaustive by
-    // construction (whichever member `desugar_notation` started from), but
-    // `read`'s input is an arbitrary string that might name none of a
-    // union's members at all, so every alternative is tested and a real
-    // "nothing matched" fallback marks failure (`frog_read_expect`) before
-    // falling through to a placeholder construction — see
-    // `build_read_nominal_union`/`build_read_anon_union`.
+    // The per-type walk is the prelude's `__read<T>` (`prelude.frog`). What
+    // stays here is `lower_read`'s frame and its ambiguity gate: the node
+    // handle is an `Int` (an opaque pointer into `runtime::read`'s parsed
+    // tree), every `frog_read_*` accessor is sticky-error-tolerant, and
+    // `lower_read` checks `frog_read_failed()` once at the end.
 
     fn read_leaf_call(rt_name: &str, param: Type, ret: Type, node: Spanned<TypedExpr>, span: Span) -> Spanned<TypedExpr> {
         let callable = Spanned::from(TypedExpr {
@@ -14408,404 +13997,22 @@ impl TypeChecker {
         }, span)
     }
 
-    fn read_call2(rt_name: &str, p0: Type, p1: Type, ret: Type, a: Spanned<TypedExpr>, b: Spanned<TypedExpr>, span: Span) -> Spanned<TypedExpr> {
-        let callable = Spanned::from(TypedExpr {
-            id: 0,
-            ty: Type::Function { params: vec![p0, p1], result: Box::new(ret.clone()) },
-            kind: TypedExprKind::Var(rt_name.to_string()),
-        }, span);
-        Spanned::from(TypedExpr {
-            id: 0, ty: ret,
-            kind: TypedExprKind::Call { callable: Box::new(callable), args: vec![Arg::Value(a), Arg::Value(b)] },
-        }, span)
-    }
-
-    fn int_lit(v: i64, span: Span) -> Spanned<TypedExpr> {
-        Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::IntLit(v) }, span)
-    }
-
     fn node_var(name: &str, span: Span) -> Spanned<TypedExpr> {
         Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::Var(name.to_string()) }, span)
     }
 
-    /// `read`'s per-type dispatch, `build_repr`'s inverse. `ty` must
-    /// already be `self.lookup`-resolved (same contract as `build_repr`).
-    fn build_read(&mut self, ty: &Type, node: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        if let Some(elem_ty) = ty.as_range_elem().cloned() {
-            self.materialize_struct(ty);
-            let lo_node = Self::read_leaf_call("frog_read_range_lo", Type::Int, Type::Int, node.clone(), span);
-            let hi_node = Self::read_leaf_call("frog_read_range_hi", Type::Int, Type::Int, node, span);
-            let lo = self.build_read(&elem_ty, lo_node, span)?;
-            let hi = self.build_read(&elem_ty, hi_node, span)?;
-            let name = ty.as_struct_name().expect("Range is a struct name").to_string();
-            return Ok(Spanned::from(TypedExpr {
-                id: 0, ty: ty.clone(),
-                kind: TypedExprKind::StructInit { name, fields: vec![("start".to_string(), Box::new(lo)), ("end".to_string(), Box::new(hi))] },
-            }, span));
-        }
-        if let Some(name) = ty.as_struct_name().map(str::to_string) {
-            return self.build_read_struct(&name, ty, node, span);
-        }
-        if let Some(elem_ty) = ty.as_list_elem().cloned() {
-            return self.build_read_list(&elem_ty, node, span);
-        }
-        if let Some((key_ty, val_ty)) = ty.as_dict_kv() {
-            let (key_ty, val_ty) = (key_ty.clone(), val_ty.clone());
-            return self.build_read_dict(&key_ty, &val_ty, node, span);
-        }
-        match ty {
-            Type::Union(members) => {
-                let members = members.clone();
-                self.build_read_union(&members, node, span)
-            }
-            Type::Str   => Ok(Self::read_leaf_call("frog_read_str", Type::Int, Type::Str, node, span)),
-            Type::None  => Ok(Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::NoneLit }, span)),
-            Type::Int   => Ok(Self::read_leaf_call("frog_read_int", Type::Int, Type::Int, node, span)),
-            Type::Float => Ok(Self::read_leaf_call("frog_read_float", Type::Int, Type::Float, node, span)),
-            Type::Bool  => Ok(Self::read_leaf_call("frog_read_bool", Type::Int, Type::Bool, node, span)),
-            other => Err(Spanned::from(TypeError { msg: format!("{} has no notation to read", other) }, span)),
-        }
-    }
-
-    /// `Name(f=read(field), ...)` / `Name(read(arg), ...)` — struct
-    /// notation's inverse, `build_repr_struct`'s mirror. Does not verify
-    /// the call's own callee name against `name`: `read`'s error surface
-    /// is field-by-field (a missing/mistyped field fails there), which is
-    /// enough to make the law hold — verifying the outer shape too is a
-    /// real but secondary quality gap on malformed/adversarial input, not
-    /// on `repr`'s own output.
-    fn build_read_struct(&mut self, name: &str, ty: &Type, node: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let fields = self.materialize_struct(ty);
-        let positional = is_positional_fields(&fields);
-        let mut out = Vec::with_capacity(fields.len());
-        for (i, (fname, fty)) in fields.iter().enumerate() {
-            let fnode = if positional {
-                Self::read_call2("frog_read_arg", Type::Int, Type::Int, Type::Int, node.clone(), Self::int_lit(i as i64, span), span)
-            } else {
-                Self::read_call2("frog_read_field", Type::Int, Type::Str, Type::Int, node.clone(), Self::str_lit(fname.clone(), span), span)
-            };
-            let fval = self.build_read(fty, fnode, span)?;
-            out.push((fname.clone(), Box::new(fval)));
-        }
-        Ok(Spanned::from(TypedExpr { id: 0, ty: ty.clone(), kind: TypedExprKind::StructInit { name: name.to_string(), fields: out } }, span))
-    }
-
-    /// `[for i in 0..len(node) do read(list_at(node, i))]` — `List<T>`
-    /// notation's inverse. `node` is bound to a temporary first, matching
-    /// `build_repr_list`'s reasoning (the loop reads it more than once).
-    fn build_read_list(&mut self, elem_ty: &Type, node: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let node_name = format!("__read_n{}", self.next_id); self.next_id += 1;
-        let idx_name = format!("__read_i{}", self.next_id); self.next_id += 1;
-        let node_assign = Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::Assign { name: node_name.clone(), value: Box::new(node), decl: true } }, span);
-
-        let len_call = Self::read_leaf_call("frog_read_list_len", Type::Int, Type::Int, Self::node_var(&node_name, span), span);
-        // `Type::range(Int)`, not `Type::list(Int)`: `TypedExprKind::Range`'s
-        // own doc comment ("eagerly materialized as List<Int>") is stale —
-        // `lower_range` types a bare `a..b` as `Range<Int>` (RANGES.md's
-        // "Range as a real builtin type"), and codegen's `Range` arm
-        // compiles it as the flat `(start, end)` pair that type's unboxed
-        // representation is, not an allocated list. `Comprehension`
-        // already iterates a `Range<Int>` iterable directly (the same
-        // shape any `[for i in 0..n do ...]` produces), so this just needs
-        // the matching type.
-        let range = Spanned::from(TypedExpr {
-            id: 0, ty: Type::range(Type::Int),
-            kind: TypedExprKind::Range { start: Box::new(Self::int_lit(0, span)), end: Box::new(len_call) },
-        }, span);
-        let elem_node = Self::read_call2("frog_read_list_at", Type::Int, Type::Int, Type::Int, Self::node_var(&node_name, span), Self::node_var(&idx_name, span), span);
-        let elem_val = self.build_read(elem_ty, elem_node, span)?;
-
-        let comprehension = Spanned::from(TypedExpr {
-            id: 0, ty: Type::list(elem_ty.clone()),
-            kind: TypedExprKind::Comprehension { var: idx_name, iterable: Box::new(range), cond: None, body: Box::new(elem_val), iter_via: None },
-        }, span);
-        Ok(Spanned::from(TypedExpr { id: 0, ty: Type::list(elem_ty.clone()), kind: TypedExprKind::Block(vec![node_assign, comprehension]) }, span))
-    }
-
-    /// `["k": read(key_at(node,i)) -- read(val_at(node,i))]`, folded into
-    /// a `Dict` literal one pair at a time — `build_read_list`'s twin.
-    /// There is no comprehension-shaped Dict-builder to reuse the way
-    /// lists have (`[for i in .. do ...]` collects a `List`, never a
-    /// `Dict`), so this builds a `TypedExprKind::Dict` node directly
-    /// instead: `frog_read_dict_len`/`_key_at`/`_val_at` are all pure
-    /// reads of the already-parsed node (no allocation, no failure that
-    /// isn't reported through `mark_failed_at`), so unrolling the pairs
-    /// by count here — rather than looping — is exactly as valid as
-    /// `build_read_struct` unrolling its fields, and needs no runtime
-    /// loop construct that doesn't otherwise exist for building a `Dict`.
-    fn build_read_dict(&mut self, key_ty: &Type, val_ty: &Type, node: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let node_name = format!("__read_d{}", self.next_id); self.next_id += 1;
-        let node_assign = Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::Assign { name: node_name.clone(), value: Box::new(node), decl: true } }, span);
-
-        let len_call = Self::read_leaf_call("frog_read_dict_len", Type::Int, Type::Int, Self::node_var(&node_name, span), span);
-        let len_name = format!("__read_dn{}", self.next_id); self.next_id += 1;
-        let len_assign = Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::Assign { name: len_name.clone(), value: Box::new(len_call), decl: true } }, span);
-
-        // `Trait::Hash` keys are scalar and can't fail to hash, so nothing
-        // here needs the loop `build_read_list` uses to stay within a
-        // bounded tree size — but a *runtime*-known pair count still
-        // means a real loop, not unrolling: unlike `build_read_struct`'s
-        // fields (a fixed, compile-time count), `frog_read_dict_len`'s
-        // result is only known once the notation text is parsed. So this
-        // reuses the same comprehension-over-a-Range shape
-        // `build_read_list` does, just building `Dict` pairs as the body
-        // instead of collecting a `List`.
-        let range = Spanned::from(TypedExpr {
-            id: 0, ty: Type::range(Type::Int),
-            kind: TypedExprKind::Range { start: Box::new(Self::int_lit(0, span)), end: Box::new(Self::node_var(&len_name, span)) },
-        }, span);
-        let idx_name = format!("__read_di{}", self.next_id); self.next_id += 1;
-        let key_node = Self::read_call2("frog_read_dict_key_at", Type::Int, Type::Int, Type::Int, Self::node_var(&node_name, span), Self::node_var(&idx_name, span), span);
-        let val_node = Self::read_call2("frog_read_dict_val_at", Type::Int, Type::Int, Type::Int, Self::node_var(&node_name, span), Self::node_var(&idx_name, span), span);
-        let key_val = self.build_read(key_ty, key_node, span)?;
-        let val_val = self.build_read(val_ty, val_node, span)?;
-        let dict_name = format!("__read_dd{}", self.next_id); self.next_id += 1;
-        let dict_ty = Type::dict(key_ty.clone(), val_ty.clone());
-        let alloc_dict = Spanned::from(TypedExpr { id: 0, ty: dict_ty.clone(), kind: TypedExprKind::Dict(Vec::new()) }, span);
-        let dict_assign = Spanned::from(TypedExpr { id: 0, ty: dict_ty.clone(), kind: TypedExprKind::Assign { name: dict_name.clone(), value: Box::new(alloc_dict), decl: true } }, span);
-
-        let place = Place { root: dict_name.clone(), path: vec![PlaceSeg::Index {
-            index: Box::new(key_val),
-            elem_ty: val_ty.clone(),
-            is_dict: true,
-        }] };
-        let insert = Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::PlaceAssign { place, value: Box::new(val_val) } }, span);
-
-        let loop_body = Spanned::from(TypedExpr {
-            id: 0, ty: Type::None,
-            kind: TypedExprKind::ForLoop { var: idx_name, iterable: Box::new(range), cond: None, body: Box::new(insert), iter_via: None },
-        }, span);
-
-        let dict_var = Spanned::from(TypedExpr { id: 0, ty: dict_ty, kind: TypedExprKind::Var(dict_name) }, span);
-        Ok(Spanned::from(TypedExpr {
-            id: 0, ty: dict_var.item.ty.clone(),
-            kind: TypedExprKind::Block(vec![node_assign, len_assign, dict_assign, loop_body, dict_var]),
-        }, span))
-    }
-
-    /// Union notation's inverse. `node` is bound to a temporary first
-    /// (every dispatch arm reads it, most more than once).
-    fn build_read_union(&mut self, members: &[Type], node: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let union_ty = Type::Union(members.to_vec());
-        self.build_read_union_as(members, node, &union_ty, span)
-    }
-
-    /// `build_read_union`, but every constructed node is stamped
-    /// `target_ty` rather than `Type::Union(members)` — `lower_read`'s own
-    /// escape hatch for `read(s): T | ReadError` where `T` is *itself*
-    /// already a union (`Shape | ReadError`, not just `Int | ReadError`).
-    ///
-    /// `lower_widen` can't take an already-union-typed value (`Shape`, from
-    /// an ordinary `build_read_union` call) and widen it into a *wider*
-    /// union (`Shape | ReadError`) after the fact — it explicitly rejects
-    /// union-into-union widening, since the two have different tag
-    /// numbering and (once member count crosses `MAX_INLINE_UNION_MEMBERS`)
-    /// potentially different representations entirely (inline columns vs.
-    /// boxed). But the *construction* nodes don't need the narrower type —
-    /// `Widen`'s own `tag` is defined as "position in *this* node's target
-    /// union" in both layouts — so building directly against `expected`
-    /// from the start, instead of building against the narrower `T` and
-    /// widening afterward, sidesteps the limitation rather than needing to
-    /// lift it.
-    ///
-    /// The one node that is *not* target-type-agnostic is `VariantInit`:
-    /// its tag is a nominal union's declaration index, which only the
-    /// inline layout reconciles with an anonymous union's normalized
-    /// member positions. `build_read_nominal_union` handles that — see its
-    /// `nominal_target` split — rather than stamping a wider union onto a
-    /// `VariantInit`.
-    fn build_read_union_as(&mut self, members: &[Type], node: Spanned<TypedExpr>, target_ty: &Type, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let union_ty = Type::Union(members.to_vec());
-        let node_name = format!("__read_u{}", self.next_id); self.next_id += 1;
-        let node_assign = Spanned::from(TypedExpr { id: 0, ty: Type::Int, kind: TypedExprKind::Assign { name: node_name.clone(), value: Box::new(node), decl: true } }, span);
-
-        let resolved = self.resolve_union(&union_ty).map(|(n, d)| (n.to_string(), d.clone()));
-        let body = match resolved {
-            Some((enum_name, def)) => self.build_read_nominal_union(&enum_name, &def, &node_name, target_ty, span)?,
-            None => self.build_read_anon_union(members, &node_name, target_ty, span)?,
-        };
-        Ok(Spanned::from(TypedExpr { id: 0, ty: target_ty.clone(), kind: TypedExprKind::Block(vec![node_assign, body]) }, span))
-    }
-
-    /// Every variant is tested — unlike `build_repr_nominal_union`, the
-    /// last one gets no "it must be this one" exemption, since the input
-    /// might match none of them. The final fallback marks failure
-    /// (`frog_read_expect`) and reconstructs the last variant anyway, off
-    /// the same (mismatched) node — a type-correct placeholder, discarded
-    /// by `lower_read` once it sees `frog_read_failed()`.
-    fn build_read_nominal_union(&mut self, enum_name: &str, def: &UnionDef, node_name: &str, union_ty: &Type, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        let common = def.common.clone();
-        let variants = def.variants.clone();
-
-        // Is `union_ty` the enum's *own* union type, or a wider anonymous
-        // one (`build_read_union_as`'s escape hatch — `lower_read` reading
-        // a nominal `T` straight into `T | ReadError`)? The two need
-        // different construction nodes, because a boxed union's tag means
-        // different things in each: `VariantInit` boxes the *declaration*
-        // index, which is what `IsVariant`/`emit_is_variant` compares
-        // against, while an anonymous union discriminates by normalized
-        // member position (`TypeTag`/`emit_tag_test`). Only the inline
-        // layout reconciles them (`compile_variant_init` converts through
-        // `nominal_member_index` there), so a `VariantInit` stamped with
-        // the wider union is correct only while that union stays inline —
-        // past `MAX_INLINE_UNION_MEMBERS` it boxes a declaration index
-        // into a value everything downstream reads as a member position,
-        // and the mismatch is a wrong-member read, not a clean failure.
-        //
-        // So for a wider target, build the variant at its own exact
-        // qualified type (`Enum.Variant` — `compile_variant_init`'s
-        // no-tag, no-box "the expected type *was* the variant" case) and
-        // `Widen` that into the target, exactly as `build_read_anon_union`
-        // does for its own members. `Widen`'s tag is defined as normalized
-        // member position in both layouts, so this needs no special case
-        // for either.
-        let nominal_target = self.resolve_union(union_ty).map(|(n, _)| n) == Some(enum_name);
-        let Type::Union(target_members) = union_ty else {
-            unreachable!("build_read_nominal_union's union_ty is always a Type::Union")
-        };
-        let target_members = target_members.clone();
-
-        let mut constructions: Vec<Spanned<TypedExpr>> = Vec::with_capacity(variants.len());
-        for (idx, (vname, vfields)) in variants.iter().enumerate() {
-            // Field order and naming mirror `build_repr_nominal_union`'s
-            // exactly — common fields first, then the variant's own, and
-            // positional ("tuple struct") fields read back bare by
-            // position (`frog_read_arg`) since that is how `repr` wrote
-            // them. Same split `build_read_struct` makes.
-            let flat: Vec<(String, Type)> = common.iter().chain(vfields.iter()).cloned().collect();
-            let positional = is_positional_fields(&flat);
-            let mut fields_out = Vec::new();
-            for (i, (fname, fty)) in flat.iter().enumerate() {
-                let fnode = if positional {
-                    Self::read_call2("frog_read_arg", Type::Int, Type::Int, Type::Int, Self::node_var(node_name, span), Self::int_lit(i as i64, span), span)
-                } else {
-                    Self::read_call2("frog_read_field", Type::Int, Type::Str, Type::Int, Self::node_var(node_name, span), Self::str_lit(fname.clone(), span), span)
-                };
-                let fval = self.build_read(fty, fnode, span)?;
-                fields_out.push((fname.clone(), Box::new(fval)));
-            }
-            let variant_ty = Type::strukt(format!("{}.{}", enum_name, vname));
-            let init = Spanned::from(TypedExpr {
-                id: 0, ty: if nominal_target { union_ty.clone() } else { variant_ty.clone() },
-                kind: TypedExprKind::VariantInit { enum_name: enum_name.to_string(), variant: vname.clone(), tag: idx as u32, fields: fields_out },
-            }, span);
-            constructions.push(if nominal_target { init } else {
-                let tag = target_members.iter().position(|m| *m == variant_ty)
-                    .expect("every variant of the union being read is a member of the target union") as u32;
-                Spanned::from(TypedExpr { id: 0, ty: union_ty.clone(), kind: TypedExprKind::Widen { value: Box::new(init), tag } }, span)
-            });
-        }
-
-        let last = constructions.len() - 1;
-        let fail = Self::read_call2("frog_read_expect", Type::Int, Type::Str, Type::Int, Self::node_var(node_name, span), Self::str_lit(format!("expected a variant of {}", enum_name), span), span);
-        let mut tail = Spanned::from(TypedExpr {
-            id: 0, ty: union_ty.clone(), kind: TypedExprKind::Block(vec![fail, constructions[last].clone()]),
-        }, span);
-        for idx in (0..variants.len()).rev() {
-            let vname = &variants[idx].0;
-            let test = Self::read_call2("frog_read_is_call", Type::Int, Type::Str, Type::Bool, Self::node_var(node_name, span), Self::str_lit(vname.clone(), span), span);
-            tail = Spanned::from(TypedExpr {
-                id: 0, ty: union_ty.clone(),
-                kind: TypedExprKind::Conditional { cond: Box::new(test), true_branch: Box::new(constructions[idx].clone()), false_branch: Some(Box::new(tail)) },
-            }, span);
-        }
-        Ok(tail)
-    }
-
-    /// Anonymous union notation's inverse — one `frog_read_is_*` kind
-    /// predicate tested per member (a union with more than one
-    /// struct-shaped member, the one case a syntactic kind test can't
-    /// disambiguate, is rejected below by `check_union_readable`), same
-    /// "every alternative tested, real fallback" shape as the nominal case
-    /// above.
-    fn build_read_anon_union(&mut self, members: &[Type], node_name: &str, union_ty: &Type, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
-        // `Widen`'s own `tag` is "position in *this node's* target union"
-        // (`TypedExprKind::Widen`'s doc comment) — `union_ty`'s member
-        // list, which is `members` for an ordinary (recursive-field) call
-        // but a *wider* list for `build_read_union_as`'s escape hatch
-        // (`lower_read` widening `T` directly into `T | ReadError`), so the
-        // tag has to come from there, not from `members`' own position.
-        let Type::Union(target_members) = union_ty else {
-            unreachable!("build_read_anon_union's union_ty is always a Type::Union")
-        };
-        let target_members = target_members.clone();
-
-        // The kind tests below can't tell two struct-shaped members apart
-        // — `lower_read` runs this on the type it was annotated with, but
-        // a union reached recursively (a struct field, a list element)
-        // arrives here without ever having passed through that check.
-        // `members`, not `union_ty`: the dispatch set is what has to be
-        // unambiguous, and for `lower_read`'s `T | ReadError` hatch the
-        // target additionally carries `ReadError`, which is never
-        // dispatched on.
-        self.check_union_readable(&Type::Union(members.to_vec()), span)?;
-
-        let mut constructions: Vec<Spanned<TypedExpr>> = Vec::with_capacity(members.len());
-        for member_ty in members {
-            let value = if *member_ty == Type::None {
-                Spanned::from(TypedExpr { id: 0, ty: Type::None, kind: TypedExprKind::NoneLit }, span)
-            } else {
-                self.build_read(member_ty, Self::node_var(node_name, span), span)?
-            };
-            constructions.push(value);
-        }
-        let widened: Vec<Spanned<TypedExpr>> = constructions.into_iter().zip(members.iter())
-            .map(|(v, mty)| {
-                let tag = target_members.iter().position(|m| m == mty)
-                    .expect("every dispatch member is present in its own target union") as u32;
-                Spanned::from(TypedExpr { id: 0, ty: union_ty.clone(), kind: TypedExprKind::Widen { value: Box::new(v), tag } }, span)
-            })
-            .collect();
-
-        let last = widened.len() - 1;
-        let fail = Self::read_call2("frog_read_expect", Type::Int, Type::Str, Type::Int, Self::node_var(node_name, span), Self::str_lit(format!("expected {}", union_ty), span), span);
-        let mut tail = Spanned::from(TypedExpr {
-            id: 0, ty: union_ty.clone(), kind: TypedExprKind::Block(vec![fail, widened[last].clone()]),
-        }, span);
-        for idx in (0..members.len()).rev() {
-            let predicate = match &members[idx] {
-                Type::Int   => "frog_read_is_int",
-                Type::Float => "frog_read_is_float",
-                Type::Bool  => "frog_read_is_bool",
-                Type::Str   => "frog_read_is_str",
-                Type::None  => "frog_read_is_none",
-                t if t.as_list_elem().is_some()  => "frog_read_is_list",
-                t if t.as_dict_kv().is_some()    => "frog_read_is_dict",
-                t if t.as_range_elem().is_some() => "frog_read_is_range",
-                _ => "frog_read_is_struct",
-            };
-            let test = Self::read_leaf_call(predicate, Type::Int, Type::Bool, Self::node_var(node_name, span), span);
-            tail = Spanned::from(TypedExpr {
-                id: 0, ty: union_ty.clone(),
-                kind: TypedExprKind::Conditional { cond: Box::new(test), true_branch: Box::new(widened[idx].clone()), false_branch: Some(Box::new(tail)) },
-            }, span);
-        }
-        Ok(tail)
-    }
-
-    /// `read`'s counterpart to `check_reprable`: the same recursive-union
-    /// prediction (`build_read` can't emit unbounded branch trees any more
-    /// than `build_repr` can), plus a check `repr` doesn't need — an
-    /// anonymous union with more than one struct-shaped member has no
+    /// `read`'s gate: an anonymous union with more than one struct-shaped member has no
     /// syntactic feature `frog_read_is_struct` can use to tell them apart
     /// (both `repr` to a bare `Name(...)` call), so `read` at that type
     /// would silently and unpredictably pick one. Named per DATA.md
     /// Stage 8's identical ruling for JSON (`Int | Float` there; the struct
-    /// case here), stated once so both can point at it.
-    fn check_readable(&self, ty: &Type, span: Span) -> Result<(), Spanned<TypeError>> {
-        self.check_no_recursive_union(ty, span, "read", "constructs it field-by-field")?;
-        self.check_union_readable(ty, span)
+    /// case here). Checked at every union reachable from `ty`, since the
+    /// reader dispatches a nested union the same way.
+    fn check_readable(&mut self, ty: &Type, span: Span) -> Result<(), Spanned<TypeError>> {
+        self.check_unions_deep(ty, span, Self::check_union_readable, &mut Vec::new())
     }
 
-    /// The struct-shaped-members half of `check_readable`, on its own so
-    /// it can also run at every union `build_read` *descends into* — a
-    /// union reached through a struct field or a list element is dispatched
-    /// by exactly the same `frog_read_is_*` kind tests as a top-level one,
-    /// so it is ambiguous for exactly the same reason. Checked at the point
-    /// of descent (`build_read_anon_union`) rather than by walking `ty`
-    /// up front, so the diagnostic can't disagree with what actually gets
-    /// built: the recursion that reaches a nested union and the recursion
-    /// that would validate it are then the same recursion.
+    /// One union's half of `check_readable`.
     ///
     /// Nominal unions are exempt (`resolve_union`): their variants `repr`
     /// with a `Enum.Variant(...)` head, which `frog_read_is_call` tells

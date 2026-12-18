@@ -26,17 +26,16 @@ fn run_module_entry_at(path: &Path) -> i64 {
 
     let mut tc = TypeChecker::new();
     let mut typed = tc.check_and_lower(ast).expect("type error");
-    // The same three passes, in the same order, as `FrogState::eval_with_base`
-    // — this helper used to stop at `check_and_lower`, which meant a module
-    // could not use anything that lowers to a placeholder (`repr`, `json`,
-    // interpolation) or anything the function-value pass provides (a nested
-    // `func`, a function reading a top-level `let`) without panicking in
-    // codegen rather than failing as a test.
-    tc.monomorphize_generics(&mut typed).expect("monomorphization error");
-    tc.lower_function_values(&mut typed).expect("function value error");
-    tc.desugar_notation(&mut typed).expect("notation error");
-
+    // The real pipeline, exactly as `codegen::compile_and_run` runs it. A
+    // hand-picked subset of its passes drifted twice: once missing the
+    // placeholder passes (`repr`, `json`, interpolation), once missing
+    // `splice_late_instances` (the prelude template instances they call).
     let mut codegen = Codegen::new();
+    let mut borrowers = froglang_core::frontend::conventions::builtin_borrowers();
+    borrowers.extend(codegen.imported_callees());
+    let conv = froglang_core::frontend::pipeline::lower_checked(&mut tc, &mut typed, &Default::default(), &borrowers, &Default::default())
+        .expect("lowering error");
+    froglang_core::frontend::conventions::publish(&conv);
     let (main_id, bindings) = codegen.compile_entry(
         typed, 0, &HashMap::new(), &HashMap::new(), tc.struct_defs(), tc.union_defs(),
     );

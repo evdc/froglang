@@ -157,3 +157,19 @@ fn test_constructor_argument_to_variant_typed_param() {
          radius(S.Circle(r=5)) + radius(S.Circle(r=2))"
     ), 7);
 }
+
+/// A variant constructor is typed as its exact variant and then widened
+/// into its union; for a boxed (recursive) union that widening must box
+/// the declaration-index tag `is` tests, not the sorted member position.
+/// `Branch` sorts before `Leaf` but is declared after it, so before the
+/// fix `t is Branch` read the wrong tag.
+#[test]
+fn is_on_the_last_declared_variant_of_a_boxed_union() {
+    assert_eq!(compile_and_run(
+        "data Tree is Leaf | Branch(l: Tree)\n\
+         func mk(): Tree = Branch(l=Leaf)\n\
+         let t = mk()\n\
+         let u: Tree = Branch(l=Leaf)\n\
+         (if t is Branch then 1 else 0) + (if u is Leaf then 0 else 10)"
+    ), 11);
+}

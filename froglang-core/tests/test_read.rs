@@ -238,10 +238,11 @@ fn read_with_a_non_str_argument_is_a_type_error() {
 }
 
 #[test]
-fn read_of_a_recursive_union_is_rejected() {
-    let src = "data Node(v: Int, kids: List<Node>)\nlet x: Node | ReadError = read(\"\")";
-    let err = type_error(src);
-    assert!(err.to_lowercase().contains("recursive"), "unexpected: {}", err);
+fn the_law_holds_for_recursive_types() {
+    let src = "data Node(v: Int, kids: List<Node>)\ndata Tree is Leaf | Branch(l: Tree, r: Tree)\n\
+               let n = Node(v=1, kids=[Node(v=2, kids=[])])\nlet nb: Node | ReadError = read(repr(n))\nprint(nb! == n)\n\
+               let t: Tree = Branch(l=Leaf, r=Branch(l=Leaf, r=Leaf))\nlet tb: Tree | ReadError = read(repr(t))\nprint(tb! == t)";
+    assert_eq!(run(src), "true\ntrue\n");
 }
 
 #[test]

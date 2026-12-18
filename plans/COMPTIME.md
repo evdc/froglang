@@ -1,7 +1,7 @@
 # Compile-time code: `const`, reflection, and annotation consumers
 
-Status: **§9 stages 1–3 implemented (2026-12-16), stage 4 (2026-12-17), stage 6's json port
-(2026-12-18); stage 5 and the rest of stage 6 open.** See §10–§12 for what was built
+Status: **§9 stages 1–4 and 6 implemented (2026-12-16 – 12-18); stage 5 (consumers) open.**
+See §10–§12 for what was built
 and where it differs from the design below. Written 2026-12-15. Supersedes `plans/DATA.md`
 §Reflection (whose stated blocker, TRAITS.md stages 2–3, has shipped) and completes DATA.md
 stage 6, whose annotations are validated and then discarded. Uses the syntax in `plans/SYNTAX.md`
@@ -475,7 +475,7 @@ Tests: the stage-4 section of `froglang-core/tests/test_comptime.rs`.
   `return` in `value` act on the enclosing function. That is what `query<T>` in §7 needs:
   `construct<T>(f -> r.get(column_name<f>())?)`.
 
-## 12. Implementation notes (stage 6, json port, 2026-12-18)
+## 12. Implementation notes (stage 6, 2026-12-18)
 
 Tests: the stage-6 section of `froglang-core/tests/test_comptime.rs`, plus the existing JSON
 suites (`test_json.rs`, `test_notation_law.rs`) unchanged.
@@ -510,3 +510,49 @@ suites (`test_json.rs`, `test_notation_law.rs`) unchanged.
   ±5%. `end_to_end/json` is ~5.5% slower (53.4 → 56.3 ms): the template-generated code costs a
   little more to compile or run than the hand-built trees did. Loading the prelude adds no
   measurable cost to programs that don't use JSON.
+
+### `repr`/`read`, `Show`, `Eq`
+
+Tests: the "stage 6: repr/read/Eq" section of `test_comptime.rs`, plus the existing notation
+suites (`test_repr.rs`, `test_read.rs`, `test_interpolation.rs`, `test_union_eq.rs`,
+`test_notation_law.rs`).
+
+- **`repr`, interpolation and `message`** are one template, `__fmt<M, T>`. `M` is a marker
+  variant (`__Notation.as_repr` / `as_display` / `as_message`) that selects the mode:
+  - canonical `repr` never calls user code;
+  - display calls a type's own `Show.show`;
+  - message asks the value itself (or each member of a union of errors) for its
+    `Error.message`, and displays everything inside it.
+
+  User bodies are reached through `__user_show(x)` / `__user_message(x)`, guarded by the new
+  descriptor members `T.has_show` / `T.has_message`. `desugar_notation` keeps the one
+  interpolation rule that isn't per type: a `Str` directly in `"${s}"` is inserted raw.
+- **`read`** is `__read<T>`, `json.parse`'s twin over `runtime::read`'s accessors. `lower_read`
+  keeps the frame (open, sticky-error check, `ReadError`), and its ambiguity check now walks
+  every nested union (`check_unions_deep`, shared with JSON).
+- **`Eq`**: `==`/`!=` on a struct, list, dict, range or union stays a `Binary` through
+  lowering. `desugar_notation` then rewrites it into `__eq<T>(a, b)`, so generic code compares
+  at its instantiated type. Scalars still compare in codegen. Codegen's `eq_*` helpers remain
+  for `x in xs`. `desugar_struct_eq` and `check_comparable` are gone.
+- **`Ord` has nothing to port.** `<` is defined only on `Int`/`Float`/`Str`; there is no
+  structural `Ord` derive. Adding one would be a new feature (a `__cmp<T>` template in the same
+  style), not a port.
+- **Recursive types** now have `repr`, `read`, interpolation and `==`; the
+  `check_no_recursive_union` bans on those are lifted. `print` still rejects them: it stays
+  codegen's own `print_value` (§6: the diagnostic tier shouldn't depend on the thing being
+  debugged).
+- **Reader fallbacks.** After a mismatch, a union reader used to read its last (JSON: first)
+  variant off the bad node to get a placeholder. For a recursive type that never terminates.
+  The fallback is now `__zero<T>()`, which builds a value without reading anything.
+  `T.zero_member` picks a union member that can be built without a value of the union itself.
+  Lists and dicts are empty, so they break cycles.
+- **Fixed on the way** (pre-existing, `codegen::compile_widen`): a variant constructor retyped
+  to its exact variant and then widened into its own *boxed* nominal union (every recursive
+  union is boxed) was boxed with the sorted member position. `is` tests the declaration index,
+  so `t is Branch` failed whenever the two orders differed (`data Tree is Leaf | Branch(...)`).
+  It now boxes exactly as `compile_variant_init` does.
+- **Deleted:** `build_repr*`, `build_read*`, `build_struct_eq`, `NotationMode`, about 900
+  lines.
+- **Compile time** (`front_end` and `end_to_end` groups, json/orders/structs/strings/tree,
+  against the json-port commit): every case is within ±4%. `tree` is the only regression, at
+  +3–4%.

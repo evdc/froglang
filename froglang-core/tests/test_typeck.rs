@@ -1328,36 +1328,29 @@ fn a_struct_is_eq_when_its_fields_are() {
 
 // ── recursive types: rejected at the operator, not by the trait ──────────────
 //
-// A recursive type *is* structurally `Eq` — `type_implements` says so, and
-// its `seen` guard is what makes deciding that terminate. What's missing is
-// a way to *emit* the comparison: both `eq_union` and `eq_list` monomorphize
-// one statically known type per step, so a type that encloses itself would
-// need unbounded code. `check_comparable` predicts that and reports it at
-// the operator, which is where the limit actually is.
+// A recursive type is structurally `Eq` — `type_implements` says so, and
+// its `seen` guard is what makes deciding that terminate. The comparison
+// itself is the prelude's `__eq<T>`, which recurses through template
+// instances, so `==` on it type-checks like any other.
 
 #[test]
-fn a_self_referential_union_is_rejected_at_the_operator() {
+fn a_self_referential_union_is_comparable() {
     let src = "data Node is Lit(v: Int) | Add(lhs: Node, rhs: Node)\n\
                Lit(v=1) == Lit(v=2)";
-    let err = infer_src(src).unwrap_err();
-    assert!(err.contains("recursive") && err.contains("comparing"), "unexpected error: {}", err);
+    assert!(infer_src(src).is_ok(), "{:?}", infer_src(src));
 }
 
 /// The other way a cycle can close: a struct reaching itself through a
-/// `List` field. Nothing boxes it away the way a union member is boxed, and
-/// before `plans/DATA.md` stage 0 taught the walks to descend into a list's
-/// element type it wasn't a cycle for them at all — `print` on one of these
-/// overflowed the compiler's own stack.
+/// `List` field. Comparable too.
 #[test]
-fn a_struct_recursive_through_a_list_field_is_rejected_at_the_operator() {
+fn a_struct_recursive_through_a_list_field_is_comparable() {
     let src = "data Tree(v: Int, kids: List<Tree>)\n\
                Tree(v=1, kids=[]) == Tree(v=1, kids=[])";
-    let err = infer_src(src).unwrap_err();
-    assert!(err.contains("recursive") && err.contains("Tree"), "unexpected error: {}", err);
+    assert!(infer_src(src).is_ok(), "{:?}", infer_src(src));
 }
 
-/// Two sibling fields of the same type are not a cycle — `check_comparable`
-/// pops its stack on the way back out, so it must not mistake a diamond for
+/// Two sibling fields of the same type are not a cycle: the walk pops its
+/// stack on the way back out, so it must not mistake a diamond for
 /// recursion.
 #[test]
 fn a_type_repeated_across_sibling_fields_is_not_recursive() {

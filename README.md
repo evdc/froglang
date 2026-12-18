@@ -255,6 +255,24 @@ works in type positions (`show<f.type>(row.[f])`). Annotations are typed declara
 (`annotation name(field: Type = default)`) attached to types, fields, variants, functions and
 parameters; `#deny(implicit_copy)` is one of them.
 
+`functions(#tool)` lists the functions carrying an annotation (`functions(m, #tool)` for an
+imported module `m`), as descriptors you can call (`g(x)`) and inspect (`g.params[0].type`).
+`construct<T>(f -> value)` builds a `T` one field at a time, and `compile_error("...")` rejects
+an instantiation with your own message.
+
+The structural behaviour every type gets — `repr`/`read`, interpolation, `json.to_str`/
+`json.parse`, and `==` — is written this way too, in the compiler prelude
+(`froglang-core/src/frontend/prelude.frog`). Annotations configure it:
+
+```
+data Person(#json("firstName") first: Str, #json(skip) cache: Int = 0, age: Int)
+
+#json(tag = "type")
+data Event is Click(x: Int) | Key(code: Str)
+
+json.to_str(Event.Click(x = 2))   // {"type":"Click","x":2}
+```
+
 ## Traits
 
 See `plans/TRAITS.md`. Members are plain functions with an explicit `Self` parameter — not

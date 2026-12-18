@@ -18,11 +18,14 @@ aarch64's 8 return registers but not x86_64's 2. Both ISAs (JIT and AOT) now set
 the non-C-ABI return area is safe (`codegen/mod.rs`, regression test in `test_build_cli.rs`). The
 `Dockerfile` also pinned Rust 1.82, below Cranelift 0.135's 1.95 minimum. CI (`.github/workflows/ci.yml`) now runs the suite, plain and leak-checked, on x86_64 Linux.
 
-**Compile-time code (2026-12-16):** `plans/COMPTIME.md` stages 1–3 ship: the annotation table
-(with variant/parameter placements, `#deny` as a prelude annotation), `const` declarations, and
-`const if`/`const for` with `fields`/`variants`/`.[f]` reflection via per-instantiation templates
-and explicit type arguments (`f<T>()`). Stages 4–6 (`functions(module, #ann)`, the SQLite/tool
-consumers, porting the derives) are next on that track.
+**Compile-time code (2026-12-16 – 12-18):** `plans/COMPTIME.md` stages 1–4 and 6 ship: the
+annotation table (with variant/parameter placements, `#deny` as a prelude annotation), `const`
+declarations, `const if`/`const for` with `fields`/`variants`/`.[f]` reflection via
+per-instantiation templates and explicit type arguments (`f<T>()`), `functions(module, #ann)`,
+descriptor calls, and `construct<T>`. JSON, `repr`/`read`, interpolation/`Show`, and structural
+`==` are now froglang templates in the compiler prelude (`frontend/prelude.frog`); recursive types
+gained all four, and `#json(...)` configures JSON. Stage 5 (the SQLite and agent-tool consumer
+libraries) is next on that track.
 
 ### Next priorities, in order
 

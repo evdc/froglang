@@ -7,8 +7,8 @@
 //! `frog_read_open` parses `s` once into an ordinary `Expression` tree and
 //! stashes it in thread-local storage; every other `frog_read_*` function
 //! below is a handle-in/handle-or-scalar-out accessor over that tree, and
-//! `TypeChecker::build_read` (`typeck.rs`, `read`'s desugar, mirroring
-//! `build_repr`) is what strings them together per type.
+//! the prelude's `__read<T>` (`frontend/prelude.frog`, mirroring
+//! `__fmt<M, T>`) is what strings them together per type.
 //!
 //! **Sticky-error-and-continue.** A shape mismatch (the node isn't the
 //! `Call`/`List`/`Range`/literal kind an accessor expected, a named field
@@ -20,10 +20,10 @@
 //! it was given* (so further navigation off of it fails the same harmless
 //! way rather than dereferencing something invalid), and a leaf accessor
 //! (`int`/`float`/`bool`/`str`) returns a zero-ish value of its own type.
-//! This is what lets `build_read` synthesize one unconditional "happy
+//! This is what lets `__read<T>` synthesize one unconditional "happy
 //! path" expression per type, with no early-exit control flow of its own
 //! threaded through the recursion — the desugar looks exactly as much like
-//! `build_repr` as the direction of data flow allows, and the *caller*
+//! `__fmt` as the direction of data flow allows, and the *caller*
 //! (the top-level `read(s): T | ReadError` expansion) checks
 //! `frog_read_failed()` exactly once, after the whole tree has been built,
 //! discarding whatever garbage the happy path produced if it has.
@@ -206,7 +206,7 @@ fn expression_kind(e: &Expression) -> Kind {
 /// type to receive a multi-valued tag as, and every `cl_type(Type::Bool)`
 /// is already `I8` — matching this function's real ABI exactly — so each
 /// predicate slots directly into a `Conditional`'s `cond` with no
-/// intermediate comparison node needed. Used only by `build_read`'s
+/// intermediate comparison node needed. Used only by `__read<T>`'s
 /// anonymous-union arm, which tests each member's expected kind in turn.
 macro_rules! read_is_kind {
     ($name:ident, $kind:expr) => {
@@ -281,7 +281,7 @@ pub extern "C" fn frog_read_str(node: i64) -> i64 {
 /// `node`'s `name`-labelled keyword argument (`Person(name="Alice", ...)`),
 /// or `node` itself, unchanged, on any mismatch — see the module doc's
 /// sticky-error contract. `name` is an ordinary `FrogStr` (a `StrLit` node
-/// in `build_read`'s synthesized tree), not a static byte fragment: the
+/// in `__read<T>`'s synthesized tree), not a static byte fragment: the
 /// field name is only known at `desugar_notation` time, which runs once
 /// per compile, so there is no meaningful "bake it into the JIT module"
 /// version of this the way `print`'s punctuation fragments have.
@@ -416,7 +416,7 @@ pub extern "C" fn frog_read_range_hi(node: i64) -> i64 {
 }
 
 /// Unconditionally marks failure with `what` and returns `node` unchanged
-/// — `build_read`'s union arms' final "no alternative matched" fallback,
+/// — `__read<T>`'s union arms' final "no alternative matched" fallback,
 /// reached only after every named variant/kind test has already failed.
 #[no_mangle]
 pub extern "C" fn frog_read_expect(node: i64, what: i64) -> i64 {

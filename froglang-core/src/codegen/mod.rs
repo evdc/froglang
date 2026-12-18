@@ -2321,9 +2321,10 @@ fn eq_union(members: &[Type], l: &[Value], r: &[Value], bcx: &mut FunctionBuilde
     // opaque boxed pointer rather than flattened (`union_is_inline`), which
     // is what makes `data Node is Add(lhs: Node, ...)` representable — and
     // what makes this walk re-derive the same union type at codegen time
-    // with no static bound on depth. `TypeChecker::check_comparable` predicts
-    // this and reports it with a span; the guard stays as the backstop, in
-    // the same shape as `print_union`'s.
+    // with no static bound on depth. Source-level `==` goes through the
+    // prelude's `__eq<T>` instead, which recurses through template
+    // instances; this guard is the backstop for `x in xs`, in the same
+    // shape as `print_union`'s.
     let shape = format!("{:?}", members);
     if ctx.comparing_unions.contains(&shape) {
         panic!(
@@ -2393,10 +2394,9 @@ fn eq_union_body(members: &[Type], l: &[Value], r: &[Value], bcx: &mut FunctionB
 /// leaves — `print_value`'s counterpart, consuming the same leaf sequence
 /// through the same `cursor`. Returns an `I8` boolean.
 ///
-/// Only reached from `eq_list` (an element, and recursively that element's
-/// fields): a top-level struct comparison is desugared into a per-field
-/// conjunction of source-level `==` back in `TypeChecker::desugar_struct_eq`,
-/// which short-circuits. This one folds with a bitwise `and` instead — the
+/// Only reached from `eq_list`/`eq_dict`/`eq_union` and `x in xs` (an
+/// element, and recursively that element's fields): source-level `==` is
+/// the prelude's `__eq<T>`, which short-circuits. This one folds with a bitwise `and` instead — the
 /// leaves are already loaded and comparing them has no side effects, so
 /// there is nothing to be gained by branching per field.
 fn eq_value(ty: &Type, l: &[Value], r: &[Value], cursor: &mut usize, bcx: &mut FunctionBuilder, ctx: &mut Ctx) -> Value {
@@ -3339,9 +3339,10 @@ fn compile_binary(op: &Token, left: &Spanned<TypedExpr>, right: &Spanned<TypedEx
 
     // ── List equality (structural — see `eq_list`) ──────────────────
     //
-    // Reached both from a source-level `[1, 2] == [1, 2]` and from a
-    // `List`-typed field of a struct comparison, whose per-field `Binary`
-    // nodes `build_struct_eq` synthesizes with the field's own type.
+    // Source-level `==` on a list, dict or union no longer reaches here:
+    // `TypeChecker::desugar_notation` rewrites it into the prelude's
+    // `__eq<T>`. These arms remain for any compound `Binary` a later pass
+    // synthesizes; `eq_value` itself also backs `x in xs`.
     if left.item.ty.is_list() && matches!(op, Token::EqEq | Token::NotEq) {
         let elem = left.item.ty.as_list_elem().expect("is_list implies an element type").clone();
         // Transient on both sides: a structural comparison reads the two
@@ -4463,6 +4464,23 @@ fn compile_widen(union_ty: &Type, value: &Spanned<TypedExpr>, tag: u32, bcx: &mu
     // Boxed union (`union_is_inline` is false — too many members, or
     // self-referential). `tag` is the boxed representation's tag directly:
     // a payload-less member is an immediate, everything else a `FrogVariant`.
+    //
+    // Except into a variant's *own* nominal union: there the boxed tag is
+    // the declaration index (`compile_variant_init`, which `IsVariant` /
+    // `emit_is_variant` test against), not `tag`'s sorted member position.
+    // `Tree.Branch(...)` retyped to its exact variant and then widened into
+    // `Tree` (`TypeChecker::lower_expected`) must box exactly as a
+    // `VariantInit` typed `Tree` would, or an `is` test on the last
+    // declared variant reads the wrong tag.
+    if let Some((decl_tag, unit)) = own_nominal_variant_tag(union_ty, &value.item.ty, ctx) {
+        let flat_vals = compile_expr_multi(value, bcx, vars, ctx);
+        let flat_vals = keep_vals(bcx, ctx, &value.item.ty, flat_vals);
+        if unit {
+            return vec![bcx.ins().iconst(types::I64, heap::immediate_variant(decl_tag))];
+        }
+        let flat_types: Vec<Type> = struct_fields(&value.item.ty, ctx.structs).into_iter().map(|(_, t)| t).collect();
+        return vec![box_into_variant(decl_tag, &flat_vals, &flat_types, bcx, ctx)];
+    }
     if value.item.ty == Type::None {
         // `None`'s own compiled form (`heap::IMMEDIATE_NONE`) isn't reused
         // directly: this union's own sorted member list may place `None` at
@@ -4477,6 +4495,19 @@ fn compile_widen(union_ty: &Type, value: &Spanned<TypedExpr>, tag: u32, bcx: &mu
     let flat_vals = keep_vals(bcx, ctx, &value.item.ty, flat_vals);
     let flat_types: Vec<Type> = struct_fields(&value.item.ty, ctx.structs).into_iter().map(|(_, t)| t).collect();
     vec![box_into_variant(tag, &flat_vals, &flat_types, bcx, ctx)]
+}
+
+/// `compile_widen`'s boxed nominal case: if `member` is a variant `E.V`
+/// and `union_ty` is `E`'s own union, `V`'s declaration index and whether
+/// it carries no fields at all (an immediate, as in `compile_variant_init`).
+fn own_nominal_variant_tag(union_ty: &Type, member: &Type, ctx: &Ctx) -> Option<(u32, bool)> {
+    let Type::Named { name, args } = member else { return None };
+    if !args.is_empty() { return None; }
+    let (enum_name, variant) = name.rsplit_once('.')?;
+    let def = ctx.unions.get(enum_name)?;
+    if def.ty != *union_ty { return None; }
+    let idx = def.variants.iter().position(|(n, _)| n == variant)?;
+    Some((idx as u32, def.common.is_empty() && def.variants[idx].1.is_empty()))
 }
 
 /// The inverse of `compile_widen`: unbox `value` (a union-typed expression,
@@ -5268,7 +5299,7 @@ impl Codegen<JITModule> {
         builder.symbol("frog_bool_repr",   ffi::frog_bool_repr   as *const u8);
         builder.symbol("frog_str_repr",    ffi::frog_str_repr    as *const u8);
         builder.symbol("frog_str_join",    ffi::frog_str_join    as *const u8);
-        // `read` (plans/DATA.md stage 5) — see `TypeChecker::build_read` in typeck.rs.
+        // `read` (plans/DATA.md stage 5) — see `__read<T>` in frontend/prelude.frog.
         builder.symbol("frog_read_open",      crate::runtime::read::frog_read_open      as *const u8);
         builder.symbol("frog_read_close",     crate::runtime::read::frog_read_close     as *const u8);
         builder.symbol("frog_read_failed",    crate::runtime::read::frog_read_failed    as *const u8);

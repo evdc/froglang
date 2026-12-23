@@ -866,9 +866,7 @@ fn compile_expr_transient(expr: &Spanned<TypedExpr>, bcx: &mut FunctionBuilder, 
 // `frog_*` FFI symbols made them opaque out-of-line calls instead, and those
 // calls — not the memory traffic they perform — dominated the `orders`
 // benchmark's profile.  The hot paths below emit the memory operation
-// directly.  The FFI entry points stay: they are still what the paths with
-// real runtime logic use (negative-index resolution, list growth) and what
-// the embedding API calls from Rust.
+// directly.  Only the uncommon paths (list growth, an index fault) stay calls.
 
 /// Flags for accesses to a live heap object: the pointer came from `alloc`, so
 /// it is non-null and 8-byte aligned, and every offset here is derived from
@@ -884,14 +882,70 @@ fn list_slot_addr(bcx: &mut FunctionBuilder, list: Value, slot: Value) -> Value 
     bcx.ins().iadd(data, byte_off)
 }
 
-/// A list's per-element slot count, normalized to at least 1 exactly as
-/// `frog_list_len` and `frog_list_get` do.
-fn list_stride(bcx: &mut FunctionBuilder, list: Value) -> Value {
-    let raw = bcx.ins().load(types::I32, heap_mem(), list, offset_of!(FrogList, stride) as i32);
-    let s = bcx.ins().uextend(types::I64, raw);
-    let is_zero = bcx.ins().icmp_imm_s(IntCC::Equal, s, 0);
-    let one = bcx.ins().iconst(types::I64, 1);
-    bcx.ins().select(is_zero, one, s)
+/// The slot count of one element of a `List<elem_ty>`: what every allocation
+/// site writes into `FrogList::stride`. Codegen always knows the element type,
+/// so it uses this constant and never loads the header's copy, which is there
+/// for the type-blind runtime (drop, clone, slice).
+fn list_stride(elem_ty: &Type, ctx: &Ctx) -> i64 {
+    struct_fields(elem_ty, ctx.structs).len().max(1) as i64
+}
+
+/// `list`'s element count. `FrogList::len` counts slots, so a multi-slot
+/// element divides by its (constant) stride.
+fn emit_list_len(bcx: &mut FunctionBuilder, list: Value, stride: i64) -> Value {
+    let raw = bcx.ins().load(types::I32, heap_mem(), list, offset_of!(FrogList, len) as i32);
+    let slots = bcx.ins().uextend(types::I64, raw);
+    if stride == 1 { return slots; }
+    let stride = bcx.ins().iconst(types::I64, stride);
+    bcx.ins().udiv(slots, stride)
+}
+
+/// Address of element `index` of `list`, for a user-written index: a negative
+/// one counts from the end, and one still out of range aborts through
+/// `frog_index_out_of_bounds`. The element's leaves are at consecutive 8-byte
+/// offsets from the result, which is valid until the list next grows.
+///
+/// Leaves the builder in a fresh block, past the bounds check.
+fn emit_list_elem_addr(bcx: &mut FunctionBuilder, ctx: &mut Ctx, list: Value, index: Value, stride: i64) -> Value {
+    let len = emit_list_len(bcx, list, stride);
+    let real = match const_i64(bcx, index) {
+        Some(c) if c >= 0 => index,
+        _ => {
+            let wrapped = bcx.ins().iadd(index, len);
+            let is_neg = bcx.ins().icmp_imm_s(IntCC::SignedLessThan, index, 0);
+            bcx.ins().select(is_neg, wrapped, index)
+        }
+    };
+    // Unsigned, so an index still negative after wrapping fails it too.
+    let in_range = bcx.ins().icmp(IntCC::UnsignedLessThan, real, len);
+
+    let fault_bb = bcx.create_block();
+    let ok_bb    = bcx.create_block();
+    bcx.set_cold_block(fault_bb);
+    bcx.ins().brif(in_range, ok_bb, &[], fault_bb, &[]);
+
+    bcx.switch_to_block(fault_bb);
+    bcx.seal_block(fault_bb);
+    let id = ctx.func_ids["frog_index_out_of_bounds"];
+    let callee = ctx.module.declare_func_in_func(id, bcx.func);
+    bcx.ins().call(callee, &[index, len]);
+    // Never returns; see `emit_div_fault_branch`.
+    bcx.ins().trap(TrapCode::user(5).expect("nonzero trap code"));
+
+    bcx.switch_to_block(ok_bb);
+    bcx.seal_block(ok_bb);
+    let slot = if stride == 1 { real } else { bcx.ins().imul_imm_s(real, stride) };
+    list_slot_addr(bcx, list, slot)
+}
+
+/// Load the element leaves `leafs` starting `offset` slots past `addr`.
+fn load_leaves(bcx: &mut FunctionBuilder, addr: Value, offset: usize, leafs: &[(String, Type)]) -> Vec<Value> {
+    leafs.iter().enumerate()
+        .map(|(i, (_, lty))| {
+            let raw = bcx.ins().load(types::I64, heap_mem(), addr, ((offset + i) * 8) as i32);
+            from_i64_repr(bcx, lty, raw)
+        })
+        .collect()
 }
 
 /// Push a new scope of owned slots (see `Ctx::frames`).
@@ -1154,7 +1208,7 @@ fn variant_slot_offset(slot: usize) -> i32 {
 /// `Comprehension`, `push`). A field-less struct element (`data E()`) has
 /// `leafs.len() == 0`, so a plain `zip` pushes nothing per element and
 /// `len` never advances even though `stride` is 1 — every list of such
-/// elements then reports length 0 to `frog_list_len` regardless of how
+/// elements then reports length 0 to `len` regardless of how
 /// many were pushed. Pushing one dummy `0` slot per element instead keeps
 /// `len` advancing in step with `stride`, matching what the allocation
 /// site already promised.
@@ -1522,7 +1576,7 @@ fn to_i64_repr(bcx: &mut FunctionBuilder, ty: &Type, val: Value) -> Value {
 }
 
 /// Inverse of `to_i64_repr`: convert a raw i64 wire value (e.g. read back out
-/// of a `FrogList`'s flat i64 buffer via `frog_list_get`) into `ty`'s native
+/// of a `FrogList`'s flat i64 buffer) into `ty`'s native
 /// Cranelift representation.
 fn from_i64_repr(bcx: &mut FunctionBuilder, ty: &Type, val: Value) -> Value {
     match ty {
@@ -1662,7 +1716,7 @@ fn print_fragment(text: &str, bcx: &mut FunctionBuilder, ctx: &mut Ctx) {
 /// list, which is what makes nested lists, struct elements and union
 /// elements print at all (plans/DATA.md stage 0).
 ///
-/// The loop mirrors `compile_for_loop`'s element read: `frog_list_len` gives
+/// The loop mirrors `compile_for_loop`'s element read: `emit_list_len` gives
 /// the element count, and leaf `k` of element `i` lives at slot
 /// `i * stride + k`, needing no bounds check because the header already
 /// bounded `i`.
@@ -1670,10 +1724,8 @@ fn print_list(elem_ty: &Type, list_val: Value, bcx: &mut FunctionBuilder, ctx: &
     print_fragment("[", bcx, ctx);
 
     let elem_leafs = struct_fields(elem_ty, ctx.structs);
-    let len_callee = ctx.module.declare_func_in_func(ctx.func_ids["frog_list_len"], bcx.func);
-    let len_call = bcx.ins().call(len_callee, &[list_val]);
-    let len_val = bcx.inst_results(len_call)[0];
-    let stride_val = list_stride(bcx, list_val);
+    let stride = list_stride(elem_ty, ctx);
+    let len_val = emit_list_len(bcx, list_val, stride);
 
     let header_bb = bcx.create_block();
     let body_bb   = bcx.create_block();
@@ -1704,14 +1756,9 @@ fn print_list(elem_ty: &Type, list_val: Value, bcx: &mut FunctionBuilder, ctx: &
     bcx.switch_to_block(elem_bb);
     bcx.seal_block(elem_bb);
 
-    let base_slot = bcx.ins().imul(i, stride_val);
-    let mut elem_vals = Vec::with_capacity(elem_leafs.len());
-    for (leaf_idx, (_, lty)) in elem_leafs.iter().enumerate() {
-        let slot = bcx.ins().iadd_imm_s(base_slot, leaf_idx as i64);
-        let addr = list_slot_addr(bcx, list_val, slot);
-        let raw = bcx.ins().load(types::I64, heap_mem(), addr, 0);
-        elem_vals.push(from_i64_repr(bcx, lty, raw));
-    }
+    let base_slot = bcx.ins().imul_imm_s(i, stride);
+    let base_addr = list_slot_addr(bcx, list_val, base_slot);
+    let elem_vals = load_leaves(bcx, base_addr, 0, &elem_leafs);
     let mut cursor = 0;
     print_value(elem_ty, &elem_vals, &mut cursor, bcx, ctx);
 
@@ -2093,13 +2140,9 @@ fn emit_union_tag_test(
 /// what it compares. Returns an `I8` boolean.
 fn eq_list(elem_ty: &Type, lv: Value, rv: Value, bcx: &mut FunctionBuilder, ctx: &mut Ctx) -> Value {
     let elem_leafs = struct_fields(elem_ty, ctx.structs);
-    let len_id = ctx.func_ids["frog_list_len"];
-
-    let len_callee = ctx.module.declare_func_in_func(len_id, bcx.func);
-    let l_len_call = bcx.ins().call(len_callee, &[lv]);
-    let l_len = bcx.inst_results(l_len_call)[0];
-    let r_len_call = bcx.ins().call(len_callee, &[rv]);
-    let r_len = bcx.inst_results(r_len_call)[0];
+    let stride = list_stride(elem_ty, ctx);
+    let l_len = emit_list_len(bcx, lv, stride);
+    let r_len = emit_list_len(bcx, rv, stride);
 
     let merge_bb = bcx.create_block();
     bcx.append_block_param(merge_bb, types::I8);
@@ -2114,10 +2157,6 @@ fn eq_list(elem_ty: &Type, lv: Value, rv: Value, bcx: &mut FunctionBuilder, ctx:
 
     bcx.switch_to_block(loop_bb);
     bcx.seal_block(loop_bb);
-    // Same element type on both sides, so the two strides agree; each list
-    // still carries its own, and the loads have to use the matching one.
-    let l_stride = list_stride(bcx, lv);
-    let r_stride = list_stride(bcx, rv);
     let zero = bcx.ins().iconst(types::I64, 0);
     bcx.ins().jump(header_bb, &[BlockArg::from(zero)]);
 
@@ -2131,18 +2170,11 @@ fn eq_list(elem_ty: &Type, lv: Value, rv: Value, bcx: &mut FunctionBuilder, ctx:
 
     bcx.switch_to_block(body_bb);
     bcx.seal_block(body_bb);
-    let l_base = bcx.ins().imul(i, l_stride);
-    let r_base = bcx.ins().imul(i, r_stride);
-    let mut l_vals = Vec::with_capacity(elem_leafs.len());
-    let mut r_vals = Vec::with_capacity(elem_leafs.len());
-    for (leaf_idx, (_, lty)) in elem_leafs.iter().enumerate() {
-        for (base, list, out) in [(l_base, lv, &mut l_vals), (r_base, rv, &mut r_vals)] {
-            let slot = bcx.ins().iadd_imm_s(base, leaf_idx as i64);
-            let addr = list_slot_addr(bcx, list, slot);
-            let raw = bcx.ins().load(types::I64, heap_mem(), addr, 0);
-            out.push(from_i64_repr(bcx, lty, raw));
-        }
-    }
+    let base = bcx.ins().imul_imm_s(i, stride);
+    let l_addr = list_slot_addr(bcx, lv, base);
+    let l_vals = load_leaves(bcx, l_addr, 0, &elem_leafs);
+    let r_addr = list_slot_addr(bcx, rv, base);
+    let r_vals = load_leaves(bcx, r_addr, 0, &elem_leafs);
     let mut cursor = 0;
     let eq = eq_value(elem_ty, &l_vals, &r_vals, &mut cursor, bcx, ctx);
 
@@ -2257,10 +2289,8 @@ fn eq_dict(key_ty: &Type, val_ty: &Type, lv: Value, rv: Value, bcx: &mut Functio
 /// Returns an `I8` boolean.
 fn list_contains(elem_ty: &Type, needle: &[Value], haystack: Value, bcx: &mut FunctionBuilder, ctx: &mut Ctx) -> Value {
     let elem_leafs = struct_fields(elem_ty, ctx.structs);
-    let len_id = ctx.func_ids["frog_list_len"];
-    let len_callee = ctx.module.declare_func_in_func(len_id, bcx.func);
-    let len_call = bcx.ins().call(len_callee, &[haystack]);
-    let len = bcx.inst_results(len_call)[0];
+    let stride = list_stride(elem_ty, ctx);
+    let len = emit_list_len(bcx, haystack, stride);
 
     let merge_bb = bcx.create_block();
     bcx.append_block_param(merge_bb, types::I8);
@@ -2268,7 +2298,6 @@ fn list_contains(elem_ty: &Type, needle: &[Value], haystack: Value, bcx: &mut Fu
     let body_bb   = bcx.create_block();
     bcx.append_block_param(header_bb, types::I64);
 
-    let stride = list_stride(bcx, haystack);
     let zero = bcx.ins().iconst(types::I64, 0);
     bcx.ins().jump(header_bb, &[BlockArg::from(zero)]);
 
@@ -2282,14 +2311,9 @@ fn list_contains(elem_ty: &Type, needle: &[Value], haystack: Value, bcx: &mut Fu
 
     bcx.switch_to_block(body_bb);
     bcx.seal_block(body_bb);
-    let base = bcx.ins().imul(i, stride);
-    let mut vals = Vec::with_capacity(elem_leafs.len());
-    for (leaf_idx, (_, lty)) in elem_leafs.iter().enumerate() {
-        let slot = bcx.ins().iadd_imm_s(base, leaf_idx as i64);
-        let addr = list_slot_addr(bcx, haystack, slot);
-        let raw = bcx.ins().load(types::I64, heap_mem(), addr, 0);
-        vals.push(from_i64_repr(bcx, lty, raw));
-    }
+    let base = bcx.ins().imul_imm_s(i, stride);
+    let addr = list_slot_addr(bcx, haystack, base);
+    let vals = load_leaves(bcx, addr, 0, &elem_leafs);
     let mut cursor = 0;
     let eq = eq_value(elem_ty, needle, &vals, &mut cursor, bcx, ctx);
 
@@ -2526,12 +2550,14 @@ enum PlaceRef {
     /// heap at all. A struct is a flat set of named bindings, so a pure
     /// field path is a rebind, not a store.
     Vars(String),
-    /// Slots `offset..` of element/entry `index` of the heap-allocated
-    /// `list` — a `List` element index or a `Dict` entry index
-    /// (`is_dict`), the latter already resolved from a raw key by
-    /// `emit_place_ref` (`frog_dict_insert` for the final leaf,
+    /// Slots `offset..` of element `index` of `list`. Kept as an index and
+    /// not an address: what is evaluated between resolving a place and using
+    /// it can grow the list and move its buffer.
+    Elem { list: Value, index: Value, stride: i64, offset: usize },
+    /// Slots `offset..` of entry `entry` of `dict`, already resolved from a
+    /// raw key by `emit_place_ref` (`frog_dict_insert` for the final leaf,
     /// `emit_dict_find_or_abort` for every step above it).
-    Slot { list: Value, index: Value, offset: usize, is_dict: bool },
+    Entry { dict: Value, entry: Value, offset: usize },
 }
 
 /// Walk a place and return where its leaf lives. Every value has exactly one
@@ -2571,7 +2597,7 @@ fn emit_place_ref(
     // (`grid[y].cells[x]`), so it contributes an offset, exactly as the
     // trailing run does below. A `Dict` step reads an *existing* entry
     // (`emit_dict_find_or_abort` — the same abort a missing `List` index
-    // gets, `frog_list_get`'s own bounds check), never creates one: only
+    // gets in `emit_list_elem_addr`), never creates one: only
     // the trailing leaf's own `d[k] = v` does that.
     let mut rest = first.map_or(&[][..], |i| &segs[i..]);
     while let Some((PlaceSeg::Index { index, elem_ty, is_dict }, tail)) = rest.split_first() {
@@ -2590,7 +2616,13 @@ fn emit_place_ref(
         } else {
             idx_val
         };
-        cur = emit_slot_load(bcx, ctx, cur, idx_val, offset, *is_dict);
+        cur = if *is_dict {
+            emit_entry_load(bcx, ctx, cur, idx_val, offset)
+        } else {
+            let stride = list_stride(elem_ty, ctx);
+            let addr = emit_list_elem_addr(bcx, ctx, cur, idx_val, stride);
+            bcx.ins().load(types::I64, heap_mem(), addr, (offset * 8) as i32)
+        };
         rest = &tail[next_index..];
     }
 
@@ -2613,7 +2645,11 @@ fn emit_place_ref(
     };
     let offset = field_run_offset(elem_ty, &path[last + 1..], ctx)
         + if *is_dict { dict_kstride(&index.item.ty, ctx) } else { 0 };
-    PlaceRef::Slot { list: cur, index: idx_val, offset, is_dict: *is_dict }
+    if *is_dict {
+        PlaceRef::Entry { dict: cur, entry: idx_val, offset }
+    } else {
+        PlaceRef::Elem { list: cur, index: idx_val, stride: list_stride(elem_ty, ctx), offset }
+    }
 }
 
 /// A `Dict` key type's leaf width — v1 keys are exactly the four
@@ -2661,25 +2697,19 @@ fn field_run_offset(ty: &Type, segs: &[PlaceSeg], ctx: &Ctx) -> usize {
     if fields.is_empty() { 0 } else { dotted_leaf_range(ty, &fields, ctx.structs).0 }
 }
 
-/// `index` is a `List` element index or a `Dict` entry index (`is_dict`)
-/// — the caller resolves a `Dict` key to an entry index before calling
-/// this (`emit_place_ref`/`emit_dict_find_or_abort`/`frog_dict_insert`),
-/// since that resolution can insert or abort, which this uniform
-/// (container, position, offset) shape has no room for.
-fn emit_slot_load(bcx: &mut FunctionBuilder, ctx: &mut Ctx, list: Value, index: Value, offset: usize, is_dict: bool) -> Value {
+/// Read slot `offset` of `dict`'s entry `entry`. The caller resolves the key
+/// to an entry first (`emit_dict_find_or_abort`/`frog_dict_insert`).
+fn emit_entry_load(bcx: &mut FunctionBuilder, ctx: &mut Ctx, dict: Value, entry: Value, offset: usize) -> Value {
     let off_val = bcx.ins().iconst(types::I64, offset as i64);
-    let get_id = ctx.func_ids[if is_dict { "frog_dict_slot" } else { "frog_list_get" }];
-    let callee = ctx.module.declare_func_in_func(get_id, bcx.func);
-    let call = bcx.ins().call(callee, &[list, index, off_val]);
-    let raw = bcx.inst_results(call)[0];
-    raw
+    let callee = ctx.module.declare_func_in_func(ctx.func_ids["frog_dict_slot"], bcx.func);
+    let call = bcx.ins().call(callee, &[dict, entry, off_val]);
+    bcx.inst_results(call)[0]
 }
 
-fn emit_slot_store(bcx: &mut FunctionBuilder, ctx: &mut Ctx, list: Value, index: Value, offset: usize, val: Value, is_dict: bool) {
+fn emit_entry_store(bcx: &mut FunctionBuilder, ctx: &mut Ctx, dict: Value, entry: Value, offset: usize, val: Value) {
     let off_val = bcx.ins().iconst(types::I64, offset as i64);
-    let set_id = ctx.func_ids[if is_dict { "frog_dict_set_slot" } else { "frog_list_set" }];
-    let callee = ctx.module.declare_func_in_func(set_id, bcx.func);
-    bcx.ins().call(callee, &[list, index, off_val, val]);
+    let callee = ctx.module.declare_func_in_func(ctx.func_ids["frog_dict_set_slot"], bcx.func);
+    bcx.ins().call(callee, &[dict, entry, off_val, val]);
 }
 
 /// Read a place's leaf, one value per flattened leaf of `ty`.
@@ -2698,9 +2728,13 @@ fn place_load(
                 bcx.use_var(var)
             })
             .collect(),
-        PlaceRef::Slot { list, index, offset, is_dict } => leafs.iter().enumerate()
+        PlaceRef::Elem { list, index, stride, offset } => {
+            let addr = emit_list_elem_addr(bcx, ctx, *list, *index, *stride);
+            load_leaves(bcx, addr, *offset, &leafs)
+        },
+        PlaceRef::Entry { dict, entry, offset } => leafs.iter().enumerate()
             .map(|(i, (_, lty))| {
-                let raw = emit_slot_load(bcx, ctx, *list, *index, offset + i, *is_dict);
+                let raw = emit_entry_load(bcx, ctx, *dict, *entry, offset + i);
                 from_i64_repr(bcx, lty, raw)
             })
             .collect(),
@@ -2724,10 +2758,17 @@ fn place_store(
                 bcx.def_var(var, *v);
             }
         },
-        PlaceRef::Slot { list, index, offset, is_dict } => {
+        PlaceRef::Elem { list, index, stride, offset } => {
+            let addr = emit_list_elem_addr(bcx, ctx, *list, *index, *stride);
             for (i, (v, (_, lty))) in vals.iter().zip(leafs.iter()).enumerate() {
                 let raw = to_i64_repr(bcx, lty, *v);
-                emit_slot_store(bcx, ctx, *list, *index, offset + i, raw, *is_dict);
+                bcx.ins().store(heap_mem(), raw, addr, ((offset + i) * 8) as i32);
+            }
+        },
+        PlaceRef::Entry { dict, entry, offset } => {
+            for (i, (v, (_, lty))) in vals.iter().zip(leafs.iter()).enumerate() {
+                let raw = to_i64_repr(bcx, lty, *v);
+                emit_entry_store(bcx, ctx, *dict, *entry, offset + i, raw);
             }
         },
     }
@@ -2916,16 +2957,8 @@ fn compile_expr_multi_inner(
             let idx_val  = compile_expr(index, bcx, vars, ctx);
 
             let leafs = struct_fields(&expr.item.ty, ctx.structs);
-            let get_id = ctx.func_ids["frog_list_get"];
-            let mut results = Vec::with_capacity(leafs.len());
-            for (i, (_, lty)) in leafs.iter().enumerate() {
-                let callee = ctx.module.declare_func_in_func(get_id, bcx.func);
-                let off_val = bcx.ins().iconst(types::I64, i as i64);
-                let call = bcx.ins().call(callee, &[list_val, idx_val, off_val]);
-                let raw = bcx.inst_results(call)[0];
-                results.push(from_i64_repr(bcx, lty, raw));
-            }
-            results
+            let addr = emit_list_elem_addr(bcx, ctx, list_val, idx_val, leafs.len().max(1) as i64);
+            load_leaves(bcx, addr, 0, &leafs)
         },
 
         TypedExprKind::Slice { target, start, end } => {
@@ -3746,8 +3779,8 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
         let mut out = Vec::with_capacity(leafs.len());
         let zero = bcx.ins().iconst(types::I64, 0);
         for (i, (_, lty)) in leafs.iter().enumerate() {
-            let raw = emit_slot_load(bcx, ctx, dict_val, entry, kstride + i, true);
-            emit_slot_store(bcx, ctx, dict_val, entry, kstride + i, zero, true);
+            let raw = emit_entry_load(bcx, ctx, dict_val, entry, kstride + i);
+            emit_entry_store(bcx, ctx, dict_val, entry, kstride + i, zero);
             out.push(from_i64_repr(bcx, lty, raw));
         }
         let remove_id = ctx.func_ids["frog_dict_remove"];
@@ -3769,10 +3802,8 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
         let list_val = emit_mutable_container(place, &Type::list(Type::Int), bcx, vars, ctx);
         let idx_val = compile_expr(i_arg, bcx, vars, ctx);
         let leafs = struct_fields(&elem_ty, ctx.structs);
-        let out: Vec<Value> = leafs.iter().enumerate().map(|(i, (_, lty))| {
-            let raw = emit_slot_load(bcx, ctx, list_val, idx_val, i, false);
-            from_i64_repr(bcx, lty, raw)
-        }).collect();
+        let addr = emit_list_elem_addr(bcx, ctx, list_val, idx_val, leafs.len().max(1) as i64);
+        let out = load_leaves(bcx, addr, 0, &leafs);
         let remove_id = ctx.func_ids["frog_list_remove_at"];
         let callee = ctx.module.declare_func_in_func(remove_id, bcx.func);
         bcx.ins().call(callee, &[list_val, idx_val]);
@@ -3870,16 +3901,17 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
     // `len(xs)` / `xs.len()` — `List<T>`/`Str`, polymorphic over `T` per
     // typeck's `finish_len`. No `func_ids` entry backs "len" either, so
     // this is dispatched on the argument's concrete type the same way
-    // `print` dispatches on its own — reusing `frog_list_len`/`frog_str_len`,
-    // which already exist as internal runtime primitives for indexing and
-    // iteration (`compile_index`, comprehension lowering).
+    // `print` dispatches on its own — a list's length is read
+    // inline, the others through their runtime primitives.
     if func_name == "len" {
         let arg = arg_exprs[0];
         // Transient: `len` reads the header and discards the pointer.
         let arg_val = compile_expr_transient(arg, bcx, vars, ctx);
-        let rt_name = if arg.item.ty.is_list() {
-            "frog_list_len"
-        } else if arg.item.ty.is_dict() {
+        if let Some(elem_ty) = arg.item.ty.as_list_elem() {
+            let stride = list_stride(elem_ty, ctx);
+            return vec![emit_list_len(bcx, arg_val, stride)];
+        }
+        let rt_name = if arg.item.ty.is_dict() {
             "frog_dict_len"
         } else {
             match &arg.item.ty {
@@ -4252,7 +4284,7 @@ fn compile_dict_lit(
         if pair_idx > 0 {
             for (i, (_, lty)) in val_leafs.iter().enumerate() {
                 if is_heap_ty(lty) {
-                    let old = emit_slot_load(bcx, ctx, dict_ptr, entry, kstride as usize + i, true);
+                    let old = emit_entry_load(bcx, ctx, dict_ptr, entry, kstride as usize + i);
                     emit_drop_word(bcx, ctx, old);
                 }
             }
@@ -4509,10 +4541,14 @@ fn compile_narrow(target_ty: &Type, value: &Spanned<TypedExpr>, bcx: &mut Functi
 fn compile_truthy(value: &Spanned<TypedExpr>, bcx: &mut FunctionBuilder, vars: &mut Vars, ctx: &mut Ctx) -> Vec<Value> {
     let v = compile_expr(value, bcx, vars, ctx);
     if value.item.ty.is_list() || value.item.ty.is_dict() {
-        let id     = if value.item.ty.is_list() { "frog_list_len" } else { "frog_dict_len" };
-        let callee = ctx.module.declare_func_in_func(ctx.func_ids[id], bcx.func);
-        let call   = bcx.ins().call(callee, &[v]);
-        let len    = bcx.inst_results(call)[0];
+        let len = if let Some(elem_ty) = value.item.ty.as_list_elem() {
+            let stride = list_stride(elem_ty, ctx);
+            emit_list_len(bcx, v, stride)
+        } else {
+            let callee = ctx.module.declare_func_in_func(ctx.func_ids["frog_dict_len"], bcx.func);
+            let call   = bcx.ins().call(callee, &[v]);
+            bcx.inst_results(call)[0]
+        };
         let zero   = bcx.ins().iconst(types::I64, 0);
         let truthy = bcx.ins().icmp(IntCC::NotEqual, len, zero);
         return vec![truthy];
@@ -4685,7 +4721,7 @@ fn compile_for_loop_inner(
     }
 
     // A `Range` iterable needs none of this function's list machinery
-    // (`frog_list_len`, stride, slot addressing) — it's a plain counting
+    // (length, stride, slot addressing) — it's a plain counting
     // loop over two already-loaded `i64`s. Dispatch to a dedicated sibling
     // rather than threading a List/Range distinction through every step
     // below, most of which (stride/slot arithmetic, owning a copy of the
@@ -4702,15 +4738,12 @@ fn compile_for_loop_inner(
         .unwrap_or_else(|| unreachable!("for-loop iterable must be a List after type checking, got {}", iterable.item.ty));
     let elem_leafs = struct_fields(&elem_ty, ctx.structs);
 
-    let len_id = ctx.func_ids["frog_list_len"];
-    let len_callee = ctx.module.declare_func_in_func(len_id, bcx.func);
-    let len_call = bcx.ins().call(len_callee, &[list_val]);
-    let len_val = bcx.inst_results(len_call)[0];
-    let stride_val = list_stride(bcx, list_val);
+    let stride = list_stride(&elem_ty, ctx);
+    let len_val = emit_list_len(bcx, list_val, stride);
 
     // A comprehension's result list is allocated here rather than at the
     // `Comprehension` arm, so it can be sized from the iterable's length —
-    // which is only known once `frog_list_len` has run.
+    // which is only known here.
     //
     // The loop pushes at most one element per iteration, so `len_val` is an
     // exact capacity when there is no filter and an upper bound when there
@@ -4763,11 +4796,9 @@ fn compile_for_loop_inner(
     // Read each leaf field of the current element (1 call for a scalar
     // element, one per leaf for a struct element) and bind `var`'s
     // corresponding `Variable`(s) — mirrors `Assign`'s multi-leaf binding.
-    // `i` is an element index the loop header has already bounded by
-    // `frog_list_len`, so — unlike a user-written `xs[i]`, which still goes
-    // through `frog_list_get` for negative-index and range handling — the
-    // read needs no bounds check, just the slot arithmetic `frog_list_get`
-    // would have done: `i * stride + leaf_idx`.
+    // `i` is an element index the loop header has already bounded by the
+    // list's length, so — unlike a user-written `xs[i]`
+    // (`emit_list_elem_addr`) — the read needs no bounds check.
     //
     // One address computation for the whole element rather than one per
     // leaf: an element's slots are contiguous, and nothing between these
@@ -4775,13 +4806,9 @@ fn compile_for_loop_inner(
     // runs), so `data` is loaded once and each leaf is a constant offset
     // off it. `list_slot_addr` would reload `data` and redo the index
     // arithmetic per leaf — four times over for a 4-leaf `Item`.
-    let base_slot = bcx.ins().imul(i, stride_val);
+    let base_slot = bcx.ins().imul_imm_s(i, stride);
     let base_addr = list_slot_addr(bcx, list_val, base_slot);
-    let mut elem_vals = Vec::with_capacity(elem_leafs.len());
-    for (leaf_idx, (_, lty)) in elem_leafs.iter().enumerate() {
-        let raw = bcx.ins().load(types::I64, heap_mem(), base_addr, (leaf_idx * 8) as i32);
-        elem_vals.push(from_i64_repr(bcx, lty, raw));
-    }
+    let elem_vals = load_leaves(bcx, base_addr, 0, &elem_leafs);
     // The loop variable keeps its own copy of the element.
     let elem_vals = keep_vals(bcx, ctx, &elem_ty, elem_vals);
     for ((leaf_path, lty), elem_val) in elem_leafs.iter().zip(elem_vals) {
@@ -4827,7 +4854,7 @@ fn compile_for_loop_inner(
 
 /// `compile_for_loop`'s Range case — a plain counting loop over two
 /// already-loaded `i64`s (`start`, `end`), with none of the List version's
-/// stride/slot arithmetic, `frog_list_len` call, or per-element copy (a
+/// stride/slot arithmetic, length read, or per-element copy (a
 /// range's element is always `Int`, never a pointer). The block
 /// param carries the *current element value* directly (not a separate
 /// `0..len` index), so advancing the loop and binding the loop variable are
@@ -5208,6 +5235,7 @@ impl Codegen<JITModule> {
         builder.symbol("frog_str_println", ffi::frog_str_println as *const u8);
         builder.symbol("frog_panic",       ffi::frog_panic       as *const u8);
         builder.symbol("frog_div_error",   ffi::frog_div_error   as *const u8);
+        builder.symbol("frog_index_out_of_bounds", ffi::frog_index_out_of_bounds as *const u8);
         builder.symbol("frog_int_println", ffi::frog_int_println as *const u8);
         builder.symbol("frog_float_println", ffi::frog_float_println as *const u8);
         builder.symbol("frog_bool_println", ffi::frog_bool_println as *const u8);
@@ -5215,9 +5243,6 @@ impl Codegen<JITModule> {
         builder.symbol("frog_float_print", ffi::frog_float_print as *const u8);
         builder.symbol("frog_bool_print", ffi::frog_bool_print as *const u8);
         builder.symbol("frog_alloc_list",  ffi::frog_alloc_list  as *const u8);
-        builder.symbol("frog_list_len",    ffi::frog_list_len    as *const u8);
-        builder.symbol("frog_list_get",    ffi::frog_list_get    as *const u8);
-        builder.symbol("frog_list_set",    ffi::frog_list_set    as *const u8);
         builder.symbol("frog_list_push",   ffi::frog_list_push   as *const u8);
         builder.symbol("frog_list_slice",  ffi::frog_list_slice  as *const u8);
         builder.symbol("frog_list_remove_at", ffi::frog_list_remove_at as *const u8);
@@ -5378,6 +5403,7 @@ fn declare_runtime_imports(
     declare_rt(module, &mut func_ids, "frog_panic",     "panic!builtin",   &[I64],           None);
     // Integer-division fault reporting — see `emit_int_div_guard`.
     declare_rt(module, &mut func_ids, "frog_div_error", "frog_div_error",  &[I64],           None);
+    declare_rt(module, &mut func_ids, "frog_index_out_of_bounds", "frog_index_out_of_bounds", &[I64, I64], None);
     declare_rt(module, &mut func_ids, "frog_int_println", "frog_int_println", &[I64],           None);
     declare_rt(module, &mut func_ids, "frog_float_println", "frog_float_println", &[types::F64], None);
     declare_rt(module, &mut func_ids, "frog_bool_println", "frog_bool_println", &[types::I8],  None);
@@ -5385,9 +5411,6 @@ fn declare_runtime_imports(
     declare_rt(module, &mut func_ids, "frog_float_print", "frog_float_print", &[types::F64], None);
     declare_rt(module, &mut func_ids, "frog_bool_print", "frog_bool_print", &[types::I8], None);
     declare_rt(module, &mut func_ids, "frog_alloc_list", "frog_alloc_list", &[I64, I64, I64], Some(I64));
-    declare_rt(module, &mut func_ids, "frog_list_len",   "frog_list_len",   &[I64],           Some(I64));
-    declare_rt(module, &mut func_ids, "frog_list_get",   "frog_list_get",   &[I64, I64, I64], Some(I64));
-    declare_rt(module, &mut func_ids, "frog_list_set",   "frog_list_set",   &[I64, I64, I64, I64], None);
     declare_rt(module, &mut func_ids, "frog_list_push",  "frog_list_push",  &[I64, I64],      Some(I64));
     declare_rt(module, &mut func_ids, "frog_list_slice", "frog_list_slice", &[I64, I64, I64], Some(I64));
     declare_rt(module, &mut func_ids, "frog_list_remove_at", "frog_list_remove_at", &[I64, I64], None);

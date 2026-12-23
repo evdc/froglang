@@ -80,8 +80,8 @@ pub enum PlaceSeg {
         /// Is the container a `Dict` rather than a `List`? Codegen has
         /// no other way to tell at this step — `elem_ty` is the
         /// *result* type either way, not the container's — so this
-        /// picks `frog_dict_insert`/`frog_dict_slot` vs
-        /// `frog_list_get`/`frog_list_set` at `emit_place_ref`.
+        /// picks `PlaceRef::Entry` vs `PlaceRef::Elem` at
+        /// `emit_place_ref`.
         is_dict: bool,
     },
 }

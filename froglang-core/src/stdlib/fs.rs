@@ -38,8 +38,8 @@ pub(super) fn install(builder: FrogStateBuilder) -> FrogStateBuilder {
 }
 
 #[frog_fn]
-fn read_file(path: String) -> Result<String, ErrMsg> {
-    std::fs::read_to_string(&path).map_err(|e| ErrMsg(format!("{}: {}", path, e)))
+fn read_file(path: &str) -> Result<String, ErrMsg> {
+    std::fs::read_to_string(path).map_err(|e| ErrMsg(format!("{}: {}", path, e)))
 }
 
 /// Truncates and creates as needed (`std::fs::write`'s own semantics), like
@@ -49,25 +49,25 @@ fn read_file(path: String) -> Result<String, ErrMsg> {
 /// doesn't expose, but keeping the value honestly "what actually happened"
 /// costs nothing.
 #[frog_fn]
-fn write_file(path: String, contents: String) -> Result<i64, ErrMsg> {
-    std::fs::write(&path, contents.as_bytes())
+fn write_file(path: &str, contents: &str) -> Result<i64, ErrMsg> {
+    std::fs::write(path, contents.as_bytes())
         .map(|_| contents.len() as i64)
         .map_err(|e| ErrMsg(format!("{}: {}", path, e)))
 }
 
 #[frog_fn]
-fn append_file(path: String, contents: String) -> Result<i64, ErrMsg> {
+fn append_file(path: &str, contents: &str) -> Result<i64, ErrMsg> {
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
         .and_then(|mut f| f.write_all(contents.as_bytes()).map(|_| contents.len() as i64))
         .map_err(|e| ErrMsg(format!("{}: {}", path, e)))
 }
 
 #[frog_fn]
-fn file_exists(path: String) -> bool {
-    std::path::Path::new(&path).exists()
+fn file_exists(path: &str) -> bool {
+    std::path::Path::new(path).exists()
 }
 
 /// Raw bytes, no trailing newline and no debug-quoting — unlike `print`,
@@ -76,14 +76,14 @@ fn file_exists(path: String) -> bool {
 /// to control its own formatting/line-endings — a progress bar, a TUI
 /// escape sequence, a partial line built up across several calls.
 #[frog_fn]
-fn write_stdout(s: String) -> Result<i64, ErrMsg> {
+fn write_stdout(s: &str) -> Result<i64, ErrMsg> {
     std::io::stdout().write_all(s.as_bytes())
         .map(|_| s.len() as i64)
         .map_err(|e| ErrMsg(e.to_string()))
 }
 
 #[frog_fn]
-fn write_stderr(s: String) -> Result<i64, ErrMsg> {
+fn write_stderr(s: &str) -> Result<i64, ErrMsg> {
     std::io::stderr().write_all(s.as_bytes())
         .map(|_| s.len() as i64)
         .map_err(|e| ErrMsg(e.to_string()))

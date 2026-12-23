@@ -78,15 +78,25 @@ pub trait FrogDecl {
 /// `FrogStateBuilder::build()`'s one-time audit against the real
 /// `struct_fields` output, not by anything at call time — see
 /// `plans/EMBEDDING.md`.
-pub trait FromFrog: Sized {
+///
+/// **`'a` is the host call.** The caller owns every argument until the call
+/// returns, so an impl may borrow from `slots`, and from any heap object they
+/// name, for `'a`: that is how `&str` and `Vec<&str>` parameters read a frog
+/// `Str` in place instead of copying it. `#[frog_fn]` ties `'a` to the shim's
+/// own frame, so a borrow can't outlive the call. An impl that copies
+/// everything out (`String`, any derive) holds for every `'a`; a bound that
+/// needs such a type is written `T: for<'b> FromFrog<'b>`.
+pub trait FromFrog<'a>: Sized {
     fn frog_type() -> Type;
     /// Default: a plain scalar/`Str`/`List`/`Dict`/pointer type is exactly
     /// one wire column, its own `frog_type()`. Only a struct or union
     /// derive needs to override this.
     fn leaves() -> Vec<Type> { vec![Self::frog_type()] }
+    /// `leaves().len()`. The shim asks for this on every call, so impls that
+    /// know the answer override it rather than build a `Vec<Type>` to count.
     fn slots() -> usize { Self::leaves().len() }
     /// `slots` is exactly `Self::slots()` long.
-    fn from_frog(ctx: &FrogCtx, slots: &[i64]) -> Self;
+    fn from_frog(ctx: &FrogCtx, slots: &'a [i64]) -> Self;
 }
 
 /// The mirror of `FromFrog`, converting a Rust value into a host function's
@@ -94,35 +104,43 @@ pub trait FromFrog: Sized {
 pub trait ToFrog {
     fn frog_type() -> Type;
     fn leaves() -> Vec<Type> { vec![Self::frog_type()] }
+    /// `leaves().len()`. The shim asks for this on every call, so impls that
+    /// know the answer override it rather than build a `Vec<Type>` to count.
     fn slots() -> usize { Self::leaves().len() }
     /// `out` is exactly `Self::slots()` long; every slot must be written.
     fn to_frog(self, ctx: &mut FrogCtx, out: &mut [i64]);
 }
 
-impl FromFrog for i64 {
+impl<'a> FromFrog<'a> for i64 {
     fn frog_type() -> Type { Type::Int }
-    fn from_frog(_ctx: &FrogCtx, slots: &[i64]) -> Self { slots[0] }
+    fn slots() -> usize { 1 }
+    fn from_frog(_ctx: &FrogCtx, slots: &'a [i64]) -> Self { slots[0] }
 }
 impl ToFrog for i64 {
     fn frog_type() -> Type { Type::Int }
+    fn slots() -> usize { 1 }
     fn to_frog(self, _ctx: &mut FrogCtx, out: &mut [i64]) { out[0] = self; }
 }
 
-impl FromFrog for f64 {
+impl<'a> FromFrog<'a> for f64 {
     fn frog_type() -> Type { Type::Float }
-    fn from_frog(_ctx: &FrogCtx, slots: &[i64]) -> Self { f64::from_bits(slots[0] as u64) }
+    fn slots() -> usize { 1 }
+    fn from_frog(_ctx: &FrogCtx, slots: &'a [i64]) -> Self { f64::from_bits(slots[0] as u64) }
 }
 impl ToFrog for f64 {
     fn frog_type() -> Type { Type::Float }
+    fn slots() -> usize { 1 }
     fn to_frog(self, _ctx: &mut FrogCtx, out: &mut [i64]) { out[0] = self.to_bits() as i64; }
 }
 
-impl FromFrog for bool {
+impl<'a> FromFrog<'a> for bool {
     fn frog_type() -> Type { Type::Bool }
-    fn from_frog(_ctx: &FrogCtx, slots: &[i64]) -> Self { slots[0] != 0 }
+    fn slots() -> usize { 1 }
+    fn from_frog(_ctx: &FrogCtx, slots: &'a [i64]) -> Self { slots[0] != 0 }
 }
 impl ToFrog for bool {
     fn frog_type() -> Type { Type::Bool }
+    fn slots() -> usize { 1 }
     fn to_frog(self, _ctx: &mut FrogCtx, out: &mut [i64]) { out[0] = self as i64; }
 }
 
@@ -134,54 +152,64 @@ impl ToFrog for bool {
 // unlike a union *member* of type `None`, which is a different case (a
 // payload-less member contributes *zero* leaves, since it is its own tag;
 // see `Option<T>`'s impl below, which never calls through this one).
-impl FromFrog for () {
+impl<'a> FromFrog<'a> for () {
     fn frog_type() -> Type { Type::None }
-    fn from_frog(_ctx: &FrogCtx, _slots: &[i64]) -> Self {}
+    fn slots() -> usize { 1 }
+    fn from_frog(_ctx: &FrogCtx, _slots: &'a [i64]) -> Self {}
 }
 impl ToFrog for () {
     fn frog_type() -> Type { Type::None }
+    fn slots() -> usize { 1 }
     fn to_frog(self, _ctx: &mut FrogCtx, out: &mut [i64]) { out[0] = 0; }
 }
 
-impl FromFrog for String {
+impl<'a> FromFrog<'a> for String {
     fn frog_type() -> Type { Type::Str }
-    fn from_frog(ctx: &FrogCtx, slots: &[i64]) -> Self {
+    fn slots() -> usize { 1 }
+    fn from_frog(ctx: &FrogCtx, slots: &'a [i64]) -> Self {
         unsafe { ctx.str_of(slots[0]) }.to_owned()
+    }
+}
+/// Borrowed, not copied: the bytes stay in the caller's `Str` (see `FromFrog`).
+impl<'a> FromFrog<'a> for &'a str {
+    fn frog_type() -> Type { Type::Str }
+    fn slots() -> usize { 1 }
+    fn from_frog(ctx: &FrogCtx, slots: &'a [i64]) -> Self {
+        unsafe { ctx.str_of(slots[0]) }
     }
 }
 impl ToFrog for String {
     fn frog_type() -> Type { Type::Str }
+    fn slots() -> usize { 1 }
     fn to_frog(self, ctx: &mut FrogCtx, out: &mut [i64]) { out[0] = ctx.alloc_str(&self); }
 }
 impl ToFrog for &str {
     fn frog_type() -> Type { Type::Str }
+    fn slots() -> usize { 1 }
     fn to_frog(self, ctx: &mut FrogCtx, out: &mut [i64]) { out[0] = ctx.alloc_str(self); }
 }
 
-impl<T: FromFrog> FromFrog for Vec<T> {
+impl<'a, T: FromFrog<'a>> FromFrog<'a> for Vec<T> {
     fn frog_type() -> Type { Type::list(T::frog_type()) }
-    fn from_frog(ctx: &FrogCtx, slots: &[i64]) -> Self {
-        let w = slots[0];
-        let stride = T::slots().max(1);
-        let len = ctx.list_len(w, stride);
-        (0..len)
-            .map(|i| {
-                let elem_slots: Vec<i64> = (0..stride).map(|s| ctx.list_elem(w, i, stride, s)).collect();
-                T::from_frog(ctx, &elem_slots)
-            })
-            .collect()
+    fn slots() -> usize { 1 }
+    fn from_frog(ctx: &FrogCtx, slots: &'a [i64]) -> Self {
+        // An element's slots are contiguous in the list's own buffer, in the
+        // layout `T::from_frog` reads, so each is handed its slice directly.
+        let width = T::slots();
+        let elems: &'a [i64] = unsafe { ctx.list_slots(slots[0]) };
+        elems.chunks_exact(width.max(1)).map(|e| T::from_frog(ctx, &e[..width])).collect()
     }
 }
 impl<T: ToFrog> ToFrog for Vec<T> {
     fn frog_type() -> Type { Type::list(T::frog_type()) }
+    fn slots() -> usize { 1 }
     fn to_frog(self, ctx: &mut FrogCtx, out: &mut [i64]) {
         let elem_leaves = T::leaves();
-        let stride = elem_leaves.len().max(1);
-        let mut flat: Vec<i64> = Vec::with_capacity(self.len() * stride);
-        for elem in self {
-            let mut buf = vec![0i64; T::slots()];
-            elem.to_frog(ctx, &mut buf);
-            flat.extend_from_slice(&buf);
+        let width = elem_leaves.len();
+        let stride = width.max(1);
+        let mut flat = vec![0i64; self.len() * stride];
+        for (elem, buf) in self.into_iter().zip(flat.chunks_exact_mut(stride)) {
+            elem.to_frog(ctx, &mut buf[..width]);
         }
         // `List`'s pointer columns are per-element-slot (`FrogList`'s
         // `ptr_mask` doc comment in `heap.rs`) — one bit per leaf of `T`, in
@@ -201,24 +229,23 @@ impl<T: ToFrog> ToFrog for Vec<T> {
 /// `HashMap<MyStruct, V>` compiles but produces a `Dict` codegen and the
 /// runtime can't actually index — same class of unchecked precondition
 /// `Result<T, E>`'s impl documents below.
-impl<K: FromFrog + std::hash::Hash + Eq, V: FromFrog> FromFrog for HashMap<K, V> {
+impl<'a, K: FromFrog<'a> + std::hash::Hash + Eq, V: FromFrog<'a>> FromFrog<'a> for HashMap<K, V> {
     fn frog_type() -> Type { Type::dict(K::frog_type(), V::frog_type()) }
-    fn from_frog(ctx: &FrogCtx, slots: &[i64]) -> Self {
-        let w = slots[0];
+    fn slots() -> usize { 1 }
+    fn from_frog(ctx: &FrogCtx, slots: &'a [i64]) -> Self {
         let kstride = K::slots().max(1);
-        let vstride = V::slots();
-        let len = ctx.dict_len(w);
-        (0..len)
-            .map(|i| {
-                let k_slots: Vec<i64> = (0..kstride).map(|s| ctx.dict_entry_slot(w, i, kstride, vstride, s)).collect();
-                let v_slots: Vec<i64> = (0..vstride).map(|s| ctx.dict_entry_slot(w, i, kstride, vstride, kstride + s)).collect();
-                (K::from_frog(ctx, &k_slots), V::from_frog(ctx, &v_slots))
+        let entries: &'a [i64] = unsafe { ctx.dict_slots(slots[0]) };
+        entries.chunks_exact(kstride + V::slots())
+            .map(|e| {
+                let (k, v) = e.split_at(kstride);
+                (K::from_frog(ctx, k), V::from_frog(ctx, v))
             })
             .collect()
     }
 }
 impl<K: ToFrog + std::hash::Hash + Eq, V: ToFrog> ToFrog for HashMap<K, V> {
     fn frog_type() -> Type { Type::dict(K::frog_type(), V::frog_type()) }
+    fn slots() -> usize { 1 }
     fn to_frog(self, ctx: &mut FrogCtx, out: &mut [i64]) {
         let k_leaves = K::leaves();
         let v_leaves = V::leaves();
@@ -343,7 +370,7 @@ impl<T: ToFrog> ToFrog for Option<T> {
         out[..packed.len()].copy_from_slice(&packed);
     }
 }
-impl<T: FromFrog> FromFrog for Option<T> {
+impl<'a, T: for<'b> FromFrog<'b>> FromFrog<'a> for Option<T> {
     fn frog_type() -> Type {
         Type::Union(vec![T::frog_type(), Type::None]).normalize()
     }
@@ -354,7 +381,7 @@ impl<T: FromFrog> FromFrog for Option<T> {
         let layout = crate::codegen::union_layout_of_leaves(&member_leaves);
         crate::codegen::union_columns(&layout, &Type::Union(members).normalize())
     }
-    fn from_frog(ctx: &FrogCtx, slots: &[i64]) -> Self {
+    fn from_frog(ctx: &FrogCtx, slots: &'a [i64]) -> Self {
         let (members, member_leaves) = two_member_union(
             "Option<T>", T::frog_type(), T::leaves(), Type::None, Vec::new(),
         );
@@ -424,7 +451,7 @@ impl<T: ToFrog, E: ToFrog> ToFrog for Result<T, E> {
         out[..packed.len()].copy_from_slice(&packed);
     }
 }
-impl<T: FromFrog, E: FromFrog> FromFrog for Result<T, E> {
+impl<'a, T: for<'b> FromFrog<'b>, E: for<'b> FromFrog<'b>> FromFrog<'a> for Result<T, E> {
     fn frog_type() -> Type {
         Type::Union(vec![T::frog_type(), E::frog_type()]).normalize()
     }
@@ -435,7 +462,7 @@ impl<T: FromFrog, E: FromFrog> FromFrog for Result<T, E> {
         let layout = crate::codegen::union_layout_of_leaves(&member_leaves);
         crate::codegen::union_columns(&layout, &Type::Union(members).normalize())
     }
-    fn from_frog(ctx: &FrogCtx, slots: &[i64]) -> Self {
+    fn from_frog(ctx: &FrogCtx, slots: &'a [i64]) -> Self {
         let (members, member_leaves) = two_member_union(
             "Result<T, E>", T::frog_type(), T::leaves(), E::frog_type(), E::leaves(),
         );

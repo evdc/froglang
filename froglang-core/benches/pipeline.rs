@@ -260,9 +260,8 @@ total
 /// with one `[index]` step, MUTABILITY.md stage 3) didn't exist before this
 /// round of changes — "no user-facing list mutation exists" per that doc's
 /// table — so there's no pre-mutability baseline to compare against; this
-/// establishes one for the write path itself (`frog_list_set`, called once
-/// per leaf field per write) ahead of any future inlining of it the way
-/// list *reads* were already inlined (see README, "Inline heap access").
+/// establishes one for the write path itself (inline, one bounds check
+/// per write: `codegen`'s `emit_list_elem_addr`).
 /// Any gap against `LISTS`'s per-element cost that isn't explained by
 /// skipping the comprehension's own allocation is that path's overhead.
 const LIST_MUT_INDEX: &str = "\

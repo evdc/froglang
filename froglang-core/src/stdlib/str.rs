@@ -56,7 +56,7 @@ pub(super) fn install(builder: FrogStateBuilder) -> FrogStateBuilder {
 /// behavior, aborts the whole embedding process) rather than a catchable
 /// frog error.
 #[frog_fn]
-fn slice(s: String, start: i64, end: i64) -> Result<String, ErrMsg> {
+fn slice(s: &str, start: i64, end: i64) -> Result<&str, ErrMsg> {
     if start < 0 || end < 0 {
         return Err(ErrMsg(format!("slice({}, {}): negative index", start, end)));
     }
@@ -64,53 +64,53 @@ fn slice(s: String, start: i64, end: i64) -> Result<String, ErrMsg> {
     if start > end || end > s.len() || !s.is_char_boundary(start) || !s.is_char_boundary(end) {
         return Err(ErrMsg(format!("slice({}, {}) is out of range or splits a character", start, end)));
     }
-    Ok(s[start..end].to_string())
+    Ok(&s[start..end])
 }
 
 #[frog_fn]
-fn split(s: String, sep: String) -> Vec<String> {
+fn split<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
     if sep.is_empty() {
         return vec![s];
     }
-    s.split(sep.as_str()).map(|p| p.to_string()).collect()
+    s.split(sep).collect()
 }
 
 #[frog_fn]
-fn trim(s: String) -> String {
-    s.trim().to_string()
+fn trim(s: &str) -> &str {
+    s.trim()
 }
 
 #[frog_fn]
-fn to_upper(s: String) -> String {
+fn to_upper(s: &str) -> String {
     s.to_uppercase()
 }
 
 #[frog_fn]
-fn to_lower(s: String) -> String {
+fn to_lower(s: &str) -> String {
     s.to_lowercase()
 }
 
 #[frog_fn]
-fn contains(s: String, pat: String) -> bool {
-    s.contains(pat.as_str())
+fn contains(s: &str, pat: &str) -> bool {
+    s.contains(pat)
 }
 
 #[frog_fn]
-fn starts_with(s: String, pat: String) -> bool {
-    s.starts_with(pat.as_str())
+fn starts_with(s: &str, pat: &str) -> bool {
+    s.starts_with(pat)
 }
 
 #[frog_fn]
-fn ends_with(s: String, pat: String) -> bool {
-    s.ends_with(pat.as_str())
+fn ends_with(s: &str, pat: &str) -> bool {
+    s.ends_with(pat)
 }
 
 /// The byte offset of `pat`'s first occurrence, or `Err` if absent — not
 /// `Int?` (`Int | None`): `Result<T, ()>` isn't supported yet (see
 /// `host.rs`'s `ToFrog for Result<T, E>` doc comment, precondition 4).
 #[frog_fn]
-fn index_of(s: String, pat: String) -> Result<i64, ErrMsg> {
-    match s.find(pat.as_str()) {
+fn index_of(s: &str, pat: &str) -> Result<i64, ErrMsg> {
+    match s.find(pat) {
         Some(i) => Ok(i as i64),
         None => Err(ErrMsg(format!("{:?} not found", pat))),
     }
@@ -118,27 +118,27 @@ fn index_of(s: String, pat: String) -> Result<i64, ErrMsg> {
 
 /// Codepoints, not grapheme clusters — see this module's doc comment.
 #[frog_fn]
-fn chars(s: String) -> Vec<String> {
-    s.chars().map(|c| c.to_string()).collect()
+fn chars(s: &str) -> Vec<&str> {
+    s.char_indices().map(|(i, c)| &s[i..i + c.len_utf8()]).collect()
 }
 
 #[frog_fn]
-fn join(items: Vec<String>, sep: String) -> String {
-    items.join(&sep)
+fn join(items: Vec<&str>, sep: &str) -> String {
+    items.join(sep)
 }
 
 #[frog_fn]
-fn to_int(s: String) -> Result<i64, ErrMsg> {
+fn to_int(s: &str) -> Result<i64, ErrMsg> {
     s.trim().parse::<i64>().map_err(|_| ErrMsg(format!("{:?} is not an Int", s)))
 }
 
 #[frog_fn]
-fn to_float(s: String) -> Result<f64, ErrMsg> {
+fn to_float(s: &str) -> Result<f64, ErrMsg> {
     s.trim().parse::<f64>().map_err(|_| ErrMsg(format!("{:?} is not a Float", s)))
 }
 
 #[frog_fn]
-fn to_bool(s: String) -> Result<bool, ErrMsg> {
+fn to_bool(s: &str) -> Result<bool, ErrMsg> {
     match s.trim() {
         "true" => Ok(true),
         "false" => Ok(false),

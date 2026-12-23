@@ -431,7 +431,7 @@ need no coordination — each owns its heap and JIT module (Lua model, no GIL).
 use froglang_core::{frog_fn, state::FrogState};
 
 #[frog_fn]
-fn shout(s: String) -> String {
+fn shout(s: &str) -> String {
     format!("{}!", s.to_uppercase())
 }
 
@@ -456,6 +456,9 @@ fn manhattan(p: Point) -> i64 { p.x.abs() + p.y.abs() }
 let mut state = FrogState::builder().data::<Point>().func(manhattan_host()).build()?;
 let (value, _) = state.eval("manhattan(Point(x=-3, y=4))")?;
 ```
+
+A host function borrows its arguments for the length of the call, so take `&str` (or `Vec<&str>`)
+to read a `Str` in place; `String` works too, and copies it.
 
 A boxed (self-referential or wider) nominal union isn't supported by the derive yet.
 

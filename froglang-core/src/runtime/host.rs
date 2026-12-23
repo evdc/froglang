@@ -10,8 +10,8 @@
 //!
 //! Ownership across the boundary (plans/NOGC.md §6 step 3): a host function
 //! **borrows** its arguments and **transfers** its result. Arguments are
-//! read in place and copied out into Rust values by `FromFrog`; the caller
-//! still owns them and frees them itself (`conventions::infer` treats every
+//! read in place by `FromFrog`, either borrowed (`&str`) or copied out into
+//! owned Rust values (`String`); the caller still owns them and frees them itself (`conventions::infer` treats every
 //! host function as a borrower). A result is built from fresh objects by
 //! `ToFrog` through this `FrogCtx` and written to `out`, and the caller
 //! takes ownership of whatever it finds there, exactly as for any other
@@ -166,19 +166,15 @@ impl FrogCtx {
         list as i64
     }
 
-    /// Read a `List`'s element count and one flattened element's slots
-    /// (`stride`-wide, matching `alloc_list`'s convention) — a thin wrapper
-    /// over the same layout `ffi::frog_list_get`/`frog_list_len` use,
-    /// exposed here so a shim doesn't need a second way to reach the heap.
-    pub fn list_len(&self, w: i64, stride: usize) -> usize {
-        let list_ptr = w as *const crate::runtime::heap::FrogList;
-        let raw_len = unsafe { (*list_ptr).len as usize };
-        raw_len / stride.max(1)
-    }
-
-    pub fn list_elem(&self, w: i64, idx: usize, stride: usize, slot: usize) -> i64 {
-        let list_ptr = w as *const crate::runtime::heap::FrogList;
-        unsafe { *(*list_ptr).data.add(idx * stride.max(1) + slot) }
+    /// Borrow a `List`'s elements as one flat run of slots, `stride` per
+    /// element (`alloc_list`'s convention).
+    ///
+    /// # Safety
+    /// `w` must be a live `FrogList` pointer, unmodified for `'a` (true of
+    /// an argument for the length of the host call, see `str_of`).
+    pub unsafe fn list_slots<'a>(&self, w: i64) -> &'a [i64] {
+        let list = w as *const crate::runtime::heap::FrogList;
+        std::slice::from_raw_parts((*list).data, (*list).len as usize)
     }
 
     /// Allocate a `Dict<K, V>` from `entries` — a flat, already-wire-
@@ -216,18 +212,27 @@ impl FrogCtx {
         dict as i64
     }
 
-    /// Read a `Dict`'s entry count and one entry's flattened slots
-    /// (`kstride + vstride`-wide, `alloc_dict`'s convention), in whatever
-    /// order the entries buffer holds them — insertion order (`FrogDict`'s
-    /// doc comment). Thin wrapper mirroring `list_len`/`list_elem`.
-    pub fn dict_len(&self, w: i64) -> usize {
-        let dict_ptr = w as *const crate::runtime::heap::FrogDict;
-        unsafe { (*dict_ptr).len as usize }
+    /// Borrow a `Dict`'s entries as one flat run of slots, `kstride +
+    /// vstride` per entry, in insertion order. `list_slots`' twin.
+    ///
+    /// # Safety
+    /// As `list_slots`, for a `FrogDict`.
+    pub unsafe fn dict_slots<'a>(&self, w: i64) -> &'a [i64] {
+        let dict = w as *const crate::runtime::heap::FrogDict;
+        // An empty dict may have no buffer at all (`Heap::alloc_dict`).
+        if (*dict).len == 0 { return &[]; }
+        let stride = ((*dict).kstride + (*dict).vstride) as usize;
+        std::slice::from_raw_parts((*dict).entries, (*dict).len as usize * stride)
     }
+}
 
-    pub fn dict_entry_slot(&self, w: i64, idx: usize, kstride: usize, vstride: usize, slot: usize) -> i64 {
-        let stride = (kstride + vstride).max(1);
-        let dict_ptr = w as *const crate::runtime::heap::FrogDict;
-        unsafe { *(*dict_ptr).entries.add(idx * stride + slot) }
-    }
+/// The argument slots of a host call, borrowed for no longer than `_frame`
+/// (a local of the shim). Without that tie `from_raw_parts` would let the
+/// lifetime be anything, and a `#[frog_fn]` taking `&'static str` would
+/// compile and dangle.
+///
+/// # Safety
+/// `args` must point at `len` initialized slots, live for the whole call.
+pub unsafe fn call_args<'a>(_frame: &'a (), args: *const i64, len: usize) -> &'a [i64] {
+    std::slice::from_raw_parts(args, len)
 }

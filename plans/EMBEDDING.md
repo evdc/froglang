@@ -127,6 +127,13 @@ Type::List(Box::new(T::frog_type()))`, and so on are built directly as Rust valu
 `TypeExpr`-parsing dependency, no string round-trip, and it composes for free through generic
 impls (`Vec<T>`'s impl doesn't need to know `T`'s spelling, only its `frog_type()`).
 
+**Borrowed arguments (2026-12-23).** `FromFrog<'a>` carries the lifetime of the host call. The
+caller owns every argument until the call returns, so `&str`, `Vec<&str>` and `HashMap<&str, V>`
+parameters read the frog `Str` in place, and a result may borrow from them (`split` returns
+`Vec<&str>`). `#[frog_fn]` ties `'a` to the shim's frame (`runtime::host::call_args`), so a
+`&'static str` parameter is a compile error. Derived types and `Option`/`Result` arguments still
+copy: their leaves are unpacked into a local buffer first.
+
 **`HostFn` descriptors are functions, not `const`s.** The original sketch used
 `pub const READ_FILE: HostFn`. `HostFn::params: Vec<Type>` isn't const-constructible (`Vec`
 allocates; `Type::List` requires a `Box`), so `#[frog_fn]` instead generates

@@ -193,3 +193,45 @@ fn a_func_redefining_a_host_name_is_a_clean_type_error() {
         other => panic!("expected a clean Type error, got {:?}", other),
     }
 }
+
+// ── Borrowed arguments ───────────────────────────────────────────────────────
+//
+// `&str` reads the caller's `Str` in place, including through a `List` or a
+// `Dict`, and a result may be built from what was borrowed.
+
+#[frog_fn]
+fn longest<'a>(xs: Vec<&'a str>, fallback: &'a str) -> &'a str {
+    xs.into_iter().max_by_key(|s| s.len()).unwrap_or(fallback)
+}
+
+#[frog_fn]
+fn halves(s: &str) -> Vec<&str> {
+    let (a, b) = s.split_at(s.len() / 2);
+    vec![a, b]
+}
+
+#[frog_fn]
+fn total_for(d: std::collections::HashMap<&str, i64>, prefix: &str) -> i64 {
+    d.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(_, v)| v).sum()
+}
+
+#[test]
+fn borrowed_str_arguments_round_trip_and_stay_owned_by_the_caller() {
+    let mut s = FrogState::builder().func(longest_host()).func(halves_host()).build().unwrap();
+    s.eval("let words = [\"a\", \"abc\", \"ab\"]\nlet w = longest(words, \"none\")").unwrap();
+    assert_eq!(string(&s.eval("w").unwrap().0), "abc");
+    // The argument was only lent: the list and its strings are intact.
+    assert_eq!(string(&s.eval("words[1] + words[0]").unwrap().0), "abca");
+    assert_eq!(string(&s.eval("longest(halves(\"\"), \"x\")").unwrap().0), "");
+    assert_eq!(string(&s.eval("longest([], \"none\")").unwrap().0), "none");
+    assert_eq!(string(&s.eval("halves(\"left\" + \"over\")[1]").unwrap().0), "over");
+}
+
+#[test]
+fn borrowed_dict_keys_round_trip_including_an_empty_dict() {
+    let mut s = FrogState::builder().func(total_for_host()).build().unwrap();
+    assert_eq!(int(&s.eval("total_for([\"ab\": 1, \"ac\": 2, \"b\": 4], \"a\")").unwrap().0), 3);
+    s.eval("mut d: Dict<Str, Int> = [\"a\": 1]\nd.remove(\"a\")").unwrap();
+    assert_eq!(int(&s.eval("total_for(d, \"a\")").unwrap().0), 0);
+    assert_eq!(int(&s.eval("let e: Dict<Str, Int> = [:]\ntotal_for(e, \"a\")").unwrap().0), 0);
+}

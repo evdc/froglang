@@ -300,7 +300,8 @@ pub extern "C" fn frog_list_len(list: i64) -> i64 {
 /// cannot be safely unwound through — it would corrupt the stack rather than
 /// produce a clean error. `process::exit` never unwinds, so it's the only
 /// safe way out of this call frame.
-fn frog_index_out_of_bounds(idx: i64, len: i64) -> ! {
+#[no_mangle]
+pub extern "C" fn frog_index_out_of_bounds(idx: i64, len: i64) -> ! {
     frog_abort(format_args!("index {} out of bounds for list of length {}", idx, len));
 }
 
@@ -370,18 +371,6 @@ pub extern "C" fn frog_list_get(list: i64, idx: i64, field_offset: i64) -> i64 {
         let real_idx = resolve_index(idx, elem_len);
         let slot = real_idx as i64 * stride + field_offset;
         *(*list_ptr).data.add(slot as usize)
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn frog_list_set(list: i64, idx: i64, field_offset: i64, val: i64) {
-    unsafe {
-        let list_ptr = list as *mut FrogList;
-        let stride = ((*list_ptr).stride as i64).max(1);
-        let elem_len = (*list_ptr).len as i64 / stride;
-        let real_idx = resolve_index(idx, elem_len);
-        let slot = real_idx as i64 * stride + field_offset;
-        *(*list_ptr).data.add(slot as usize) = val;
     }
 }
 

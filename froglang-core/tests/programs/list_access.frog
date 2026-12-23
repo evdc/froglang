@@ -1,0 +1,37 @@
+// Every way a list is read, written or measured, over element types of one,
+// several and zero slots, with lists whose element type is only known late.
+data P(x: Int, y: Str)
+data E()
+data Box(items: List<P>)
+func size<T>(xs: List<T>): Int = xs.len()
+func first<T>(xs: List<T>): T = xs[0]
+mut a: List<P> = []
+print(a.len())
+a.push(P(x=1, y="one"))
+a.push(P(x=2, y="two"))
+print(size(a))
+print(first(a).y)
+print(a[-1].y)
+a[-2].y = "uno"
+a[1].x = a[1].x + 40
+print(a)
+mut b = []
+b.push(P(x=3, y="three"))
+print(b.len())
+print(b[0].x)
+print([E(), E()].len())
+mut bx = Box(items=[])
+bx.items.push(P(x=9, y="nine"))
+print(bx.items[0].y)
+mut g = [[1, 2], [3, 4]]
+g[-1][-2] = 30
+print(g)
+print(g == [[1, 2], [30, 4]])
+print([1, 2] in g)
+mut u: List<Int | Str> = [1, "s"]
+u.push(3)
+print(u.len())
+print(u)
+let e: List<P> = if a.len() > 100 then a else []
+print(e.len())
+print(if e then "t" else "f")

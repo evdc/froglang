@@ -272,7 +272,7 @@ fn result_over_a_union_error_is_rejected_not_mis_marshalled() {
 /// never registered via `.data::<T>()`, so only the signature audit can
 /// catch it.
 struct SigOnly;
-impl froglang_core::host::FromFrog for SigOnly {
+impl froglang_core::host::FromFrog<'_> for SigOnly {
     fn frog_type() -> froglang_core::frontend::typeck::Type {
         froglang_core::frontend::typeck::Type::strukt("SigOnly")
     }

@@ -92,3 +92,22 @@ print(x)
 fn list_index_out_of_bounds_aborts_cleanly() {
     assert_aborts_with("let xs = [1]\nprint(xs[5])", "out of bounds");
 }
+
+#[test]
+fn list_index_faults_report_the_index_as_written() {
+    assert_aborts_with("let xs = [1, 2, 3]\nprint(xs[-4])", "index -4 out of bounds for list of length 3");
+    assert_aborts_with("mut xs = [1, 2, 3]\nxs[3] = 1", "index 3 out of bounds for list of length 3");
+    // The length is in elements, not slots.
+    assert_aborts_with(
+        "data P(x: Int, y: Str)\nmut ps = [P(x=1, y=\"a\")]\nps[1].y = \"b\"",
+        "index 1 out of bounds for list of length 1",
+    );
+}
+
+#[test]
+fn list_access_program_prints_what_it_should() {
+    let src = include_str!("programs/list_access.frog");
+    let out = run_raw(src);
+    assert_eq!(out.status, Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "0\n2\none\ntwo\n[P(x=1, y=\"uno\"), P(x=42, y=\"two\")]\n1\n3\n2\nnine\n[[1, 2], [30, 4]]\ntrue\ntrue\n3\n[1, \"s\", 3]\n0\nf\n");
+}

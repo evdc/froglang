@@ -44,6 +44,7 @@ pub(super) fn install(builder: FrogStateBuilder) -> FrogStateBuilder {
         .func(to_int_host())
         .func(to_float_host())
         .func(to_bool_host())
+        .func(to_byte_host())
         .func(int_to_str_host())
         .func(float_to_str_host())
         .func(bool_to_str_host())
@@ -144,6 +145,13 @@ fn to_bool(s: &str) -> Result<bool, ErrMsg> {
         "false" => Ok(false),
         _ => Err(ErrMsg(format!("{:?} is not a Bool", s))),
     }
+}
+
+/// The one conversion to `Byte` that can fail, so the one that needs a name:
+/// a literal is checked by the compiler, and a `Byte` widens to `Int` by itself.
+#[frog_fn]
+fn to_byte(n: i64) -> Result<u8, ErrMsg> {
+    u8::try_from(n).map_err(|_| ErrMsg(format!("{} doesn't fit in a Byte", n)))
 }
 
 #[frog_fn]

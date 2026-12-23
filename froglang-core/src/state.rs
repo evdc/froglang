@@ -20,6 +20,7 @@ pub enum FrogValue {
     Int(i64),
     Float(f64),
     Bool(bool),
+    Byte(u8),
     Str(String),
     List(Vec<FrogValue>),
     /// In insertion order (`runtime::heap::FrogDict`'s doc comment). Like
@@ -58,6 +59,7 @@ impl FrogValue {
             Type::Int  => FrogValue::Int(bits),
             Type::Float => FrogValue::Float(f64::from_bits(bits as u64)),
             Type::Bool  => FrogValue::Bool(bits != 0),
+            Type::Byte  => FrogValue::Byte(bits as u8),
             Type::Str   => {
                 let s = unsafe {
                     runtime::heap::frog_str_as_str(bits as *const runtime::heap::FrogStr)
@@ -95,6 +97,7 @@ impl FrogValue {
             // may well paste back in. See `crate::notation`.
             FrogValue::Float(f)  => crate::notation::float_repr(*f),
             FrogValue::Bool(b)   => format!("{}", b),
+            FrogValue::Byte(b)   => format!("{}", b),
             FrogValue::Str(s)    => crate::notation::escape_str(s),
             FrogValue::List(v)   => format!(
                 "[{}]",

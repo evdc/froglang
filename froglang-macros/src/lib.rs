@@ -346,7 +346,7 @@ fn _derive_frog_data(input: DeriveInput) -> syn::Result<TokenStream> {
             fn slots() -> usize {
                 0usize #( + <#field_types as ::froglang_core::host::FromFrog>::slots() )*
             }
-            fn from_frog(ctx: &::froglang_core::runtime::host::FrogCtx, slots: &'__frog [i64]) -> Self {
+            fn from_frog(ctx: &::froglang_core::runtime::host::FrogCtx, slots: &[i64]) -> Self {
                 #[allow(unused_mut, unused_variables)]
                 let mut __cursor = 0usize;
                 #(
@@ -610,7 +610,7 @@ fn _derive_frog_union(input: DeriveInput) -> syn::Result<TokenStream> {
                 let layout = ::froglang_core::codegen::union_layout_of_leaves(&member_leaves);
                 ::froglang_core::codegen::union_columns(&layout, &__union_ty)
             }
-            fn from_frog(ctx: &::froglang_core::runtime::host::FrogCtx, slots: &'__frog [i64]) -> Self {
+            fn from_frog(ctx: &::froglang_core::runtime::host::FrogCtx, slots: &[i64]) -> Self {
                 let __union_ty = <Self as ::froglang_core::host::FromFrog>::frog_type();
                 let ::froglang_core::frontend::typeck::Type::Union(members) = &__union_ty else {
                     unreachable!("FrogUnion always has >= 2 distinctly-named variants");

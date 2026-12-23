@@ -9,10 +9,12 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 
 use crate::frontend::liveness;
+use crate::frontend::views;
 use crate::frontend::tokens::{Span, Spanned, Token};
 use crate::frontend::typed_ast::{Arg, IterVia, Place, PlaceSeg, TypedExpr, TypedExprKind, TypedExprRef};
 use crate::frontend::typeck::{UnionDef, UnionDefs, StructDefs, Type, numeric_join, is_positional_fields};
 use crate::runtime::{ffi, heap, dict};
+use crate::layout::ElemLayout;
 use crate::runtime::heap::{FrogList, FrogVariant};
 
 /// One entry per top-level `func`/lambda declared by `compile_entry`'s Pass
@@ -158,6 +160,9 @@ struct Ctx<'a> {
     /// arm: a `Move`-classified read is the name's last use, so an owned
     /// binding hands its value over instead of being copied by its consumer.
     liveness:      liveness::Liveness,
+    /// Operands a later sibling would disturb while they are held
+    /// (`views::pinned`). See `pin_vals`.
+    pinned:        std::collections::HashSet<crate::frontend::typed_ast::NodeId>,
     /// See `Codegen::host_fns`.
     host_fns:      &'a std::collections::HashSet<String>,
     /// Set just before compiling an expression whose value nobody uses (a
@@ -679,8 +684,9 @@ fn is_multi_leaf_type(ty: &Type, structs: &StructDefs) -> bool {
 }
 
 /// Compute the pointer mask for a flattened leaf list (`struct_fields`'s
-/// output) about to be embedded in a heap aggregate (a boxed
-/// `FrogVariant`'s payload, or a `List`'s element stride).
+/// output) about to be embedded in a heap aggregate of 8-byte slots: a boxed
+/// `FrogVariant`'s payload or a `Dict`'s entry. (A `List`'s element has an
+/// `ElemLayout` instead.)
 ///
 /// Bit `i` set means "drop and clone read slot `i` and apply the uniform
 /// `heap::is_heap_ptr`/`heap::heap_ptr` rule". Every word in the system uses one
@@ -845,7 +851,10 @@ fn read_var_raw(name: &str, ty: &Type, bcx: &mut FunctionBuilder, vars: &Vars, s
 #[inline]
 fn compile_expr_multi_transient(expr: &Spanned<TypedExpr>, bcx: &mut FunctionBuilder, vars: &mut Vars, ctx: &mut Ctx) -> Vec<Value> {
     match &expr.item.kind {
-        TypedExprKind::Var(name) => read_var_raw(name, &expr.item.ty, bcx, vars, ctx.structs),
+        TypedExprKind::Var(name) => {
+            let vals = read_var_raw(name, &expr.item.ty, bcx, vars, ctx.structs);
+            pin_vals(expr, vals, bcx, ctx)
+        }
         _ => compile_expr_multi(expr, bcx, vars, ctx),
     }
 }
@@ -873,41 +882,48 @@ fn compile_expr_transient(expr: &Spanned<TypedExpr>, bcx: &mut FunctionBuilder, 
 /// the object's declared layout, so nothing can trap.
 fn heap_mem() -> MachMemFlags { MachMemFlags::trusted() }
 
-/// Address of raw slot `slot` in `list`'s flat data buffer. Reloads `data`
-/// on each use rather than hoisting it, since a push can reallocate the
-/// buffer out from under a cached copy.
-fn list_slot_addr(bcx: &mut FunctionBuilder, list: Value, slot: Value) -> Value {
+/// `elem_ty`'s leaves, and where each is in an element of a `List<elem_ty>`.
+/// Codegen always knows the element type, so it computes the layout and never
+/// loads the header's copy of the size, which is there for the type-blind
+/// runtime (drop, clone, slice).
+fn elem_layout(elem_ty: &Type, ctx: &Ctx) -> (Vec<(String, Type)>, ElemLayout) {
+    let leafs = struct_fields(elem_ty, ctx.structs);
+    let layout = ElemLayout::of(leafs.iter().map(|(_, t)| t));
+    (leafs, layout)
+}
+
+/// Allocate an empty list with room for `cap` elements of `layout`.
+fn emit_alloc_list(bcx: &mut FunctionBuilder, ctx: &mut Ctx, cap: Value, layout: &ElemLayout) -> Value {
+    let size = bcx.ins().iconst(types::I64, layout.size as i64);
+    let ptrs = bcx.ins().iconst(types::I64, layout.ptrs as i64);
+    let callee = ctx.module.declare_func_in_func(ctx.func_ids["frog_alloc_list"], bcx.func);
+    let call = bcx.ins().call(callee, &[cap, size, ptrs]);
+    bcx.inst_results(call)[0]
+}
+
+/// Address of element `index` of `list`, which the caller knows is in range.
+/// Reloads `data` on each use rather than hoisting it, since a push can
+/// reallocate the buffer out from under a cached copy.
+fn list_elem_addr(bcx: &mut FunctionBuilder, list: Value, index: Value, layout: &ElemLayout) -> Value {
     let data = bcx.ins().load(types::I64, heap_mem(), list, offset_of!(FrogList, data) as i32);
-    let byte_off = bcx.ins().imul_imm_s(slot, 8);
+    let byte_off = if layout.size == 1 { index } else { bcx.ins().imul_imm_s(index, layout.size as i64) };
     bcx.ins().iadd(data, byte_off)
 }
 
-/// The slot count of one element of a `List<elem_ty>`: what every allocation
-/// site writes into `FrogList::stride`. Codegen always knows the element type,
-/// so it uses this constant and never loads the header's copy, which is there
-/// for the type-blind runtime (drop, clone, slice).
-fn list_stride(elem_ty: &Type, ctx: &Ctx) -> i64 {
-    struct_fields(elem_ty, ctx.structs).len().max(1) as i64
-}
-
-/// `list`'s element count. `FrogList::len` counts slots, so a multi-slot
-/// element divides by its (constant) stride.
-fn emit_list_len(bcx: &mut FunctionBuilder, list: Value, stride: i64) -> Value {
+/// `list`'s element count.
+fn emit_list_len(bcx: &mut FunctionBuilder, list: Value) -> Value {
     let raw = bcx.ins().load(types::I32, heap_mem(), list, offset_of!(FrogList, len) as i32);
-    let slots = bcx.ins().uextend(types::I64, raw);
-    if stride == 1 { return slots; }
-    let stride = bcx.ins().iconst(types::I64, stride);
-    bcx.ins().udiv(slots, stride)
+    bcx.ins().uextend(types::I64, raw)
 }
 
 /// Address of element `index` of `list`, for a user-written index: a negative
 /// one counts from the end, and one still out of range aborts through
-/// `frog_index_out_of_bounds`. The element's leaves are at consecutive 8-byte
-/// offsets from the result, which is valid until the list next grows.
+/// `frog_index_out_of_bounds`. The element's leaves are at `layout`'s offsets
+/// from the result, which is valid until the list next grows.
 ///
 /// Leaves the builder in a fresh block, past the bounds check.
-fn emit_list_elem_addr(bcx: &mut FunctionBuilder, ctx: &mut Ctx, list: Value, index: Value, stride: i64) -> Value {
-    let len = emit_list_len(bcx, list, stride);
+fn emit_list_elem_addr(bcx: &mut FunctionBuilder, ctx: &mut Ctx, list: Value, index: Value, layout: &ElemLayout) -> Value {
+    let len = emit_list_len(bcx, list);
     let real = match const_i64(bcx, index) {
         Some(c) if c >= 0 => index,
         _ => {
@@ -934,18 +950,21 @@ fn emit_list_elem_addr(bcx: &mut FunctionBuilder, ctx: &mut Ctx, list: Value, in
 
     bcx.switch_to_block(ok_bb);
     bcx.seal_block(ok_bb);
-    let slot = if stride == 1 { real } else { bcx.ins().imul_imm_s(real, stride) };
-    list_slot_addr(bcx, list, slot)
+    list_elem_addr(bcx, list, real, layout)
 }
 
-/// Load the element leaves `leafs` starting `offset` slots past `addr`.
-fn load_leaves(bcx: &mut FunctionBuilder, addr: Value, offset: usize, leafs: &[(String, Type)]) -> Vec<Value> {
+/// Load `leafs`, which are leaves `first..` of the element of `layout` at `addr`.
+fn load_leaves(bcx: &mut FunctionBuilder, addr: Value, layout: &ElemLayout, first: usize, leafs: &[(String, Type)]) -> Vec<Value> {
     leafs.iter().enumerate()
-        .map(|(i, (_, lty))| {
-            let raw = bcx.ins().load(types::I64, heap_mem(), addr, ((offset + i) * 8) as i32);
-            from_i64_repr(bcx, lty, raw)
-        })
+        .map(|(i, (_, lty))| bcx.ins().load(cl_type(lty), heap_mem(), addr, layout.offset(first + i)))
         .collect()
+}
+
+/// Store `vals` as leaves `first..` of the element of `layout` at `addr`.
+fn store_leaves(bcx: &mut FunctionBuilder, addr: Value, layout: &ElemLayout, first: usize, vals: &[Value]) {
+    for (i, v) in vals.iter().enumerate() {
+        bcx.ins().store(heap_mem(), *v, addr, layout.offset(first + i));
+    }
 }
 
 /// Push a new scope of owned slots (see `Ctx::frames`).
@@ -1046,8 +1065,8 @@ fn compile_loop_body(bcx: &mut FunctionBuilder, vars: &mut Vars, ctx: &mut Ctx, 
     let body_vals = compile_expr_multi(body, bcx, vars, ctx);
     if let Some(list_ptr) = result_list {
         let body_vals = own_vals(bcx, ctx, &body.item.ty, body_vals);
-        let body_leafs = struct_fields(&body.item.ty, ctx.structs);
-        push_element(bcx, ctx, list_ptr, &body_vals, &body_leafs);
+        let (_, layout) = elem_layout(&body.item.ty, ctx);
+        push_element(bcx, ctx, list_ptr, &body_vals, &layout);
         take_vals(bcx, ctx, &body_vals);
     }
 }
@@ -1161,6 +1180,14 @@ fn own_vals(bcx: &mut FunctionBuilder, ctx: &mut Ctx, ty: &Type, vals: Vec<Value
     out
 }
 
+/// `expr`'s value, just computed. If something evaluated while its consumer
+/// still holds it would write to or free what it reads (`Ctx::pinned`), a view
+/// is copied now; the statement owns the copy, and the consumer sees the value
+/// `expr` had when it was evaluated.
+fn pin_vals(expr: &Spanned<TypedExpr>, vals: Vec<Value>, bcx: &mut FunctionBuilder, ctx: &mut Ctx) -> Vec<Value> {
+    if ctx.pinned.contains(&expr.item.id) { own_vals(bcx, ctx, &expr.item.ty, vals) } else { vals }
+}
+
 /// `own_vals` then `take_vals`: for a consumer that stores the value right away.
 fn keep_vals(bcx: &mut FunctionBuilder, ctx: &mut Ctx, ty: &Type, vals: Vec<Value>) -> Vec<Value> {
     let vals = own_vals(bcx, ctx, ty, vals);
@@ -1190,7 +1217,7 @@ fn own_shared_list(bcx: &mut FunctionBuilder, ctx: &mut Ctx, list: Value) -> Val
 /// the iterable is.
 enum LoopOutput {
     Discard,
-    Collect { stride: i64, ptr_mask: i64 },
+    Collect(ElemLayout),
 }
 
 /// Byte offset of payload slot `slot` within a `FrogVariant`.
@@ -1198,83 +1225,32 @@ fn variant_slot_offset(slot: usize) -> i32 {
     (size_of::<FrogVariant>() + slot * 8) as i32
 }
 
-/// Append one raw slot to `list`. The common case — spare capacity, so the
-/// push is a store plus a length bump — is inline; growing the buffer still
-/// goes through `frog_list_push`, which has to reallocate and account for
-/// the new bytes.
-/// Push one *element*'s worth of slots — `leafs.len()` values from `vals`,
-/// each converted to wire format — matching the `stride` an allocation
-/// site computed as `leafs.len().max(1)` (`compile_list_lit`,
-/// `Comprehension`, `push`). A field-less struct element (`data E()`) has
-/// `leafs.len() == 0`, so a plain `zip` pushes nothing per element and
-/// `len` never advances even though `stride` is 1 — every list of such
-/// elements then reports length 0 to `len` regardless of how
-/// many were pushed. Pushing one dummy `0` slot per element instead keeps
-/// `len` advancing in step with `stride`, matching what the allocation
-/// site already promised.
-fn push_element(bcx: &mut FunctionBuilder, ctx: &mut Ctx, list: Value, vals: &[Value], leafs: &[(String, Type)]) {
-    if leafs.is_empty() {
-        let zero = bcx.ins().iconst(types::I64, 0);
-        emit_list_push(bcx, ctx, list, &[zero]);
-        return;
-    }
-    let wires: Vec<Value> = vals.iter().zip(leafs.iter())
-        .map(|(v, (_, lty))| to_i64_repr(bcx, lty, *v))
-        .collect();
-    emit_list_push(bcx, ctx, list, &wires);
-}
-
-/// Append `vals` — one whole element's worth of slots — to `list`.
-///
-/// The capacity test, the `data` reload and the length store are done once
-/// for the element rather than once per slot: for a struct element every
-/// slot is contiguous and the whole group either fits or doesn't, so the
-/// per-slot versions were re-deriving the same address base and re-storing
-/// the same length `stride` times over. `benches/orders.frog` pushes a
-/// 4-leaf `Item`, so that was four bounds checks and four length stores per
-/// element where one of each will do.
-fn emit_list_push(bcx: &mut FunctionBuilder, ctx: &mut Ctx, list: Value, vals: &[Value]) {
-    let n = vals.len() as i64;
+/// Append one element, whose leaves are `vals`, to `list`. Spare capacity is the
+/// common case, so the element is stored inline and only making room is a call.
+/// An element with no leaves (`data E()`) stores nothing and still counts.
+fn push_element(bcx: &mut FunctionBuilder, ctx: &mut Ctx, list: Value, vals: &[Value], layout: &ElemLayout) {
     let len = bcx.ins().load(types::I32, heap_mem(), list, offset_of!(FrogList, len) as i32);
     let cap = bcx.ins().load(types::I32, heap_mem(), list, offset_of!(FrogList, cap) as i32);
-    // Widened to I64 before the arithmetic: `len + n` in I32 would wrap for
-    // a list near `u32::MAX` slots and wrongly report room. (`frog_list_push`
-    // aborts before a list can actually get there, so this is belt-and-braces
-    // — but the check is what that abort relies on being reachable.)
-    let len64 = bcx.ins().uextend(types::I64, len);
-    let cap64 = bcx.ins().uextend(types::I64, cap);
-    let need = bcx.ins().iadd_imm_s(len64, n);
-    let has_room = bcx.ins().icmp(IntCC::UnsignedLessThanOrEqual, need, cap64);
+    let has_room = bcx.ins().icmp(IntCC::UnsignedLessThan, len, cap);
 
-    let fast_bb = bcx.create_block();
-    let slow_bb = bcx.create_block();
-    let done_bb = bcx.create_block();
-    bcx.ins().brif(has_room, fast_bb, &[], slow_bb, &[]);
+    let grow_bb  = bcx.create_block();
+    let store_bb = bcx.create_block();
+    bcx.set_cold_block(grow_bb);
+    bcx.ins().brif(has_room, store_bb, &[], grow_bb, &[]);
 
-    bcx.switch_to_block(fast_bb);
-    bcx.seal_block(fast_bb);
-    let base = list_slot_addr(bcx, list, len64);
-    for (k, v) in vals.iter().enumerate() {
-        bcx.ins().store(heap_mem(), *v, base, (k * 8) as i32);
-    }
-    let next_len = bcx.ins().ireduce(types::I32, need);
+    bcx.switch_to_block(grow_bb);
+    bcx.seal_block(grow_bb);
+    let grow = ctx.module.declare_func_in_func(ctx.func_ids["frog_list_grow"], bcx.func);
+    bcx.ins().call(grow, &[list]);
+    bcx.ins().jump(store_bb, &[]);
+
+    bcx.switch_to_block(store_bb);
+    bcx.seal_block(store_bb);
+    let index = bcx.ins().uextend(types::I64, len);
+    let addr = list_elem_addr(bcx, list, index, layout);
+    store_leaves(bcx, addr, layout, 0, vals);
+    let next_len = bcx.ins().iadd_imm_s(len, 1);
     bcx.ins().store(heap_mem(), next_len, list, offset_of!(FrogList, len) as i32);
-    bcx.ins().jump(done_bb, &[]);
-
-    // Not enough room for the whole element. `frog_list_push` grows the
-    // buffer a slot at a time, so hand it every slot — the ones that did
-    // fit take its own fast path.
-    bcx.switch_to_block(slow_bb);
-    bcx.seal_block(slow_bb);
-    let push_id = ctx.func_ids["frog_list_push"];
-    let push_ref = ctx.module.declare_func_in_func(push_id, bcx.func);
-    for v in vals {
-        bcx.ins().call(push_ref, &[list, *v]);
-    }
-    bcx.ins().jump(done_bb, &[]);
-
-    bcx.switch_to_block(done_bb);
-    bcx.seal_block(done_bb);
 }
 
 /// Emit the runtime test `val is <the variant at index `tag`>` for an enum
@@ -1513,7 +1489,7 @@ fn declare_and_def_var(
 fn cl_type(ty: &Type) -> types::Type {
     match ty {
         Type::Int   => types::I64,
-        Type::Bool  => types::I8,
+        Type::Bool | Type::Byte => types::I8,
         Type::Float => types::F64,
         _           => types::I64,
     }
@@ -1560,28 +1536,30 @@ fn coerce_value(val: Value, from_ty: &Type, to_ty: &Type, bcx: &mut FunctionBuil
     assert!(widens_to(from_ty, to_ty), "no widening from {:?} to {:?}", from_ty, to_ty);
     match (from_ty, to_ty) {
         (Type::Int, Type::Float) => bcx.ins().fcvt_from_sint(types::F64, val),
+        (Type::Byte, Type::Int) => bcx.ins().uextend(types::I64, val),
+        (Type::Byte, Type::Float) => bcx.ins().fcvt_from_uint(types::F64, val),
         _ => unreachable!(),
     }
 }
 
 /// Convert a value of `ty` to the raw i64 wire representation used to pass
-/// results across the JIT boundary: Float is bitcast, Bool is zero-extended,
+/// results across the JIT boundary: Float is bitcast, Bool and Byte are zero-extended,
 /// and Int/Str/List(_) are already i64-shaped (the latter two are pointers).
 fn to_i64_repr(bcx: &mut FunctionBuilder, ty: &Type, val: Value) -> Value {
     match ty {
         Type::Float => bcx.ins().bitcast(types::I64, MachMemFlags::new(), val),
-        Type::Bool  => bcx.ins().uextend(types::I64, val),
+        Type::Bool | Type::Byte => bcx.ins().uextend(types::I64, val),
         _           => val,
     }
 }
 
 /// Inverse of `to_i64_repr`: convert a raw i64 wire value (e.g. read back out
-/// of a `FrogList`'s flat i64 buffer) into `ty`'s native
+/// of a `Dict` entry or a boxed variant) into `ty`'s native
 /// Cranelift representation.
 fn from_i64_repr(bcx: &mut FunctionBuilder, ty: &Type, val: Value) -> Value {
     match ty {
         Type::Float => bcx.ins().bitcast(types::F64, MachMemFlags::new(), val),
-        Type::Bool  => bcx.ins().ireduce(types::I8, val),
+        Type::Bool | Type::Byte => bcx.ins().ireduce(types::I8, val),
         _           => val,
     }
 }
@@ -1717,15 +1695,13 @@ fn print_fragment(text: &str, bcx: &mut FunctionBuilder, ctx: &mut Ctx) {
 /// elements print at all (plans/DATA.md stage 0).
 ///
 /// The loop mirrors `compile_for_loop`'s element read: `emit_list_len` gives
-/// the element count, and leaf `k` of element `i` lives at slot
-/// `i * stride + k`, needing no bounds check because the header already
-/// bounded `i`.
+/// the element count, and element `i` needs no bounds check because the
+/// header already bounded it.
 fn print_list(elem_ty: &Type, list_val: Value, bcx: &mut FunctionBuilder, ctx: &mut Ctx) {
     print_fragment("[", bcx, ctx);
 
-    let elem_leafs = struct_fields(elem_ty, ctx.structs);
-    let stride = list_stride(elem_ty, ctx);
-    let len_val = emit_list_len(bcx, list_val, stride);
+    let (elem_leafs, layout) = elem_layout(elem_ty, ctx);
+    let len_val = emit_list_len(bcx, list_val);
 
     let header_bb = bcx.create_block();
     let body_bb   = bcx.create_block();
@@ -1756,9 +1732,8 @@ fn print_list(elem_ty: &Type, list_val: Value, bcx: &mut FunctionBuilder, ctx: &
     bcx.switch_to_block(elem_bb);
     bcx.seal_block(elem_bb);
 
-    let base_slot = bcx.ins().imul_imm_s(i, stride);
-    let base_addr = list_slot_addr(bcx, list_val, base_slot);
-    let elem_vals = load_leaves(bcx, base_addr, 0, &elem_leafs);
+    let addr = list_elem_addr(bcx, list_val, i, &layout);
+    let elem_vals = load_leaves(bcx, addr, &layout, 0, &elem_leafs);
     let mut cursor = 0;
     print_value(elem_ty, &elem_vals, &mut cursor, bcx, ctx);
 
@@ -1943,15 +1918,17 @@ fn print_value(ty: &Type, values: &[Value], cursor: &mut usize, bcx: &mut Functi
             print_fragment("none", bcx, ctx);
             *cursor += 1;
         }
-        Type::Int | Type::Float | Type::Bool => {
+        Type::Int | Type::Float | Type::Bool | Type::Byte => {
             let id = match ty {
-                Type::Int => "frog_int_print",
+                Type::Int | Type::Byte => "frog_int_print",
                 Type::Float => "frog_float_print",
                 Type::Bool => "frog_bool_print",
                 _ => unreachable!(),
             };
             let callee = ctx.module.declare_func_in_func(ctx.func_ids[id], bcx.func);
-            bcx.ins().call(callee, &[values[*cursor]]);
+            // A `Byte` prints as the `Int` it widens to.
+            let v = if *ty == Type::Byte { coerce_value(values[*cursor], ty, &Type::Int, bcx) } else { values[*cursor] };
+            bcx.ins().call(callee, &[v]);
             *cursor += 1;
         }
         // An element type left unresolved by inference — which only happens
@@ -2070,7 +2047,7 @@ fn unpack_union_slots(members: &[Type], member_ty: &Type, slots: &[Value], inlin
         }
     } else if *member_ty == Type::None {
         vec![bcx.ins().iconst(types::I64, 0)]
-    } else if matches!(member_ty, Type::Int | Type::Float | Type::Bool) {
+    } else if matches!(member_ty, Type::Int | Type::Float | Type::Bool | Type::Byte) {
         vec![from_i64_repr(bcx, member_ty, slots[0])]
     } else {
         let leaf_types: Vec<Type> = struct_fields(member_ty, ctx.structs).into_iter().map(|(_, t)| t).collect();
@@ -2130,7 +2107,7 @@ fn emit_union_tag_test(
 
 /// Structural `==` for two lists of static element type `elem_ty`, emitted
 /// here for the same reason `print_list` is: the runtime sees a pointer and
-/// a stride, and could only compare identity or raw slots, which is wrong
+/// a size, and could only compare identity or raw bytes, which is wrong
 /// for a `Str` element (two equal strings, two pointers) and wrong again for
 /// a nested list.
 ///
@@ -2139,10 +2116,9 @@ fn emit_union_tag_test(
 /// straight to the merge with `false`, so a long common prefix costs only
 /// what it compares. Returns an `I8` boolean.
 fn eq_list(elem_ty: &Type, lv: Value, rv: Value, bcx: &mut FunctionBuilder, ctx: &mut Ctx) -> Value {
-    let elem_leafs = struct_fields(elem_ty, ctx.structs);
-    let stride = list_stride(elem_ty, ctx);
-    let l_len = emit_list_len(bcx, lv, stride);
-    let r_len = emit_list_len(bcx, rv, stride);
+    let (elem_leafs, layout) = elem_layout(elem_ty, ctx);
+    let l_len = emit_list_len(bcx, lv);
+    let r_len = emit_list_len(bcx, rv);
 
     let merge_bb = bcx.create_block();
     bcx.append_block_param(merge_bb, types::I8);
@@ -2170,11 +2146,10 @@ fn eq_list(elem_ty: &Type, lv: Value, rv: Value, bcx: &mut FunctionBuilder, ctx:
 
     bcx.switch_to_block(body_bb);
     bcx.seal_block(body_bb);
-    let base = bcx.ins().imul_imm_s(i, stride);
-    let l_addr = list_slot_addr(bcx, lv, base);
-    let l_vals = load_leaves(bcx, l_addr, 0, &elem_leafs);
-    let r_addr = list_slot_addr(bcx, rv, base);
-    let r_vals = load_leaves(bcx, r_addr, 0, &elem_leafs);
+    let l_addr = list_elem_addr(bcx, lv, i, &layout);
+    let l_vals = load_leaves(bcx, l_addr, &layout, 0, &elem_leafs);
+    let r_addr = list_elem_addr(bcx, rv, i, &layout);
+    let r_vals = load_leaves(bcx, r_addr, &layout, 0, &elem_leafs);
     let mut cursor = 0;
     let eq = eq_value(elem_ty, &l_vals, &r_vals, &mut cursor, bcx, ctx);
 
@@ -2288,9 +2263,8 @@ fn eq_dict(key_ty: &Type, val_ty: &Type, lv: Value, rv: Value, bcx: &mut Functio
 /// value against each element in turn instead of two lists pairwise.
 /// Returns an `I8` boolean.
 fn list_contains(elem_ty: &Type, needle: &[Value], haystack: Value, bcx: &mut FunctionBuilder, ctx: &mut Ctx) -> Value {
-    let elem_leafs = struct_fields(elem_ty, ctx.structs);
-    let stride = list_stride(elem_ty, ctx);
-    let len = emit_list_len(bcx, haystack, stride);
+    let (elem_leafs, layout) = elem_layout(elem_ty, ctx);
+    let len = emit_list_len(bcx, haystack);
 
     let merge_bb = bcx.create_block();
     bcx.append_block_param(merge_bb, types::I8);
@@ -2311,9 +2285,8 @@ fn list_contains(elem_ty: &Type, needle: &[Value], haystack: Value, bcx: &mut Fu
 
     bcx.switch_to_block(body_bb);
     bcx.seal_block(body_bb);
-    let base = bcx.ins().imul_imm_s(i, stride);
-    let addr = list_slot_addr(bcx, haystack, base);
-    let vals = load_leaves(bcx, addr, 0, &elem_leafs);
+    let addr = list_elem_addr(bcx, haystack, i, &layout);
+    let vals = load_leaves(bcx, addr, &layout, 0, &elem_leafs);
     let mut cursor = 0;
     let eq = eq_value(elem_ty, needle, &vals, &mut cursor, bcx, ctx);
 
@@ -2458,7 +2431,7 @@ fn eq_value(ty: &Type, l: &[Value], r: &[Value], cursor: &mut usize, bcx: &mut F
             let result = bcx.inst_results(call)[0];
             bcx.ins().ireduce(types::I8, result)
         }
-        Type::Int | Type::Bool => {
+        Type::Int | Type::Bool | Type::Byte => {
             *cursor += 1;
             bcx.ins().icmp(IntCC::Equal, lv.expect("scalar leaf"), rv.expect("scalar leaf"))
         }
@@ -2550,21 +2523,33 @@ enum PlaceRef {
     /// heap at all. A struct is a flat set of named bindings, so a pure
     /// field path is a rebind, not a store.
     Vars(String),
-    /// Slots `offset..` of element `index` of `list`. Kept as an index and
-    /// not an address: what is evaluated between resolving a place and using
-    /// it can grow the list and move its buffer.
-    Elem { list: Value, index: Value, stride: i64, offset: usize },
+    /// Leaves `first..` of element `index` of `list`. Kept as an index and
+    /// not an address: a `mut` argument's callee can grow the list and move
+    /// its buffer before the copy-out.
+    Elem { list: Value, index: Value, layout: ElemLayout, first: usize },
     /// Slots `offset..` of entry `entry` of `dict`, already resolved from a
     /// raw key by `emit_place_ref` (`frog_dict_insert` for the final leaf,
     /// `emit_dict_find_or_abort` for every step above it).
     Entry { dict: Value, entry: Value, offset: usize },
 }
 
+/// Evaluate a place's `[index]` subexpressions, in order: the first of the two
+/// steps of using a place. Whatever else the operation evaluates (an assigned
+/// value, a call's other arguments) comes next, and `emit_place_ref` last.
+fn emit_place_indices(place: &Place, bcx: &mut FunctionBuilder, vars: &mut Vars, ctx: &mut Ctx) -> Vec<Value> {
+    place.index_exprs().map(|index| compile_expr(index, bcx, vars, ctx)).collect()
+}
+
 /// Walk a place and return where its leaf lives. Every value has exactly one
 /// owner, so a write through the path is never observable through another
 /// binding and nothing on the way needs copying.
+///
+/// `indices` are `emit_place_indices`' values. Nothing the program wrote may be
+/// evaluated between this and the last use of the result: it could rebind the
+/// root or replace a container on the path, and leave the result dangling.
 fn emit_place_ref(
     place: &Place,
+    indices: &[Value],
     bcx: &mut FunctionBuilder,
     vars: &mut Vars,
     ctx: &mut Ctx,
@@ -2599,6 +2584,8 @@ fn emit_place_ref(
     // (`emit_dict_find_or_abort` — the same abort a missing `List` index
     // gets in `emit_list_elem_addr`), never creates one: only
     // the trailing leaf's own `d[k] = v` does that.
+    let mut indices = indices.iter().copied();
+    let mut next_index_val = || indices.next().expect("one value per `Index` step");
     let mut rest = first.map_or(&[][..], |i| &segs[i..]);
     while let Some((PlaceSeg::Index { index, elem_ty, is_dict }, tail)) = rest.split_first() {
         let next_index = tail.iter().position(|s| matches!(s, PlaceSeg::Index { .. })).unwrap_or(tail.len());
@@ -2609,7 +2596,7 @@ fn emit_place_ref(
         // such split (`kstride` is 0), matching today's behavior exactly.
         let offset = field_run_offset(elem_ty, &tail[..next_index], ctx)
             + if *is_dict { dict_kstride(&index.item.ty, ctx) } else { 0 };
-        let idx_val = compile_expr(index, bcx, vars, ctx);
+        let idx_val = next_index_val();
         let idx_val = if *is_dict {
             let key_wire = to_i64_repr(bcx, &index.item.ty, idx_val);
             emit_dict_find_or_abort(bcx, ctx, cur, key_wire)
@@ -2619,14 +2606,14 @@ fn emit_place_ref(
         cur = if *is_dict {
             emit_entry_load(bcx, ctx, cur, idx_val, offset)
         } else {
-            let stride = list_stride(elem_ty, ctx);
-            let addr = emit_list_elem_addr(bcx, ctx, cur, idx_val, stride);
-            bcx.ins().load(types::I64, heap_mem(), addr, (offset * 8) as i32)
+            let (_, layout) = elem_layout(elem_ty, ctx);
+            let addr = emit_list_elem_addr(bcx, ctx, cur, idx_val, &layout);
+            bcx.ins().load(types::I64, heap_mem(), addr, layout.offset(offset))
         };
         rest = &tail[next_index..];
     }
 
-    let idx_val = compile_expr(index, bcx, vars, ctx);
+    let idx_val = next_index_val();
     let idx_val = if *is_dict {
         // The trailing leaf: `d[k] = v` inserts if `k` is absent —
         // `frog_dict_insert`, not `emit_dict_find_or_abort`. A *read*
@@ -2648,7 +2635,7 @@ fn emit_place_ref(
     if *is_dict {
         PlaceRef::Entry { dict: cur, entry: idx_val, offset }
     } else {
-        PlaceRef::Elem { list: cur, index: idx_val, stride: list_stride(elem_ty, ctx), offset }
+        PlaceRef::Elem { list: cur, index: idx_val, layout: elem_layout(elem_ty, ctx).1, first: offset }
     }
 }
 
@@ -2728,9 +2715,9 @@ fn place_load(
                 bcx.use_var(var)
             })
             .collect(),
-        PlaceRef::Elem { list, index, stride, offset } => {
-            let addr = emit_list_elem_addr(bcx, ctx, *list, *index, *stride);
-            load_leaves(bcx, addr, *offset, &leafs)
+        PlaceRef::Elem { list, index, layout, first } => {
+            let addr = emit_list_elem_addr(bcx, ctx, *list, *index, layout);
+            load_leaves(bcx, addr, layout, *first, &leafs)
         },
         PlaceRef::Entry { dict, entry, offset } => leafs.iter().enumerate()
             .map(|(i, (_, lty))| {
@@ -2758,12 +2745,9 @@ fn place_store(
                 bcx.def_var(var, *v);
             }
         },
-        PlaceRef::Elem { list, index, stride, offset } => {
-            let addr = emit_list_elem_addr(bcx, ctx, *list, *index, *stride);
-            for (i, (v, (_, lty))) in vals.iter().zip(leafs.iter()).enumerate() {
-                let raw = to_i64_repr(bcx, lty, *v);
-                bcx.ins().store(heap_mem(), raw, addr, ((offset + i) * 8) as i32);
-            }
+        PlaceRef::Elem { list, index, layout, first } => {
+            let addr = emit_list_elem_addr(bcx, ctx, *list, *index, layout);
+            store_leaves(bcx, addr, layout, *first, vals);
         },
         PlaceRef::Entry { dict, entry, offset } => {
             for (i, (v, (_, lty))) in vals.iter().zip(leafs.iter()).enumerate() {
@@ -2786,12 +2770,13 @@ fn place_store(
 /// resolves to the same one-leaf shape here.
 fn emit_mutable_container(
     place: &Place,
+    indices: &[Value],
     placeholder_ty: &Type,
     bcx: &mut FunctionBuilder,
     vars: &mut Vars,
     ctx: &mut Ctx,
 ) -> Value {
-    let pref = emit_place_ref(place, bcx, vars, ctx);
+    let pref = emit_place_ref(place, indices, bcx, vars, ctx);
     place_load(&pref, placeholder_ty, bcx, vars, ctx)[0]
 }
 
@@ -2805,9 +2790,10 @@ fn compile_place_assign(
     vars: &mut Vars,
     ctx: &mut Ctx,
 ) {
-    let pref = emit_place_ref(place, bcx, vars, ctx);
+    let indices = emit_place_indices(place, bcx, vars, ctx);
     let vals = compile_expr_multi(value, bcx, vars, ctx);
     let vals = keep_vals(bcx, ctx, &value.item.ty, vals);
+    let pref = emit_place_ref(place, &indices, bcx, vars, ctx);
     let old = place_load(&pref, &value.item.ty, bcx, vars, ctx);
     drop_vals(bcx, ctx, &value.item.ty, &old);
     place_store(&pref, &value.item.ty, &vals, bcx, vars, ctx);
@@ -2833,8 +2819,6 @@ fn compile_expr_multi(
     let discard = std::mem::take(&mut ctx.discard_next);
     let outer_span = std::mem::replace(&mut ctx.cur_span, expr.span);
     let vals = compile_expr_multi_inner(expr, bcx, vars, ctx, discard);
-    // Back to the caller's expression, which may keep this value next.
-    ctx.cur_span = outer_span;
     // A view registers nothing (the `Var` arm registers a moved value itself),
     // nor does a struct literal, whose leaves are its fields' own, nor a
     // discarded block or conditional, whose temporaries already ended inside it.
@@ -2847,6 +2831,10 @@ fn compile_expr_multi(
     if registers {
         reg_heap(bcx, ctx, &expr.item.ty, &vals);
     }
+    // After registering, which is what tells an owned temporary from a view.
+    let vals = pin_vals(expr, vals, bcx, ctx);
+    // Back to the caller's expression, which may keep this value next.
+    ctx.cur_span = outer_span;
     vals
 }
 
@@ -2859,7 +2847,8 @@ fn compile_expr_multi_inner(
     discard: bool,
 ) -> Vec<Value> {
     match &expr.item.kind {
-        TypedExprKind::IntLit(n) => vec![bcx.ins().iconst(types::I64, *n)],
+        // A literal can be a `Byte` (`TypeChecker::fit_literals`).
+        TypedExprKind::IntLit(n) => vec![bcx.ins().iconst(cl_type(&expr.item.ty), *n)],
 
         TypedExprKind::BoolLit(b) => vec![bcx.ins().iconst(types::I8, *b as i64)],
 
@@ -2956,9 +2945,9 @@ fn compile_expr_multi_inner(
             let list_val = compile_expr_transient(target, bcx, vars, ctx);
             let idx_val  = compile_expr(index, bcx, vars, ctx);
 
-            let leafs = struct_fields(&expr.item.ty, ctx.structs);
-            let addr = emit_list_elem_addr(bcx, ctx, list_val, idx_val, leafs.len().max(1) as i64);
-            load_leaves(bcx, addr, 0, &leafs)
+            let (leafs, layout) = elem_layout(&expr.item.ty, ctx);
+            let addr = emit_list_elem_addr(bcx, ctx, list_val, idx_val, &layout);
+            load_leaves(bcx, addr, &layout, 0, &leafs)
         },
 
         TypedExprKind::Slice { target, start, end } => {
@@ -3075,11 +3064,7 @@ fn compile_expr_multi_inner(
         },
 
         TypedExprKind::Comprehension { var, iterable, cond, body, iter_via } => {
-            let leafs = struct_fields(&body.item.ty, ctx.structs);
-            let collect = LoopOutput::Collect {
-                ptr_mask: ptr_mask_of(leafs.iter().map(|(_, t)| t)),
-                stride: leafs.len().max(1) as i64,
-            };
+            let collect = LoopOutput::Collect(elem_layout(&body.item.ty, ctx).1);
             let result_list = compile_for_loop(var, iterable, iter_via, cond, body, collect, bcx, vars, ctx)
                 .expect("LoopOutput::Collect always yields a list");
             vec![result_list]
@@ -3288,6 +3273,21 @@ fn compile_binary(op: &Token, left: &Spanned<TypedExpr>, right: &Spanned<TypedEx
         return vec![bcx.ins().icmp(IntCC::NotEqual, entry, neg_one)];
     }
 
+    // ── List membership (`x in xs`) ──────────────────────────────────
+    //
+    // Unlike `==`, the two operands have different types (an element and a
+    // list), so this can't share `eq_list`'s "both operands are This List"
+    // framing — it scans `right` comparing each element to `left` via
+    // `eq_value` (`list_contains`), short-circuiting on the first hit.
+    // Ahead of the `Str` dispatch for the same reason as `Dict` above: `left`
+    // may be a `Str`, which would search the list object as if it were text.
+    if *op == Token::In && right.item.ty.is_list() {
+        let elem = right.item.ty.as_list_elem().expect("is_list implies an element type").clone();
+        let lv = compile_expr_multi(left, bcx, vars, ctx);
+        let rv = compile_expr_transient(right, bcx, vars, ctx);
+        return vec![list_contains(&elem, &lv, rv, bcx, ctx)];
+    }
+
     // ── String operations (must short-circuit before numeric path) ──
     if left.item.ty == Type::Str {
         let lv = compile_expr(left,  bcx, vars, ctx);
@@ -3354,20 +3354,7 @@ fn compile_binary(op: &Token, left: &Spanned<TypedExpr>, right: &Spanned<TypedEx
         return vec![bcx.ins().band(ge_start, lt_end)];
     }
 
-    // ── List membership (`x in xs`) ──────────────────────────────────
-    //
-    // Unlike `==`, the two operands have different types (an element and a
-    // list), so this can't share `eq_list`'s "both operands are This List"
-    // framing — it scans `right` comparing each element to `left` via
-    // `eq_value` (`list_contains`), short-circuiting on the first hit.
-    if *op == Token::In && right.item.ty.is_list() {
-        let elem = right.item.ty.as_list_elem().expect("is_list implies an element type").clone();
-        let lv = compile_expr_multi(left, bcx, vars, ctx);
-        let rv = compile_expr_transient(right, bcx, vars, ctx);
-        return vec![list_contains(&elem, &lv, rv, bcx, ctx)];
-    }
-
-    // Dict membership (`k in d`) is handled at the very top of this
+    // `Dict` and `List` membership are handled at the very top of this
     // function, before the `Str` dispatch above — see that block's comment.
 
     // ── List equality (structural — see `eq_list`) ──────────────────
@@ -3433,7 +3420,7 @@ fn compile_binary(op: &Token, left: &Spanned<TypedExpr>, right: &Spanned<TypedEx
 
         bcx.switch_to_block(rhs_bb);
         bcx.seal_block(rhs_bb);
-        let rv = compile_expr(right, bcx, vars, ctx);
+        let rv = on_one_path(ctx, |ctx| compile_expr(right, bcx, vars, ctx));
         bcx.ins().jump(merge_bb, &[BlockArg::from(rv)]);
 
         bcx.switch_to_block(merge_bb);
@@ -3445,6 +3432,9 @@ fn compile_binary(op: &Token, left: &Spanned<TypedExpr>, right: &Spanned<TypedEx
     let lv = compile_expr(left,  bcx, vars, ctx);
     let rv = compile_expr(right, bcx, vars, ctx);
     let op_ty = numeric_join(&left.item.ty, &right.item.ty).unwrap_or_else(|| left.item.ty.clone());
+    // Two `Byte`s are compared as the `Int`s they widen to: the comparisons
+    // below are signed.
+    let op_ty = if op_ty == Type::Byte { Type::Int } else { op_ty };
     let lv = coerce_value(lv, &left.item.ty, &op_ty, bcx);
     let rv = coerce_value(rv, &right.item.ty, &op_ty, bcx);
     let is_float = op_ty == Type::Float;
@@ -3500,6 +3490,20 @@ fn compile_conditional(
 }
 
 /// One branch of a conditional: owned for the merge, or discarded (see `compile_conditional`).
+/// Compile code that runs on only one path (a conditional's branch, the right
+/// side of `and`/`or`). What it comes to own, it owns on that path alone, so
+/// `temp_of` forgets it afterwards. A name read in two branches is one SSA value
+/// in both: if the first branch's last use stayed registered, the second would
+/// take its own reads for temporaries it owns and keep them without a copy.
+fn on_one_path<R>(ctx: &mut Ctx, compile: impl FnOnce(&mut Ctx) -> R) -> R {
+    let mut before = ctx.temp_of.clone();
+    let result = compile(ctx);
+    // A temporary from before that this path took is gone, as far as anyone knows.
+    before.retain(|v, _| ctx.temp_of.contains_key(v));
+    ctx.temp_of = before;
+    result
+}
+
 /// Compile `expr` as a scope of its own (a conditional's branch): a
 /// declaration that is not inside a `Block` of its own still ends with it.
 /// `ctx.discard_next` is consumed by `expr` as usual.
@@ -3522,28 +3526,32 @@ fn is_bare_declaration(expr: &Spanned<TypedExpr>) -> bool {
 
 /// `compile_scoped_raw`, for a branch whose value nobody uses.
 fn compile_scoped(expr: &Spanned<TypedExpr>, bcx: &mut FunctionBuilder, vars: &mut Vars, ctx: &mut Ctx) -> Vec<Value> {
-    let bare = is_bare_declaration(expr);
-    if bare { push_frame(ctx, true); }
-    let vals = compile_scoped_raw(expr, bcx, vars, ctx);
-    if bare { pop_frame(bcx, ctx); }
-    vals
+    on_one_path(ctx, |ctx| {
+        let bare = is_bare_declaration(expr);
+        if bare { push_frame(ctx, true); }
+        let vals = compile_scoped_raw(expr, bcx, vars, ctx);
+        if bare { pop_frame(bcx, ctx); }
+        vals
+    })
 }
 
 fn compile_branch(branch: &Spanned<TypedExpr>, merge_tys: &[types::Type], discard: bool, bcx: &mut FunctionBuilder, vars: &mut Vars, ctx: &mut Ctx) -> Vec<Value> {
-    let bare = is_bare_declaration(branch);
-    if bare { push_frame(ctx, true); }
-    ctx.discard_next = discard;
-    let vals = compile_scoped_raw(branch, bcx, vars, ctx);
-    let out = if branch.item.ty == Type::Never {
-        vals
-    } else if discard {
-        merge_tys.iter().map(|&t| placeholder_value(bcx, t)).collect()
-    } else {
-        keep_vals(bcx, ctx, &branch.item.ty, vals)
-    };
-    // The binding ends with the branch, after its value has been kept.
-    if bare { pop_frame(bcx, ctx); }
-    out
+    on_one_path(ctx, |ctx| {
+        let bare = is_bare_declaration(branch);
+        if bare { push_frame(ctx, true); }
+        ctx.discard_next = discard;
+        let vals = compile_scoped_raw(branch, bcx, vars, ctx);
+        let out = if branch.item.ty == Type::Never {
+            vals
+        } else if discard {
+            merge_tys.iter().map(|&t| placeholder_value(bcx, t)).collect()
+        } else {
+            keep_vals(bcx, ctx, &branch.item.ty, vals)
+        };
+        // The binding ends with the branch, after its value has been kept.
+        if bare { pop_frame(bcx, ctx); }
+        out
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3750,12 +3758,12 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
         let (Arg::Mut(place), Some(v_arg)) = (&args[0], args[1].value()) else {
             unreachable!("typeck's `finish_push` builds push's receiver as `Arg::Mut`")
         };
-        let list_val = emit_mutable_container(place, &Type::list(Type::Int), bcx, vars, ctx);
-        let leafs = struct_fields(&v_arg.item.ty, ctx.structs);
+        let indices = emit_place_indices(place, bcx, vars, ctx);
+        let (_, layout) = elem_layout(&v_arg.item.ty, ctx);
         let vvals = compile_expr_multi(v_arg, bcx, vars, ctx);
         let vvals = keep_vals(bcx, ctx, &v_arg.item.ty, vvals);
-        // See `compile_list_lit`'s identical push via `push_element`.
-        push_element(bcx, ctx, list_val, &vvals, &leafs);
+        let list_val = emit_mutable_container(place, &indices, &Type::list(Type::Int), bcx, vars, ctx);
+        push_element(bcx, ctx, list_val, &vvals, &layout);
         return vec![bcx.ins().iconst(types::I64, 0)];
     }
 
@@ -3770,8 +3778,9 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
             unreachable!("typeck's `finish_remove` builds this call's receiver as `Arg::Mut`")
         };
         let val_ty = callable_result(callable);
-        let dict_val = emit_mutable_container(place, &Type::dict(Type::Int, Type::Int), bcx, vars, ctx);
+        let indices = emit_place_indices(place, bcx, vars, ctx);
         let key_val = compile_expr(k_arg, bcx, vars, ctx);
+        let dict_val = emit_mutable_container(place, &indices, &Type::dict(Type::Int, Type::Int), bcx, vars, ctx);
         let key_wire = to_i64_repr(bcx, &k_arg.item.ty, key_val);
         let entry = emit_dict_find_or_abort(bcx, ctx, dict_val, key_wire);
         let kstride = dict_kstride(&k_arg.item.ty, ctx);
@@ -3799,11 +3808,12 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
             unreachable!("typeck builds `__list_take`'s receiver as `Arg::Mut`")
         };
         let elem_ty = callable_result(callable);
-        let list_val = emit_mutable_container(place, &Type::list(Type::Int), bcx, vars, ctx);
+        let indices = emit_place_indices(place, bcx, vars, ctx);
         let idx_val = compile_expr(i_arg, bcx, vars, ctx);
-        let leafs = struct_fields(&elem_ty, ctx.structs);
-        let addr = emit_list_elem_addr(bcx, ctx, list_val, idx_val, leafs.len().max(1) as i64);
-        let out = load_leaves(bcx, addr, 0, &leafs);
+        let list_val = emit_mutable_container(place, &indices, &Type::list(Type::Int), bcx, vars, ctx);
+        let (leafs, layout) = elem_layout(&elem_ty, ctx);
+        let addr = emit_list_elem_addr(bcx, ctx, list_val, idx_val, &layout);
+        let out = load_leaves(bcx, addr, &layout, 0, &leafs);
         let remove_id = ctx.func_ids["frog_list_remove_at"];
         let callee = ctx.module.declare_func_in_func(remove_id, bcx.func);
         bcx.ins().call(callee, &[list_val, idx_val]);
@@ -3821,9 +3831,10 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
             unreachable!("typeck builds `replace`'s receiver as `Arg::Mut`")
         };
         let ty = callable_result(callable);
-        let pref = emit_place_ref(place, bcx, vars, ctx);
+        let indices = emit_place_indices(place, bcx, vars, ctx);
         let vals = compile_expr_multi(v_arg, bcx, vars, ctx);
         let vals = keep_vals(bcx, ctx, &ty, vals);
+        let pref = emit_place_ref(place, &indices, bcx, vars, ctx);
         let old = place_load(&pref, &ty, bcx, vars, ctx);
         place_store(&pref, &ty, &vals, bcx, vars, ctx);
         return old;
@@ -3884,10 +3895,11 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
             print_fragment("\n", bcx, ctx);
             return vec![bcx.ins().iconst(types::I64, 0)];
         }
-        let arg_val = compile_expr(arg, bcx, vars, ctx);
+        let mut arg_val = compile_expr(arg, bcx, vars, ctx);
+        if arg.item.ty == Type::Byte { arg_val = coerce_value(arg_val, &Type::Byte, &Type::Int, bcx); }
         let rt_name = match &arg.item.ty {
             Type::Str => "print",
-            Type::Int => "frog_int_println",
+            Type::Int | Type::Byte => "frog_int_println",
             Type::Float => "frog_float_println",
             Type::Bool => "frog_bool_println",
             ty => panic!("print codegen does not support {:?}", ty),
@@ -3907,9 +3919,8 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
         let arg = arg_exprs[0];
         // Transient: `len` reads the header and discards the pointer.
         let arg_val = compile_expr_transient(arg, bcx, vars, ctx);
-        if let Some(elem_ty) = arg.item.ty.as_list_elem() {
-            let stride = list_stride(elem_ty, ctx);
-            return vec![emit_list_len(bcx, arg_val, stride)];
+        if arg.item.ty.is_list() {
+            return vec![emit_list_len(bcx, arg_val)];
         }
         let rt_name = if arg.item.ty.is_dict() {
             "frog_dict_len"
@@ -3999,7 +4010,9 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
     // A `mut` argument is passed by loading its place; the copy-out below
     // writes the callee's final value back into that same place.
     let mut arg_places: Vec<(PlaceRef, Type)> = Vec::new();
-    let mut arg_vals: Vec<Value> = Vec::with_capacity(args.len());
+    // One group of leaves per argument. A place's are its indices until every
+    // argument is evaluated, and its loaded value after that.
+    let mut arg_vals: Vec<Vec<Value>> = Vec::with_capacity(args.len());
     // An argument the callee consumes is owned where it is read (`own_vals`), but
     // taken only once every argument is compiled: until the call runs, the
     // statement still owns it, so an early exit in a later argument
@@ -4009,10 +4022,7 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
         let a = match arg {
             Arg::Value(e) => e,
             Arg::Mut(place) => {
-                let param_ty = param_types.get(i).cloned().unwrap_or(Type::Int);
-                let pref = emit_place_ref(place, bcx, vars, ctx);
-                arg_vals.extend(place_load(&pref, &param_ty, bcx, vars, ctx));
-                arg_places.push((pref, param_ty));
+                arg_vals.push(emit_place_indices(place, bcx, vars, ctx));
                 continue;
             },
         };
@@ -4028,7 +4038,7 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
                 av = own_vals(bcx, ctx, &a.item.ty, av);
                 owned_args.extend(&av);
             }
-            arg_vals.extend(av);
+            arg_vals.push(av);
         } else {
             let mut v = compile_expr(a, bcx, vars, ctx);
             if !crate::frontend::conventions::is_borrowed_arg(a.item.id) {
@@ -4038,12 +4048,19 @@ fn compile_call(callable: &Spanned<TypedExpr>, args: &[Arg], bcx: &mut FunctionB
             if let Some(param_ty) = param_types.get(i) {
                 v = coerce_value(v, &a.item.ty, param_ty, bcx);
             }
-            arg_vals.push(v);
+            arg_vals.push(vec![v]);
         }
+    }
+    for (i, arg) in args.iter().enumerate() {
+        let Arg::Mut(place) = arg else { continue };
+        let param_ty = param_types.get(i).cloned().unwrap_or(Type::Int);
+        let pref = emit_place_ref(place, &arg_vals[i], bcx, vars, ctx);
+        arg_vals[i] = place_load(&pref, &param_ty, bcx, vars, ctx);
+        arg_places.push((pref, param_ty));
     }
 
     take_vals(bcx, ctx, &owned_args);
-    let call = bcx.ins().call(local_callee, &arg_vals);
+    let call = bcx.ins().call(local_callee, &arg_vals.concat());
     if return_ty == Type::Never {
         // The callee never actually hands control back here —
         // either it's `panic` (its FFI print call genuinely does
@@ -4167,19 +4184,9 @@ fn compile_host_call(func_name: &str, callable: &Spanned<TypedExpr>, args: &[&Sp
 
 fn compile_list_lit(list_ty: &Type, elems: &[Spanned<TypedExpr>], bcx: &mut FunctionBuilder, vars: &mut Vars, ctx: &mut Ctx) -> Vec<Value> {
     let elem_ty = list_ty.as_list_elem().cloned().unwrap_or(Type::Int);
-    let leafs = struct_fields(&elem_ty, ctx.structs);
-    let ptr_mask = ptr_mask_of(leafs.iter().map(|(_, t)| t));
-    let stride = (leafs.len().max(1)) as i64;
-
-    let n = elems.len() as i64;
-    let cap_val    = bcx.ins().iconst(types::I64, n.max(1));
-    let stride_val = bcx.ins().iconst(types::I64, stride);
-    let mask_val   = bcx.ins().iconst(types::I64, ptr_mask);
-
-    let alloc_id = ctx.func_ids["frog_alloc_list"];
-    let alloc_ref = ctx.module.declare_func_in_func(alloc_id, bcx.func);
-    let alloc_call = bcx.ins().call(alloc_ref, &[cap_val, stride_val, mask_val]);
-    let list_ptr = bcx.inst_results(alloc_call)[0];
+    let (_, layout) = elem_layout(&elem_ty, ctx);
+    let cap = bcx.ins().iconst(types::I64, elems.len() as i64);
+    let list_ptr = emit_alloc_list(bcx, ctx, cap, &layout);
     // The statement owns the list while its elements compile, so an early
     // exit in a later element (`[a(), b()?]`) frees the list and every
     // element already pushed into it. Each element is taken once pushed,
@@ -4187,17 +4194,9 @@ fn compile_list_lit(list_ty: &Type, elems: &[Spanned<TypedExpr>], bcx: &mut Func
     reg_heap(bcx, ctx, list_ty, &[list_ptr]);
 
     for elem in elems {
-        // A struct element compiles to `leafs.len()` values, pushed
-        // back-to-back — matching `stride` exactly is what makes the
-        // list's flat backing store self-describing (see FrogList's
-        // doc comment in runtime/heap.rs).
         let evs = compile_expr_multi(elem, bcx, vars, ctx);
         let evs = own_vals(bcx, ctx, &elem.item.ty, evs);
-        // The list's backing store is a flat i64 buffer (see FrogList in
-        // runtime/heap.rs); Float and Bool elements need the same
-        // bitcast/zero-extend conversion applied to every other
-        // i64-wire-format value (see to_i64_repr and push_element).
-        push_element(bcx, ctx, list_ptr, &evs, &leafs);
+        push_element(bcx, ctx, list_ptr, &evs, &layout);
         take_vals(bcx, ctx, &evs);
     }
 
@@ -4207,12 +4206,13 @@ fn compile_list_lit(list_ty: &Type, elems: &[Spanned<TypedExpr>], bcx: &mut Func
 }
 
 /// The `runtime::dict::KeyKind` discriminant for a `Dict` key type —
-/// `Trait::Hash`'s four members. Reuses `KeyKind`'s own `#[repr(u32)]`
+/// `Trait::Hash`'s members. Reuses `KeyKind`'s own `#[repr(u32)]`
 /// values rather than re-hardcoding them, so the two enumerations can't
 /// silently drift apart.
 pub(crate) fn key_kind_of(ty: &Type) -> i64 {
     match ty {
-        Type::Int   => dict::KeyKind::Int as i64,
+        // A `Byte` key is hashed and compared as its zero-extended word.
+        Type::Int | Type::Byte => dict::KeyKind::Int as i64,
         Type::Float => dict::KeyKind::Float as i64,
         Type::Bool  => dict::KeyKind::Bool as i64,
         Type::Str   => dict::KeyKind::Str as i64,
@@ -4320,19 +4320,13 @@ fn compile_dict_keys_or_values(
     let val_leafs = struct_fields(val_ty, ctx.structs);
     let kstride = key_leafs.len().max(1) as i64;
     let (leafs, base_offset) = if wants_keys { (&key_leafs, 0) } else { (&val_leafs, kstride) };
-    let out_stride = (leafs.len().max(1)) as i64;
-    let out_ptr_mask = ptr_mask_of(leafs.iter().map(|(_, t)| t));
+    let layout = ElemLayout::of(leafs.iter().map(|(_, t)| t));
 
     let len_callee = ctx.module.declare_func_in_func(ctx.func_ids["frog_dict_len"], bcx.func);
     let len_call = bcx.ins().call(len_callee, &[dict_val]);
     let len_val = bcx.inst_results(len_call)[0];
 
-    let stride_val = bcx.ins().iconst(types::I64, out_stride);
-    let mask_val = bcx.ins().iconst(types::I64, out_ptr_mask);
-    let alloc_id = ctx.func_ids["frog_alloc_list"];
-    let alloc_ref = ctx.module.declare_func_in_func(alloc_id, bcx.func);
-    let alloc_call = bcx.ins().call(alloc_ref, &[len_val, stride_val, mask_val]);
-    let list_ptr = bcx.inst_results(alloc_call)[0];
+    let list_ptr = emit_alloc_list(bcx, ctx, len_val, &layout);
 
     let header_bb = bcx.create_block();
     let body_bb   = bcx.create_block();
@@ -4358,7 +4352,7 @@ fn compile_dict_keys_or_values(
         let raw = bcx.inst_results(call)[0];
         vals.push(from_i64_repr(bcx, lty, raw));
     }
-    push_element(bcx, ctx, list_ptr, &vals, leafs);
+    push_element(bcx, ctx, list_ptr, &vals, &layout);
 
     let i_next = bcx.ins().iadd_imm_s(i, 1);
     bcx.ins().jump(header_bb, &[BlockArg::from(i_next)]);
@@ -4541,9 +4535,8 @@ fn compile_narrow(target_ty: &Type, value: &Spanned<TypedExpr>, bcx: &mut Functi
 fn compile_truthy(value: &Spanned<TypedExpr>, bcx: &mut FunctionBuilder, vars: &mut Vars, ctx: &mut Ctx) -> Vec<Value> {
     let v = compile_expr(value, bcx, vars, ctx);
     if value.item.ty.is_list() || value.item.ty.is_dict() {
-        let len = if let Some(elem_ty) = value.item.ty.as_list_elem() {
-            let stride = list_stride(elem_ty, ctx);
-            emit_list_len(bcx, v, stride)
+        let len = if value.item.ty.is_list() {
+            emit_list_len(bcx, v)
         } else {
             let callee = ctx.module.declare_func_in_func(ctx.func_ids["frog_dict_len"], bcx.func);
             let call   = bcx.ins().call(callee, &[v]);
@@ -4554,10 +4547,7 @@ fn compile_truthy(value: &Spanned<TypedExpr>, bcx: &mut FunctionBuilder, vars: &
         return vec![truthy];
     }
     let truthy = match &value.item.ty {
-        Type::Int => {
-            let zero = bcx.ins().iconst(types::I64, 0);
-            bcx.ins().icmp(IntCC::NotEqual, v, zero)
-        },
+        Type::Int | Type::Byte => bcx.ins().icmp_imm_s(IntCC::NotEqual, v, 0),
         Type::Float => {
             let zero = bcx.ins().f64const(0.0);
             bcx.ins().fcmp(FloatCC::NotEqual, v, zero)
@@ -4736,10 +4726,8 @@ fn compile_for_loop_inner(
     let list_val = compile_expr_transient(iterable, bcx, vars, ctx);
     let elem_ty = iterable.item.ty.as_list_elem().cloned()
         .unwrap_or_else(|| unreachable!("for-loop iterable must be a List after type checking, got {}", iterable.item.ty));
-    let elem_leafs = struct_fields(&elem_ty, ctx.structs);
-
-    let stride = list_stride(&elem_ty, ctx);
-    let len_val = emit_list_len(bcx, list_val, stride);
+    let (elem_leafs, layout) = elem_layout(&elem_ty, ctx);
+    let len_val = emit_list_len(bcx, list_val);
 
     // A comprehension's result list is allocated here rather than at the
     // `Comprehension` arm, so it can be sized from the iterable's length —
@@ -4759,15 +4747,7 @@ fn compile_for_loop_inner(
     // iterable included, since `frog_range` builds a real list too.
     let result_list = match output {
         LoopOutput::Discard => None,
-        LoopOutput::Collect { stride, ptr_mask } => {
-            let stride_arg = bcx.ins().iconst(types::I64, stride);
-            let mask_arg   = bcx.ins().iconst(types::I64, ptr_mask);
-            let alloc_id = ctx.func_ids["frog_alloc_list"];
-            let alloc_ref = ctx.module.declare_func_in_func(alloc_id, bcx.func);
-            let alloc_call = bcx.ins().call(alloc_ref, &[len_val, stride_arg, mask_arg]);
-            let list = bcx.inst_results(alloc_call)[0];
-            Some(list)
-        }
+        LoopOutput::Collect(layout) => Some(emit_alloc_list(bcx, ctx, len_val, &layout)),
     };
 
     let header_bb = bcx.create_block();
@@ -4801,14 +4781,11 @@ fn compile_for_loop_inner(
     // (`emit_list_elem_addr`) — the read needs no bounds check.
     //
     // One address computation for the whole element rather than one per
-    // leaf: an element's slots are contiguous, and nothing between these
-    // loads can reallocate the buffer (they all happen before the body
-    // runs), so `data` is loaded once and each leaf is a constant offset
-    // off it. `list_slot_addr` would reload `data` and redo the index
-    // arithmetic per leaf — four times over for a 4-leaf `Item`.
-    let base_slot = bcx.ins().imul_imm_s(i, stride);
-    let base_addr = list_slot_addr(bcx, list_val, base_slot);
-    let elem_vals = load_leaves(bcx, base_addr, 0, &elem_leafs);
+    // leaf: nothing between these loads can reallocate the buffer (they all
+    // happen before the body runs), so `data` is loaded once and each leaf is
+    // a constant offset off it.
+    let addr = list_elem_addr(bcx, list_val, i, &layout);
+    let elem_vals = load_leaves(bcx, addr, &layout, 0, &elem_leafs);
     // The loop variable keeps its own copy of the element.
     let elem_vals = keep_vals(bcx, ctx, &elem_ty, elem_vals);
     for ((leaf_path, lty), elem_val) in elem_leafs.iter().zip(elem_vals) {
@@ -4886,15 +4863,7 @@ fn compile_for_loop_range(
 
     let result_list = match output {
         LoopOutput::Discard => None,
-        LoopOutput::Collect { stride, ptr_mask } => {
-            let stride_arg = bcx.ins().iconst(types::I64, stride);
-            let mask_arg   = bcx.ins().iconst(types::I64, ptr_mask);
-            let alloc_id = ctx.func_ids["frog_alloc_list"];
-            let alloc_ref = ctx.module.declare_func_in_func(alloc_id, bcx.func);
-            let alloc_call = bcx.ins().call(alloc_ref, &[len_val, stride_arg, mask_arg]);
-            let list = bcx.inst_results(alloc_call)[0];
-            Some(list)
-        }
+        LoopOutput::Collect(layout) => Some(emit_alloc_list(bcx, ctx, len_val, &layout)),
     };
 
     let header_bb = bcx.create_block();
@@ -5020,15 +4989,9 @@ fn compile_iterable_for_loop(
     // existing growth handle the rest, same as any other unsized producer.
     let result_list = match output {
         LoopOutput::Discard => None,
-        LoopOutput::Collect { stride, ptr_mask } => {
-            let cap_arg    = bcx.ins().iconst(types::I64, 1);
-            let stride_arg = bcx.ins().iconst(types::I64, stride);
-            let mask_arg   = bcx.ins().iconst(types::I64, ptr_mask);
-            let alloc_id = ctx.func_ids["frog_alloc_list"];
-            let alloc_ref = ctx.module.declare_func_in_func(alloc_id, bcx.func);
-            let alloc_call = bcx.ins().call(alloc_ref, &[cap_arg, stride_arg, mask_arg]);
-            let list = bcx.inst_results(alloc_call)[0];
-            Some(list)
+        LoopOutput::Collect(layout) => {
+            let cap = bcx.ins().iconst(types::I64, 1);
+            Some(emit_alloc_list(bcx, ctx, cap, &layout))
         }
     };
 
@@ -5243,7 +5206,7 @@ impl Codegen<JITModule> {
         builder.symbol("frog_float_print", ffi::frog_float_print as *const u8);
         builder.symbol("frog_bool_print", ffi::frog_bool_print as *const u8);
         builder.symbol("frog_alloc_list",  ffi::frog_alloc_list  as *const u8);
-        builder.symbol("frog_list_push",   ffi::frog_list_push   as *const u8);
+        builder.symbol("frog_list_grow",   ffi::frog_list_grow   as *const u8);
         builder.symbol("frog_list_slice",  ffi::frog_list_slice  as *const u8);
         builder.symbol("frog_list_remove_at", ffi::frog_list_remove_at as *const u8);
         builder.symbol("frog_range",       ffi::frog_range       as *const u8);
@@ -5292,6 +5255,7 @@ impl Codegen<JITModule> {
         builder.symbol("frog_read_int",       crate::runtime::read::frog_read_int       as *const u8);
         builder.symbol("frog_read_float",     crate::runtime::read::frog_read_float     as *const u8);
         builder.symbol("frog_read_bool",      crate::runtime::read::frog_read_bool      as *const u8);
+        builder.symbol("frog_read_byte",      crate::runtime::read::frog_read_byte      as *const u8);
         builder.symbol("frog_read_str",       crate::runtime::read::frog_read_str       as *const u8);
         builder.symbol("frog_read_field",     crate::runtime::read::frog_read_field     as *const u8);
         builder.symbol("frog_read_arg",       crate::runtime::read::frog_read_arg       as *const u8);
@@ -5326,6 +5290,7 @@ impl Codegen<JITModule> {
         builder.symbol("frog_json_int",        crate::runtime::json::frog_json_int        as *const u8);
         builder.symbol("frog_json_float",      crate::runtime::json::frog_json_float      as *const u8);
         builder.symbol("frog_json_bool",       crate::runtime::json::frog_json_bool       as *const u8);
+        builder.symbol("frog_json_byte",       crate::runtime::json::frog_json_byte       as *const u8);
         builder.symbol("frog_json_str",        crate::runtime::json::frog_json_str        as *const u8);
         builder.symbol("frog_json_get",        crate::runtime::json::frog_json_get        as *const u8);
         builder.symbol("frog_json_at",         crate::runtime::json::frog_json_at         as *const u8);
@@ -5411,7 +5376,7 @@ fn declare_runtime_imports(
     declare_rt(module, &mut func_ids, "frog_float_print", "frog_float_print", &[types::F64], None);
     declare_rt(module, &mut func_ids, "frog_bool_print", "frog_bool_print", &[types::I8], None);
     declare_rt(module, &mut func_ids, "frog_alloc_list", "frog_alloc_list", &[I64, I64, I64], Some(I64));
-    declare_rt(module, &mut func_ids, "frog_list_push",  "frog_list_push",  &[I64, I64],      Some(I64));
+    declare_rt(module, &mut func_ids, "frog_list_grow",  "frog_list_grow",  &[I64],           None);
     declare_rt(module, &mut func_ids, "frog_list_slice", "frog_list_slice", &[I64, I64, I64], Some(I64));
     declare_rt(module, &mut func_ids, "frog_list_remove_at", "frog_list_remove_at", &[I64, I64], None);
     declare_rt(module, &mut func_ids, "frog_range",      "frog_range",      &[I64, I64],      Some(I64));
@@ -5470,6 +5435,7 @@ fn declare_runtime_imports(
     declare_rt(module, &mut func_ids, "frog_read_int",      "frog_read_int",      &[I64],           Some(I64));
     declare_rt(module, &mut func_ids, "frog_read_float",    "frog_read_float",    &[I64],           Some(types::F64));
     declare_rt(module, &mut func_ids, "frog_read_bool",     "frog_read_bool",     &[I64],           Some(types::I8));
+    declare_rt(module, &mut func_ids, "frog_read_byte",     "frog_read_byte",     &[I64],           Some(types::I8));
     declare_rt(module, &mut func_ids, "frog_read_str",      "frog_read_str",      &[I64],           Some(I64));
     declare_rt(module, &mut func_ids, "frog_read_field",    "frog_read_field",    &[I64, I64],      Some(I64));
     declare_rt(module, &mut func_ids, "frog_read_arg",      "frog_read_arg",      &[I64, I64],      Some(I64));
@@ -5505,6 +5471,7 @@ fn declare_runtime_imports(
     declare_rt(module, &mut func_ids, "frog_json_int",        "frog_json_int",       &[I64],      Some(I64));
     declare_rt(module, &mut func_ids, "frog_json_float",      "frog_json_float",     &[I64],      Some(types::F64));
     declare_rt(module, &mut func_ids, "frog_json_bool",       "frog_json_bool",      &[I64],      Some(types::I8));
+    declare_rt(module, &mut func_ids, "frog_json_byte",       "frog_json_byte",      &[I64],      Some(types::I8));
     declare_rt(module, &mut func_ids, "frog_json_str",        "frog_json_str",       &[I64],      Some(I64));
     declare_rt(module, &mut func_ids, "frog_json_get",        "frog_json_get",       &[I64, I64], Some(I64));
     declare_rt(module, &mut func_ids, "frog_json_at",         "frog_json_at",        &[I64, I64], Some(I64));
@@ -5725,7 +5692,8 @@ impl<M: Module> Codegen<M> {
 
         let mut ctx = Ctx {
             func_ids, module, str_literals, structs, unions,
-            printing_unions: Vec::new(), comparing_unions: Vec::new(), mut_params, mut_vars, liveness: body_liveness,
+            printing_unions: Vec::new(), comparing_unions: Vec::new(), mut_params, mut_vars,
+            pinned: views::pinned(std::slice::from_ref(body), &body_liveness), liveness: body_liveness,
             host_fns,
             discard_next: false,
             frames: Vec::new(),
@@ -5853,7 +5821,7 @@ impl<M: Module> Codegen<M> {
             for ((path, lty), &leaf_bits) in leafs.iter().zip(bits.iter()) {
                 let val = match lty {
                     Type::Float => bcx.ins().f64const(f64::from_bits(leaf_bits as u64)),
-                    Type::Bool  => bcx.ins().iconst(types::I8, leaf_bits),
+                    Type::Bool | Type::Byte => bcx.ins().iconst(types::I8, leaf_bits),
                     _           => bcx.ins().iconst(types::I64, leaf_bits),
                 };
                 let key = var_key(name, path);
@@ -5887,7 +5855,8 @@ impl<M: Module> Codegen<M> {
 
         let mut ctx = Ctx {
             func_ids, module, str_literals, structs, unions,
-            printing_unions: Vec::new(), comparing_unions: Vec::new(), mut_params: Vec::new(), mut_vars: Vec::new(), liveness: entry_liveness,
+            printing_unions: Vec::new(), comparing_unions: Vec::new(), mut_params: Vec::new(), mut_vars: Vec::new(),
+            pinned: views::pinned(stmts, &entry_liveness), liveness: entry_liveness,
             host_fns,
             discard_next: false,
             frames: Vec::new(),

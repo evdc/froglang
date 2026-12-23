@@ -19,6 +19,7 @@
 
 use std::cell::Cell;
 
+use crate::layout::ElemLayout;
 use crate::frontend::typeck::{StructDefs, UnionDefs};
 use crate::runtime::heap::{Heap, ACTIVE_HEAP, TASK_HEAP};
 
@@ -150,31 +151,31 @@ impl FrogCtx {
         crate::runtime::heap::frog_str_as_str(w as *const crate::runtime::heap::FrogStr)
     }
 
-    /// Allocate a `List<T>` of `stride`-wide elements (`stride == 1` for
-    /// every non-struct `T` — see `FrogList`'s doc comment in `heap.rs`) from
-    /// a flat, already-wire-formatted `i64` buffer. The list takes ownership
-    /// of every object `elems` names.
-    pub fn alloc_list(&mut self, elems: &[i64], stride: usize, ptr_mask: u64) -> i64 {
-        let elem_count = if stride == 0 { 0 } else { elems.len() / stride.max(1) };
-        let list = self.heap().alloc_list(elem_count, stride, ptr_mask);
+    /// Allocate a `List` of `count` elements laid out as `layout`, whose leaves
+    /// are in `slots`: one wire word per leaf, one element after another. The
+    /// list takes ownership of every object `slots` names.
+    pub fn alloc_list(&mut self, count: usize, slots: &[i64], layout: &ElemLayout) -> i64 {
+        let width = slots.len().checked_div(count).unwrap_or(0);
+        let list = self.heap().alloc_list(count, layout.size, layout.ptrs);
         unsafe {
-            (*list).len = elems.len() as u32;
-            if !elems.is_empty() {
-                std::ptr::copy_nonoverlapping(elems.as_ptr(), (*list).data, elems.len());
+            for i in 0..count {
+                layout.write(Heap::list_elem(list, i), &slots[i * width..(i + 1) * width]);
             }
+            (*list).len = count as u32;
         }
         list as i64
     }
 
-    /// Borrow a `List`'s elements as one flat run of slots, `stride` per
-    /// element (`alloc_list`'s convention).
+    /// A `List`'s storage: how many elements it has, and where they start.
+    /// `ElemLayout::read` takes one apart. Raw, since an element can have
+    /// padding, which is never written.
     ///
     /// # Safety
-    /// `w` must be a live `FrogList` pointer, unmodified for `'a` (true of
-    /// an argument for the length of the host call, see `str_of`).
-    pub unsafe fn list_slots<'a>(&self, w: i64) -> &'a [i64] {
+    /// `w` must be a live `FrogList` pointer. The elements are valid while it is
+    /// unmodified (for the length of the host call, for an argument).
+    pub unsafe fn list_elems(&self, w: i64) -> (usize, *const u8) {
         let list = w as *const crate::runtime::heap::FrogList;
-        std::slice::from_raw_parts((*list).data, (*list).len as usize)
+        ((*list).len as usize, (*list).data)
     }
 
     /// Allocate a `Dict<K, V>` from `entries` — a flat, already-wire-
@@ -213,10 +214,10 @@ impl FrogCtx {
     }
 
     /// Borrow a `Dict`'s entries as one flat run of slots, `kstride +
-    /// vstride` per entry, in insertion order. `list_slots`' twin.
+    /// vstride` per entry, in insertion order. One wire word per leaf.
     ///
     /// # Safety
-    /// As `list_slots`, for a `FrogDict`.
+    /// As `list_elems`, for a `FrogDict`.
     pub unsafe fn dict_slots<'a>(&self, w: i64) -> &'a [i64] {
         let dict = w as *const crate::runtime::heap::FrogDict;
         // An empty dict may have no buffer at all (`Heap::alloc_dict`).

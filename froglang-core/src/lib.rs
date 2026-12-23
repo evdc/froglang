@@ -6,6 +6,7 @@ extern crate self as froglang_core;
 pub mod frontend;
 pub mod utils;
 pub mod codegen;
+pub mod layout;
 pub mod runtime;
 pub mod state;
 pub mod notation;

@@ -97,8 +97,13 @@ print(alice.email)  // none
 Bidirectional type checker with unification, over a dedicated type-expression grammar
 (`List<T>`, unions, optionals, function types are spellable in every annotation site).
 
-**Primitive types:** `Int`, `Float`, `Bool`, `Str`, `None`, `Never` (the bottom type — the
+**Primitive types:** `Int`, `Float`, `Bool`, `Byte`, `Str`, `None`, `Never` (the bottom type — the
 type of `return`, `panic`, and any expression that never produces a value)
+
+**`Byte`** is an unsigned 8-bit integer, one byte each in a list. It widens to `Int`, where all
+arithmetic on it is done (`b + 1` is an `Int`). An integer literal is a `Byte` where one is
+expected, checked at compile time (`let b: Byte = 65`); any other `Int` goes through
+`to_byte(n): Byte | ErrMsg`. See `plans/LAYOUT.md`.
 
 **Compound types:**
 - `(T1, T2 -> R)` — function types, inferred for lambdas, checked against annotations. The
@@ -317,7 +322,7 @@ forward declarations in user code.
 
 Supported in codegen:
 - All arithmetic, comparison, and logical operators on `Int`, `Float`, and `Bool`
-- `Int` → `Float` widening coercion at use sites
+- `Int` → `Float`, `Byte` → `Int` and `Byte` → `Float` widening coercion at use sites
 - Let bindings and variable references
 - Named and anonymous functions, including mutual recursion
 - Function calls (direct and via value)
@@ -440,7 +445,8 @@ let (value, _) = state.eval(r#"shout("hi")"#)?;
 ```
 
 Parameter and return types must implement `FromFrog`/`ToFrog` (`froglang_core::host`) —
-implemented for `Int`/`Float`/`Bool`/`None`/`Str`/`List<T>`/`Dict<K,V>`/`Option<T>`/`Result<T,E>`,
+implemented for `Int`/`Float`/`Bool`/`Byte` (`u8`)/`None`/`Str`/`List<T>` (a `List<Byte>` can be
+borrowed as `&[u8]`)/`Dict<K,V>`/`Option<T>`/`Result<T,E>`,
 and for an arbitrary struct or (inline, ≤ 6-variant) nominal union via `#[derive(FrogData)]`/
 `#[derive(FrogUnion)]`:
 
@@ -500,6 +506,7 @@ clusters — full Unicode segmentation is out of scope for a minimal stdlib.
 | `index_of(s, pat)` | `(Str, Str) -> Int \| ErrMsg` | first byte offset, or `Err` if absent |
 | `chars(s)` | `Str -> List<Str>` | one codepoint per element |
 | `to_int(s)` / `to_float(s)` / `to_bool(s)` | `Str -> Int\|ErrMsg` / `Str -> Float\|ErrMsg` / `Str -> Bool\|ErrMsg` | |
+| `to_byte(n)` | `Int -> Byte \| ErrMsg` | `Err` outside 0 to 255 |
 | `int_to_str(n)` / `float_to_str(f)` / `bool_to_str(b)` | `_ -> Str` | infallible |
 
 Every one of these works as a method too (UFCS: `x.f(...)` resolves to any free function whose
@@ -665,7 +672,7 @@ Roughly in priority order:
   previously the top blocker for `Dict`/`Map` and for self-hosting; see "Embedding" below.
 - ~~**`Dict`/`Map`**~~ — **done**: `["key": value]` literal (`[:]` empty), backed by a
   `hashbrown`-based `FrogDict` swappable via `FrogStateBuilder::dict_backend`. `Int`/`Float`/
-  `Bool`/`Str` keys only for now (a new structural `Trait::Hash`, deliberately narrower than
+  `Bool`/`Byte`/`Str` keys only for now (a new structural `Trait::Hash`, deliberately narrower than
   `Eq`/`Show` — there's no runtime polymorphic hashing to widen it to compound keys with).
   Indexing, `.get`, `k in d`, `==`, `len`, mutation, `.keys()`/`.values()`/`for`, `.remove`,
   and `repr`/`read`/JSON round-trip all ship (`tests/test_dict.rs`).

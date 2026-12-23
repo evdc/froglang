@@ -80,14 +80,18 @@ list. It is the only fixed-width integer. A family (`I32`, `U16`, …) would bri
 rules, conversions and literal suffixes for each member, and §5 covers the storage case better.
 
 - **It widens to `Int`** wherever an `Int` (or `Float`) is expected. That never loses anything.
-- **Arithmetic is done in `Int`.** `b + 1` is an `Int`, and so is `b + b`. There is no wrapping or
-  overflow to define, at the price of a conversion to store the result back. `Byte` does not
-  implement `Num`, since `T + T` would not be a `T`.
+- **Arithmetic is done in `Int`.** `let n = a + b` is an `Int`, and there is no wrapping.
+- **The destination decides.** Where a `Byte` is declared (`let c: Byte = a + 1`, a parameter, a
+  field, `bytes.push(a + 1)`), arithmetic on `Byte`s and literals narrows to it. The result is
+  checked once, at the end, and aborts if it doesn't fit, as an out-of-bounds index does. So
+  `(a + b) / 2` works for 200 and 100. A comparison is not a destination and never aborts.
+  With ranged integers (§5), a check the compiler can prove, as for `a / 2`, goes away.
+- `Byte` does not implement `Num`, since `T + T` would not be a `T`.
 - **An integer literal is a `Byte` where one is expected**, checked at compile time:
   `let b: Byte = 65`, `bytes.push(10)`, and beside another `Byte` in `[b, 10]` or
   `if c then b else 0`. `300` there is a type error (`TypeChecker::fit_literals`).
 - **Comparing with a number compares as numbers**: `b == 300` is `false`, not an error.
-- **Any other `Int` needs `to_byte(n)`**, which returns `Byte | ErrMsg`, as `to_int` does for `Str`.
+- **Any other `Int` needs `Byte(n)`**, which returns `Byte | ErrMsg`.
 - It implements `Eq`, `Ord`, `Hash`, `Show` and `Truthy`. It prints and serializes as a number, and
   `read` and `json.parse` reject one out of range.
 - `Int | Byte` can't be `read` or parsed: both members are written as a number.

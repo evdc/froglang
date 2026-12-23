@@ -101,9 +101,20 @@ Bidirectional type checker with unification, over a dedicated type-expression gr
 type of `return`, `panic`, and any expression that never produces a value)
 
 **`Byte`** is an unsigned 8-bit integer, one byte each in a list. It widens to `Int`, where all
-arithmetic on it is done (`b + 1` is an `Int`). An integer literal is a `Byte` where one is
-expected, checked at compile time (`let b: Byte = 65`); any other `Int` goes through
-`to_byte(n): Byte | ErrMsg`. See `plans/LAYOUT.md`.
+arithmetic on it is done, so `let n = a + b` is an `Int` and can't overflow. `let c: Byte = a + b`
+checks the result and aborts if it is over 255 or negative. An integer literal is a `Byte` where one is expected,
+checked at compile time (`let b: Byte = 65`); any other `Int` needs `Byte(n)`. See `plans/LAYOUT.md`.
+
+**Conversions** are spelled as the target type: `Int("3")`, or `s.trim().Int()` in a chain. One that
+can't fail returns the plain type, and one that can returns a union with `ErrMsg`:
+
+| | from | result |
+|---|---|---|
+| `Int(x)` | `Byte` / `Str` | `Int` / `Int \| ErrMsg` |
+| `Float(x)` | `Int`, `Byte` / `Str` | `Float` / `Float \| ErrMsg` |
+| `Bool(x)` | `Str` | `Bool \| ErrMsg` |
+| `Byte(x)` | an integer literal / any other `Int` | `Byte`, checked at compile time / `Byte \| ErrMsg` |
+| `Str(x)` | anything with `Show` | `Str`, the same text as `"${x}"` |
 
 **Compound types:**
 - `(T1, T2 -> R)` — function types, inferred for lambdas, checked against annotations. The
@@ -505,12 +516,9 @@ clusters — full Unicode segmentation is out of scope for a minimal stdlib.
 | `contains(s, pat)` / `starts_with(s, pat)` / `ends_with(s, pat)` | `(Str, Str) -> Bool` | |
 | `index_of(s, pat)` | `(Str, Str) -> Int \| ErrMsg` | first byte offset, or `Err` if absent |
 | `chars(s)` | `Str -> List<Str>` | one codepoint per element |
-| `to_int(s)` / `to_float(s)` / `to_bool(s)` | `Str -> Int\|ErrMsg` / `Str -> Float\|ErrMsg` / `Str -> Bool\|ErrMsg` | |
-| `to_byte(n)` | `Int -> Byte \| ErrMsg` | `Err` outside 0 to 255 |
-| `int_to_str(n)` / `float_to_str(f)` / `bool_to_str(b)` | `_ -> Str` | infallible |
 
 Every one of these works as a method too (UFCS: `x.f(...)` resolves to any free function whose
-first parameter accepts `typeof(x)`, no trait/impl machinery involved) — `"3".to_int()`,
+first parameter accepts `typeof(x)`, no trait/impl machinery involved) — `s.trim()`,
 `"  hi  ".trim()`, `["a","b"].join("-")`.
 
 **File and stdio functions** — blocking, thin wrappers over `std::fs`/`std::io`. `plans/CONCURRENCY.md`

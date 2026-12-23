@@ -94,7 +94,7 @@ const CASES: &[(&str, &str, &str)] = &[
     ("scalar call",
      r#"func go(): Str = { mut xs = [mk("a")]
  rd(xs[0], { xs[0] = "zz"
- 0 }).int_to_str() }"#,
+ 0 }).Str() }"#,
      "17"),
     ("host arg",
      r#"func go(): Bool = { mut xs = [mk("a")]

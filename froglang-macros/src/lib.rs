@@ -117,6 +117,8 @@ fn _frog_fn(f: ItemFn) -> syn::Result<TokenStream> {
         // validity (see `HostFn`), and marking it `unsafe` would only move
         // the obligation somewhere no human writes.
         #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        // `__frog_shim_` + a name that itself starts with `_`.
+        #[allow(non_snake_case)]
         // Exported under the descriptor's `symbol` name (`__frog_host_<fn>`),
         // not the Rust identifier `__frog_shim_<fn>`. The JIT bridges the two
         // via `JITBuilder::symbol(host.symbol, host.shim_addr)`, but an AOT

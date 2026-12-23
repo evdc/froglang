@@ -80,6 +80,9 @@ pub struct FunctionExpr {
     /// adds is the *bounds*, and a checked claim that the inferred set is no
     /// larger than the written one.
     pub type_params: Vec<TypeParam>,
+    /// Written `func name(...)`, rather than as a lambda. Declaring one name
+    /// twice is an error; a `let` of a lambda shadows, like any other `let`.
+    pub is_decl: bool,
 }
 
 /// One declared type parameter: its name, and the trait names bounding it.
@@ -504,17 +507,17 @@ impl Expression {
     }
 
     pub fn function(params: Vec<Parameter>, body: Spanned<Expression>) -> Expression {
-        Expression::Function(FunctionExpr { params, body: Box::new(body), return_type: None, type_params: Vec::new() })
+        Expression::Function(FunctionExpr { params, body: Box::new(body), return_type: None, type_params: Vec::new(), is_decl: false })
     }
 
     pub fn function_with_return(params: Vec<Parameter>, body: Spanned<Expression>, return_type: Option<Spanned<TypeExpr>>) -> Expression {
-        Expression::Function(FunctionExpr { params, body: Box::new(body), return_type, type_params: Vec::new() })
+        Expression::Function(FunctionExpr { params, body: Box::new(body), return_type, type_params: Vec::new(), is_decl: false })
     }
 
     /// `function_with_return` plus declared `<T: Bound>` binders — the
     /// `func name<...>(...)` form (`TRAITS.md` Part 4, "Bounds").
     pub fn generic_function(params: Vec<Parameter>, body: Spanned<Expression>, return_type: Option<Spanned<TypeExpr>>, type_params: Vec<TypeParam>) -> Expression {
-        Expression::Function(FunctionExpr { params, body: Box::new(body), return_type, type_params })
+        Expression::Function(FunctionExpr { params, body: Box::new(body), return_type, type_params, is_decl: true })
     }
 
     pub fn call(func: Spanned<Expression>, args: Vec<Spanned<Expression>>) -> Expression {

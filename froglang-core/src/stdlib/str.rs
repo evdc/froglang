@@ -1,19 +1,10 @@
 //! String functions — `plans/STDLIB.md` Phase 3.
 //!
-//! Every conversion here (`to_int`/`to_float`/`to_bool`/`int_to_str`/
-//! `float_to_str`/`bool_to_str`) is a plain named `#[frog_fn]`, callable
-//! either bare (`to_int(s)`) or, since UFCS's step 3 resolves `x.f(...)` to
-//! any free function whose first parameter accepts `typeof(x)`
-//! (`frontend/typeck.rs`'s `lower_ufcs_call`), as a method
-//! (`"3".to_int()`) — with no compiler changes of any kind. The
-//! alternative — a single polymorphic `Int(x)`/`Str(x)` name dispatching on
-//! `x`'s type, mirroring struct-constructor call syntax — was considered
-//! and set aside for now: the type system has no overloading, so that
-//! shape needs the same hardcoded-builtin treatment as `len`/`push`
-//! (argument-type dispatch in both `typeck.rs` and `codegen/mod.rs`), which
-//! is real, permanent compiler surface for what's otherwise an ordinary
-//! fixed-signature host function. Nothing here would be wasted if that's
-//! revisited later — `Int(x)` could dispatch to these same functions.
+//! The `__`-named functions are the fallible halves of the conversions
+//! `Int(s)`, `Float(s)`, `Bool(s)` and `Byte(n)`, which
+//! `TypeChecker::lower_conversion` picks between by the argument's type. The
+//! infallible ones need no function: widening is a `Coerce`, and `Str(x)` is
+//! the interpolation `"${x}"`.
 //!
 //! `Str` is UTF-8 and byte-indexed throughout (`len`, Phase 1, already
 //! returns byte length — `runtime/heap.rs`'s `FrogStr.len`), consistently.
@@ -41,13 +32,10 @@ pub(super) fn install(builder: FrogStateBuilder) -> FrogStateBuilder {
         .func(index_of_host())
         .func(chars_host())
         .func(join_host())
-        .func(to_int_host())
-        .func(to_float_host())
-        .func(to_bool_host())
-        .func(to_byte_host())
-        .func(int_to_str_host())
-        .func(float_to_str_host())
-        .func(bool_to_str_host())
+        .func(__str_to_int_host())
+        .func(__str_to_float_host())
+        .func(__str_to_bool_host())
+        .func(__int_to_byte_host())
 }
 
 /// A byte-range slice, `[start, end)`. Fallible rather than panicking —
@@ -129,17 +117,17 @@ fn join(items: Vec<&str>, sep: &str) -> String {
 }
 
 #[frog_fn]
-fn to_int(s: &str) -> Result<i64, ErrMsg> {
+fn __str_to_int(s: &str) -> Result<i64, ErrMsg> {
     s.trim().parse::<i64>().map_err(|_| ErrMsg(format!("{:?} is not an Int", s)))
 }
 
 #[frog_fn]
-fn to_float(s: &str) -> Result<f64, ErrMsg> {
+fn __str_to_float(s: &str) -> Result<f64, ErrMsg> {
     s.trim().parse::<f64>().map_err(|_| ErrMsg(format!("{:?} is not a Float", s)))
 }
 
 #[frog_fn]
-fn to_bool(s: &str) -> Result<bool, ErrMsg> {
+fn __str_to_bool(s: &str) -> Result<bool, ErrMsg> {
     match s.trim() {
         "true" => Ok(true),
         "false" => Ok(false),
@@ -147,28 +135,7 @@ fn to_bool(s: &str) -> Result<bool, ErrMsg> {
     }
 }
 
-/// The one conversion to `Byte` that can fail, so the one that needs a name:
-/// a literal is checked by the compiler, and a `Byte` widens to `Int` by itself.
 #[frog_fn]
-fn to_byte(n: i64) -> Result<u8, ErrMsg> {
+fn __int_to_byte(n: i64) -> Result<u8, ErrMsg> {
     u8::try_from(n).map_err(|_| ErrMsg(format!("{} doesn't fit in a Byte", n)))
-}
-
-#[frog_fn]
-fn int_to_str(n: i64) -> String {
-    n.to_string()
-}
-
-#[frog_fn]
-fn float_to_str(f: f64) -> String {
-    // Frog notation (`crate::notation`), not Rust's `Display` — this used
-    // to disagree with `print`'s own float formatting (`"1"` not `"1.0"`,
-    // `"NaN"` not `"nan"`), which is unreadable back into the lexer either
-    // way.
-    crate::notation::float_repr(f)
-}
-
-#[frog_fn]
-fn bool_to_str(b: bool) -> String {
-    b.to_string()
 }

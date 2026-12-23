@@ -1640,6 +1640,27 @@ fn emit_int_div_guard(bcx: &mut FunctionBuilder, ctx: &mut Ctx, lv: Value, rv: V
     emit_div_fault_branch(bcx, ctx, is_bad, is_zero);
 }
 
+/// The `Int` `v` as a `Byte`, aborting if it is out of range
+/// (`TypeChecker::fit_byte`).
+fn emit_narrow_to_byte(bcx: &mut FunctionBuilder, ctx: &mut Ctx, v: Value) -> Value {
+    let fits = bcx.ins().icmp_imm_u(IntCC::UnsignedLessThan, v, 256);
+    let fault_bb = bcx.create_block();
+    let ok_bb    = bcx.create_block();
+    bcx.set_cold_block(fault_bb);
+    bcx.ins().brif(fits, ok_bb, &[], fault_bb, &[]);
+
+    bcx.switch_to_block(fault_bb);
+    bcx.seal_block(fault_bb);
+    let callee = ctx.module.declare_func_in_func(ctx.func_ids["frog_byte_overflow"], bcx.func);
+    bcx.ins().call(callee, &[v]);
+    // Never returns; see `emit_div_fault_branch`.
+    bcx.ins().trap(TrapCode::user(6).expect("nonzero trap code"));
+
+    bcx.switch_to_block(ok_bb);
+    bcx.seal_block(ok_bb);
+    bcx.ins().ireduce(types::I8, v)
+}
+
 /// Branch to `frog_div_error` when `is_bad` holds, and carry on otherwise.
 /// `is_zero` is the flag that call takes: which of the two faults this is.
 fn emit_div_fault_branch(
@@ -2262,7 +2283,10 @@ fn eq_dict(key_ty: &Type, val_ty: &Type, lv: Value, rv: Value, bcx: &mut Functio
 /// first match. Mirrors `eq_list`'s loop skeleton, but compares one fixed
 /// value against each element in turn instead of two lists pairwise.
 /// Returns an `I8` boolean.
-fn list_contains(elem_ty: &Type, needle: &[Value], haystack: Value, bcx: &mut FunctionBuilder, ctx: &mut Ctx) -> Value {
+///
+/// `needle_ty` is `elem_ty`, or `Int` for a list of `Byte`s, which are then
+/// widened to compare.
+fn list_contains(elem_ty: &Type, needle_ty: &Type, needle: &[Value], haystack: Value, bcx: &mut FunctionBuilder, ctx: &mut Ctx) -> Value {
     let (elem_leafs, layout) = elem_layout(elem_ty, ctx);
     let len = emit_list_len(bcx, haystack);
 
@@ -2287,6 +2311,11 @@ fn list_contains(elem_ty: &Type, needle: &[Value], haystack: Value, bcx: &mut Fu
     bcx.seal_block(body_bb);
     let addr = list_elem_addr(bcx, haystack, i, &layout);
     let vals = load_leaves(bcx, addr, &layout, 0, &elem_leafs);
+    let (elem_ty, vals) = if *elem_ty == Type::Byte && *needle_ty == Type::Int {
+        (needle_ty, vec![coerce_value(vals[0], elem_ty, needle_ty, bcx)])
+    } else {
+        (elem_ty, vals)
+    };
     let mut cursor = 0;
     let eq = eq_value(elem_ty, needle, &vals, &mut cursor, bcx, ctx);
 
@@ -3192,6 +3221,9 @@ fn compile_expr_multi_inner(
         TypedExprKind::Coerce(value) => {
             let v = compile_expr(value, bcx, vars, ctx);
             take_vals(bcx, ctx, &[v]);
+            if expr.item.ty == Type::Byte && value.item.ty == Type::Int {
+                return vec![emit_narrow_to_byte(bcx, ctx, v)];
+            }
             vec![coerce_value(v, &value.item.ty, &expr.item.ty, bcx)]
         },
 
@@ -3285,7 +3317,7 @@ fn compile_binary(op: &Token, left: &Spanned<TypedExpr>, right: &Spanned<TypedEx
         let elem = right.item.ty.as_list_elem().expect("is_list implies an element type").clone();
         let lv = compile_expr_multi(left, bcx, vars, ctx);
         let rv = compile_expr_transient(right, bcx, vars, ctx);
-        return vec![list_contains(&elem, &lv, rv, bcx, ctx)];
+        return vec![list_contains(&elem, &left.item.ty, &lv, rv, bcx, ctx)];
     }
 
     // ── String operations (must short-circuit before numeric path) ──
@@ -5198,6 +5230,7 @@ impl Codegen<JITModule> {
         builder.symbol("frog_str_println", ffi::frog_str_println as *const u8);
         builder.symbol("frog_panic",       ffi::frog_panic       as *const u8);
         builder.symbol("frog_div_error",   ffi::frog_div_error   as *const u8);
+        builder.symbol("frog_byte_overflow", ffi::frog_byte_overflow as *const u8);
         builder.symbol("frog_index_out_of_bounds", ffi::frog_index_out_of_bounds as *const u8);
         builder.symbol("frog_int_println", ffi::frog_int_println as *const u8);
         builder.symbol("frog_float_println", ffi::frog_float_println as *const u8);
@@ -5368,6 +5401,7 @@ fn declare_runtime_imports(
     declare_rt(module, &mut func_ids, "frog_panic",     "panic!builtin",   &[I64],           None);
     // Integer-division fault reporting — see `emit_int_div_guard`.
     declare_rt(module, &mut func_ids, "frog_div_error", "frog_div_error",  &[I64],           None);
+    declare_rt(module, &mut func_ids, "frog_byte_overflow", "frog_byte_overflow", &[I64], None);
     declare_rt(module, &mut func_ids, "frog_index_out_of_bounds", "frog_index_out_of_bounds", &[I64, I64], None);
     declare_rt(module, &mut func_ids, "frog_int_println", "frog_int_println", &[I64],           None);
     declare_rt(module, &mut func_ids, "frog_float_println", "frog_float_println", &[types::F64], None);

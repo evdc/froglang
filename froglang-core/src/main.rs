@@ -118,7 +118,7 @@ fn lower_checked_or_exit(
     froglang_core::frontend::tokens::Spanned<froglang_core::frontend::typed_ast::TypedExpr>,
     froglang_core::frontend::conventions::Conventions,
 ) {
-    let mut typed = match tc.check_and_lower(ast) {
+    let mut typed = match tc.check_and_lower_entry(ast) {
         Ok(typed) => typed,
         Err(e)    => { println!("Type error: {}", e); process::exit(1); }
     };

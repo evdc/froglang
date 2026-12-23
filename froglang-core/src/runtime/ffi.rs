@@ -301,6 +301,12 @@ pub extern "C" fn frog_index_out_of_bounds(idx: i64, len: i64) -> ! {
     frog_abort(format_args!("index {} out of bounds for list of length {}", idx, len));
 }
 
+/// `Byte` arithmetic whose result doesn't fit where it is being put.
+#[no_mangle]
+pub extern "C" fn frog_byte_overflow(n: i64) -> ! {
+    frog_abort(format_args!("{} doesn't fit in a Byte, which holds 0 to 255", n));
+}
+
 /// Terminate the process with `msg` — the single exit point every froglang
 /// runtime abort goes through, so they all report the same way (see
 /// `frog_index_out_of_bounds`'s note on why this is `process::exit` and not

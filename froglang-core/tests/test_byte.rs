@@ -72,14 +72,14 @@ fn a_literal_out_of_range_is_an_error() {
 
 #[test]
 fn an_int_does_not_narrow_by_itself() {
-    for src in ["let n = 5\nlet b: Byte = n", "let b: Byte = 1\nlet c: Byte = b + 1",
+    for src in ["let n = 5\nlet b: Byte = n", "let b: Byte = 1\nlet n = 1\nlet c: Byte = b + n",
                 "mut xs: List<Byte> = []\nlet n = 1\nxs.push(n)"] {
         let e = error(src);
         assert!(e.contains("Byte"), "{src}\n{e}");
     }
-    check(&[("print(to_byte(300))", "ErrMsg(msg=\"300 doesn't fit in a Byte\")"),
-            ("print(to_byte(-1))", "ErrMsg(msg=\"-1 doesn't fit in a Byte\")"),
-            ("let b: Byte = to_byte(255)!\nprint(b)", "255")]);
+    check(&[("let n = 300\nprint(Byte(n))", "ErrMsg(msg=\"300 doesn't fit in a Byte\")"),
+            ("let n = -1\nprint(Byte(n))", "ErrMsg(msg=\"-1 doesn't fit in a Byte\")"),
+            ("let n = 255\nlet b: Byte = Byte(n)!\nprint(b)", "255")]);
 }
 
 #[test]
@@ -158,4 +158,48 @@ fn host_functions_take_and_return_bytes() {
         let v = s.eval(src).unwrap_or_else(|e| panic!("{src}: {e:?}")).0;
         assert!(matches!(v, FrogValue::Bool(b) if b == want), "{src}: {v:?}");
     }
+}
+
+/// Arithmetic on `Byte`s and literals goes into a declared `Byte`: exact until
+/// the end, then checked.
+#[test]
+fn byte_arithmetic_narrows_into_a_byte_destination() {
+    with_b(&[
+        ("{ let m: Byte = (b + c) / 2\n m }", "150"),
+        ("{ let m: Byte = b - c * 2\n m }", "0"),
+        ("{ let m: Byte = if b > c then b else b + 1\n m }", "200"),
+        ("{ let m: Byte = if b < c then b else b + 1\n m }", "201"),
+        ("{ let m: Byte? = b + 5\n m }", "205"),
+        ("{ let m: List<Byte> = [b, b + 1, 3]\n m }", "[200, 201, 3]"),
+        ("{ mut v = c\n v = v + 1\n v }", "101"),
+        ("{ mut xs = [b]\n xs.push(c + 1)\n xs[0] = c + 2\n xs }", "[102, 101]"),
+        // With nowhere declared to go, it is an Int.
+        ("{ let n = b + c\n n }", "300"),
+    ]);
+    check(&[
+        ("func f(x: Byte): Byte = x + 1\nlet a: Byte = 1\nprint(f(a + 1))", "3"),
+        ("data P(k: Byte)\nlet a: Byte = 1\nmut p = P(k=a + 1)\np.k = p.k * 3\nprint(p)", "P(k=6)"),
+        ("let a: Byte = 1\nmut d: Dict<Byte, Str> = [:]\nd[a + 1] = \"x\"\nprint(d[a + 1])\nprint(d.get(2))\nprint(d.get(a + 1))", "x\n\"x\"\n\"x\""),
+    ]);
+}
+
+#[test]
+fn a_narrowing_that_does_not_fit_aborts() {
+    for (e, n) in [("let m: Byte = b + c", "300"), ("let m: Byte = c - b", "-100"), ("mut xs = [b]\nxs.push(b + 56)", "256")] {
+        let out = common::run_raw(&format!("{B}{e}\nprint(\"unreachable\")"));
+        assert_ne!(out.status, Some(0), "{e}");
+        assert!(out.stderr.contains(&format!("{n} doesn't fit in a Byte")), "{e}\n{}", out.stderr);
+        assert!(!out.stdout.contains("unreachable"), "{e}");
+    }
+}
+
+/// Nothing in the source of these says `Byte`, so none of them may abort.
+#[test]
+fn looking_for_a_number_among_bytes_never_narrows() {
+    with_b(&[
+        ("(b + c) in [b, c]", "false"), ("(c + c) in [b, c]", "true"), ("300 in [b, c]", "false"),
+        ("b + c == b", "false"),
+    ]);
+    let e = error("func mx<T: Ord>(a: T, b: T): T = a\nlet a: Byte = 255\nmx(a, a + 1)");
+    assert!(e.contains("Byte"), "{e}");
 }

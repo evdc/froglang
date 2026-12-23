@@ -1073,7 +1073,7 @@ TRAITS.md stages 2–3 land. Runtime reflection declined.**
     -> follow up note: perhaps it's just a null impl: `data Password implements Show {}`
 - **Non-JSON interop formats.** The `Sink`-based lowering is format-parameterized by design, so
   CBOR / query-params slot in without new machinery.
-- **A `Byte` primitive (`u8`).** Came up sketching stage 4: a byte-buffer `Sink` implementation
+- **A `Byte` primitive (`u8`). Done 2026-12-23, see `plans/LAYOUT.md` §4.** Came up sketching stage 4: a byte-buffer `Sink` implementation
   wants a real byte type rather than treating everything as `Str`/`List<Int>`, and CBOR/binary
   interop formats want it more than JSON does. `Int` is froglang's one integer type today
   (`isize`-width); the general fixed-width family (`i8`/`i16`/`i32`/`u8`/... ) is out of scope —

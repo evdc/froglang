@@ -114,34 +114,34 @@ fn index_of_found_and_not_found() {
 #[test]
 fn to_int_to_float_to_bool_ok_and_err() {
     let mut s = FrogState::with_stdlib().unwrap();
-    let (v, _) = s.eval("let r = to_int(\"42\")\nif r is Int then r else -1").unwrap();
+    let (v, _) = s.eval("let r = Int(\"42\")\nif r is Int then r else -1").unwrap();
     assert_eq!(int(&v), 42);
-    let (v, _) = s.eval("let r = to_int(\"nope\")\nif r is Int then r else -1").unwrap();
+    let (v, _) = s.eval("let r = Int(\"nope\")\nif r is Int then r else -1").unwrap();
     assert_eq!(int(&v), -1);
 
-    let (v, _) = s.eval("let r = to_bool(\"true\")\nif r is Bool then r else false").unwrap();
+    let (v, _) = s.eval("let r = Bool(\"true\")\nif r is Bool then r else false").unwrap();
     assert!(boolean(&v));
-    let (v, _) = s.eval("let r = to_bool(\"nope\")\nif r is Bool then r else false").unwrap();
+    let (v, _) = s.eval("let r = Bool(\"nope\")\nif r is Bool then r else false").unwrap();
     assert!(!boolean(&v));
 }
 
 #[test]
 fn round_trip_conversions() {
     let mut s = FrogState::with_stdlib().unwrap();
-    assert_eq!(string(&s.eval("int_to_str(42)").unwrap().0), "42");
-    assert_eq!(string(&s.eval("float_to_str(3.5)").unwrap().0), "3.5");
-    assert_eq!(string(&s.eval("bool_to_str(true)").unwrap().0), "true");
+    assert_eq!(string(&s.eval("Str(42)").unwrap().0), "42");
+    assert_eq!(string(&s.eval("Str(3.5)").unwrap().0), "3.5");
+    assert_eq!(string(&s.eval("Str(true)").unwrap().0), "true");
 }
 
-/// `float_to_str` used to go through Rust's `Display` (`"1"`, `"NaN"`),
+/// `Str(f)` used to go through Rust's `Display` (`"1"`, `"NaN"`),
 /// disagreeing with `print`'s own frog-notation formatting (`"1.0"`,
 /// `"nan"`) — see `crate::notation`. Both go through the same formatter now.
 #[test]
 fn float_to_str_matches_frog_notation() {
     let mut s = FrogState::with_stdlib().unwrap();
-    assert_eq!(string(&s.eval("float_to_str(1.0)").unwrap().0), "1.0");
-    assert_eq!(string(&s.eval("float_to_str(1.0 / 0.0)").unwrap().0), "inf");
-    assert_eq!(string(&s.eval("float_to_str(0.0 / 0.0)").unwrap().0), "nan");
+    assert_eq!(string(&s.eval("Str(1.0)").unwrap().0), "1.0");
+    assert_eq!(string(&s.eval("Str(1.0 / 0.0)").unwrap().0), "inf");
+    assert_eq!(string(&s.eval("Str(0.0 / 0.0)").unwrap().0), "nan");
 }
 
 /// `slice`'s `ErrMsg` and its `Ok` value are both `Str`-shaped
@@ -169,7 +169,7 @@ fn stdlib_str_functions_chain() {
          let c = split(\"x,y,z\", \",\").join(\"-\")\n\
          let d = index_of(c, \"y\")\n\
          let e = if d is Int then d else -1\n\
-         b + \"/\" + c + \"/\" + int_to_str(e)"
+         b + \"/\" + c + \"/\" + Str(e)"
     ).unwrap();
     assert_eq!(string(&v), "HI/x-y-z/2");
 }

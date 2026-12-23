@@ -100,8 +100,24 @@ print(alice.email)  // none
 Bidirectional type checker with unification, over a dedicated type-expression grammar
 (`List<T>`, unions, optionals, function types are spellable in every annotation site).
 
-**Primitive types:** `Int`, `Float`, `Bool`, `Str`, `None`, `Never` (the bottom type — the
+**Primitive types:** `Int`, `Float`, `Bool`, `Byte`, `Str`, `None`, `Never` (the bottom type — the
 type of `return`, `panic`, and any expression that never produces a value)
+
+**`Byte`** is an unsigned 8-bit integer, one byte each in a list. It widens to `Int`, where all
+arithmetic on it is done, so `let n = a + b` is an `Int` and can't overflow. `let c: Byte = a + b`
+checks the result and aborts if it is over 255 or negative. An integer literal is a `Byte` where one is expected,
+checked at compile time (`let b: Byte = 65`); any other `Int` needs `Byte(n)`. See `plans/LAYOUT.md`.
+
+**Conversions** are spelled as the target type: `Int("3")`, or `s.trim().Int()` in a chain. One that
+can't fail returns the plain type, and one that can returns a union with `ErrMsg`:
+
+| | from | result |
+|---|---|---|
+| `Int(x)` | `Byte` / `Str` | `Int` / `Int \| ErrMsg` |
+| `Float(x)` | `Int`, `Byte` / `Str` | `Float` / `Float \| ErrMsg` |
+| `Bool(x)` | `Str` | `Bool \| ErrMsg` |
+| `Byte(x)` | an integer literal / any other `Int` | `Byte`, checked at compile time / `Byte \| ErrMsg` |
+| `Str(x)` | anything with `Show` | `Str`, the same text as `"${x}"` |
 
 **Compound types:**
 - `(T1, T2 -> R)` — function types, inferred for lambdas, checked against annotations. The
@@ -320,7 +336,7 @@ forward declarations in user code.
 
 Supported in codegen:
 - All arithmetic, comparison, and logical operators on `Int`, `Float`, and `Bool`
-- `Int` → `Float` widening coercion at use sites
+- `Int` → `Float`, `Byte` → `Int` and `Byte` → `Float` widening coercion at use sites
 - Let bindings and variable references
 - Named and anonymous functions, including mutual recursion
 - Function calls (direct and via value)
@@ -434,7 +450,7 @@ need no coordination — each owns its heap and JIT module (Lua model, no GIL).
 use froglang_core::{frog_fn, state::FrogState};
 
 #[frog_fn]
-fn shout(s: String) -> String {
+fn shout(s: &str) -> String {
     format!("{}!", s.to_uppercase())
 }
 
@@ -443,7 +459,8 @@ let (value, _) = state.eval(r#"shout("hi")"#)?;
 ```
 
 Parameter and return types must implement `FromFrog`/`ToFrog` (`froglang_core::host`) —
-implemented for `Int`/`Float`/`Bool`/`None`/`Str`/`List<T>`/`Dict<K,V>`/`Option<T>`/`Result<T,E>`,
+implemented for `Int`/`Float`/`Bool`/`Byte` (`u8`)/`None`/`Str`/`List<T>` (a `List<Byte>` can be
+borrowed as `&[u8]`)/`Dict<K,V>`/`Option<T>`/`Result<T,E>`,
 and for an arbitrary struct or (inline, ≤ 6-variant) nominal union via `#[derive(FrogData)]`/
 `#[derive(FrogUnion)]`:
 
@@ -459,6 +476,9 @@ fn manhattan(p: Point) -> i64 { p.x.abs() + p.y.abs() }
 let mut state = FrogState::builder().data::<Point>().func(manhattan_host()).build()?;
 let (value, _) = state.eval("manhattan(Point(x=-3, y=4))")?;
 ```
+
+A host function borrows its arguments for the length of the call, so take `&str` (or `Vec<&str>`)
+to read a `Str` in place; `String` works too, and copies it.
 
 A boxed (self-referential or wider) nominal union isn't supported by the derive yet.
 
@@ -499,11 +519,9 @@ clusters — full Unicode segmentation is out of scope for a minimal stdlib.
 | `contains(s, pat)` / `starts_with(s, pat)` / `ends_with(s, pat)` | `(Str, Str) -> Bool` | |
 | `index_of(s, pat)` | `(Str, Str) -> Int \| ErrMsg` | first byte offset, or `Err` if absent |
 | `chars(s)` | `Str -> List<Str>` | one codepoint per element |
-| `to_int(s)` / `to_float(s)` / `to_bool(s)` | `Str -> Int\|ErrMsg` / `Str -> Float\|ErrMsg` / `Str -> Bool\|ErrMsg` | |
-| `int_to_str(n)` / `float_to_str(f)` / `bool_to_str(b)` | `_ -> Str` | infallible |
 
 Every one of these works as a method too (UFCS: `x.f(...)` resolves to any free function whose
-first parameter accepts `typeof(x)`, no trait/impl machinery involved) — `"3".to_int()`,
+first parameter accepts `typeof(x)`, no trait/impl machinery involved) — `s.trim()`,
 `"  hi  ".trim()`, `["a","b"].join("-")`.
 
 **File and stdio functions** — blocking, thin wrappers over `std::fs`/`std::io`. `plans/CONCURRENCY.md`
@@ -670,7 +688,7 @@ Roughly in priority order:
   previously the top blocker for `Dict`/`Map` and for self-hosting; see "Embedding" below.
 - ~~**`Dict`/`Map`**~~ — **done**: `["key": value]` literal (`[:]` empty), backed by a
   `hashbrown`-based `FrogDict` swappable via `FrogStateBuilder::dict_backend`. `Int`/`Float`/
-  `Bool`/`Str` keys only for now (a new structural `Trait::Hash`, deliberately narrower than
+  `Bool`/`Byte`/`Str` keys only for now (a new structural `Trait::Hash`, deliberately narrower than
   `Eq`/`Show` — there's no runtime polymorphic hashing to widen it to compound keys with).
   Indexing, `.get`, `k in d`, `==`, `len`, mutation, `.keys()`/`.values()`/`for`, `.remove`,
   and `repr`/`read`/JSON round-trip all ship (`tests/test_dict.rs`).

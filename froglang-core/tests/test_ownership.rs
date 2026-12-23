@@ -255,3 +255,34 @@ print(len(vs))
 "#;
     assert_eq!(run(src), "2\n");
 }
+
+/// A name read in two branches is one SSA value in both. The first branch's
+/// last use used to leave it marked as owned by the statement, so the second
+/// kept its own reads without copying them: here, both arguments of `keep` were
+/// one string, freed twice. Found by `test_views_fuzz.rs`.
+#[test]
+fn a_last_use_in_one_branch_does_not_own_the_name_in_its_sibling() {
+    let prelude = r#"data C is Red | Green | Blue
+func mk(s: Str): Str = s + "."
+func keep(a: Str, b: Str): Str = { let l = [a, b]
+ l[0] + l[1] }
+"#;
+    for (body, want) in [
+        (r#"if s == "a" then mk(s) else keep(s, s)"#, "s1s1"),
+        (r#"if s == "a" then "k" else if s == "b" then mk(s) else keep(s, s)"#, "s1s1"),
+        (r#"{ let l = if s == "a" then [mk(s)] else [s, s]
+ l[0] + l[1] }"#, "s1s1"),
+        (r#"{ let c = if s == "a" then Red else Blue
+ match c {
+  is Red then mk(s)
+  is Green then mk(s)
+  is Blue then keep(s, s)
+ } }"#, "s1s1"),
+        (r#"{ let b = s == "a" and mk(s) == "q"
+ if b then "y" else "n" }"#, "n"),
+        (r#"if s == "a" or keep(s, s) == "s1s1" then "y" else "n""#, "y"),
+    ] {
+        let src = format!("{prelude}func go(): Str = {{ let s = \"s\" + \"1\"\n {body} }}\nprint(go())\n");
+        assert_eq!(run(&src), format!("{want}\n"), "{body}");
+    }
+}

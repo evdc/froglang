@@ -414,7 +414,7 @@ fn a_captured_list_is_read_through_its_parameter() {
 fn a_captured_str_is_reused_across_a_loop() {
     assert_eq!(
         run("let prefix = \"item-\"\n\
-                       func label(n: Int): Str = prefix + int_to_str(n)\n\
+                       func label(n: Int): Str = prefix + Str(n)\n\
                        for i in 0..3 do print(label(i))"),
         "item-0\nitem-1\nitem-2\n",
     );

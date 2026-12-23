@@ -140,7 +140,7 @@ fn lower_checked_or_exit(
         println!("Type error: {}", froglang_core::diagnostics::render_span(&filename, &source, e.span, &e.item.msg));
         process::exit(1);
     };
-    let mut typed = match tc.check_and_lower(ast) {
+    let mut typed = match tc.check_and_lower_entry(ast) {
         Ok(typed) => typed,
         Err(e)    => exit_with(e),
     };

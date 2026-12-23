@@ -102,7 +102,7 @@ sites but zero grammar work. Prefer operators.)
 
 ### G4 — lexer ergonomics: `ord`/`chr` and string ordering
 `stdlib/str.rs` has `chars` (→ `List<Str>` of one-char strings), `slice`, `index_of`, `split`,
-`to_int`. A lexer classifies characters; doing it via single-char-string equality is workable but
+`Int(s)`. A lexer classifies characters; doing it via single-char-string equality is workable but
 slow and clumsy. **Add** `ord(s: Str) -> Int` / `chr(n: Int) -> Str` (first codepoint / from
 codepoint) and confirm/enable `<`/`>` on `Str` (lexicographic) so `"a" <= c and c <= "z"` works.
 Not strictly blocking — a charset-`index_of` workaround exists — but cheap and it makes the lexer

@@ -37,32 +37,22 @@ pub struct FrogStr {
 
 // ── FrogList — mutable, separate data buffer ──────────────────────────────────
 //
-// Elements occupy `stride` consecutive `i64` slots each (`stride == 1` for
-// every non-struct element type — this degenerates to the list's old flat
-// one-slot-per-element layout exactly). `len`/`cap` are raw *slot* counts,
-// not element counts — `frog_list_len` (ffi.rs) divides by `stride` to
-// report the element count callers actually want; `frog_list_push`
-// (ffi.rs) is unchanged and simply keeps appending one raw slot at a time,
-// which is exactly right since codegen always pushes a struct element's
-// `stride` leaf values back-to-back in one go.
-//
-// `ptr_mask` marks which of the `stride` per-element slot offsets are heap
-// pointers (bit `i` set => offset `i` within each element block is a
-// pointer) — `Heap::for_each_slot` consults this once per element block
-// to find what the list owns.
+// Elements are `size` bytes each, back to back in `data`, laid out by
+// `crate::layout::ElemLayout`. `len` and `cap` count elements. The first `ptrs`
+// words of an element are its pointer columns, which is all that drop and
+// clone need to know about what it holds (`Heap::for_each_slot`).
 #[repr(C)]
 pub struct FrogList {
     pub header:   ObjHeader,
     pub len:      u32,
     pub cap:      u32,
-    pub stride:   u32,
-    /// Bit `i` set means slot `i` within each element block is a pointer
-    /// column: drop and clone read it and apply the uniform
-    /// `is_heap_ptr`/`heap_ptr` rule (see "Word encoding" below). Columns
-    /// that hold raw scalars are left clear, since a raw `Int` has no tag
-    /// bits and could otherwise be mistaken for an address.
-    pub ptr_mask: u64,
-    pub data:     *mut i64,
+    /// Bytes per element, never 0. A multiple of 8 when `ptrs` is not 0.
+    pub size:     u32,
+    /// Leading words of each element that can own an object. Drop and clone
+    /// read them and apply the uniform `is_heap_ptr`/`heap_ptr` rule (see
+    /// "Word encoding" below).
+    pub ptrs:     u32,
+    pub data:     *mut u8,
 }
 
 // ── FrogVariant — immutable, inline payload immediately after the struct ──────
@@ -75,8 +65,7 @@ pub struct FrogList {
 // fields (flattened, in declared order) followed by this member's own
 // fields (flattened, in declared order) — see
 // `codegen::enum_field_leaf_types`. `ptr_mask` marks which payload slots
-// are heap pointers, exactly like `FrogList::ptr_mask` but one bit per
-// slot directly (no `stride` — a variant is always exactly one "element").
+// are heap pointers, one bit per slot.
 #[repr(C)]
 pub struct FrogVariant {
     pub header:   ObjHeader,
@@ -105,8 +94,7 @@ pub struct FrogVariant {
 // deferred widening) share one entry layout.
 //
 // `ptr_mask` marks pointer columns across one whole entry (key columns
-// first, then value columns) — same convention as `FrogList::ptr_mask`,
-// one bit per `stride` slot rather than one bit per element.
+// first, then value columns), one bit per slot.
 //
 // `index` is a type-erased `Box<Box<dyn runtime::dict::DictIndex>>` — see
 // `runtime::dict::dict_index_mut`/`dict_index_set` for the only sound way
@@ -567,14 +555,11 @@ impl Heap {
             ObjKind::Str => {}
             ObjKind::List => {
                 let list = obj as *mut FrogList;
-                let mask = (*list).ptr_mask;
-                if mask == 0 { return; }
-                let stride = ((*list).stride as usize).max(1);
-                for i in 0..((*list).len as usize / stride) {
-                    for bit in 0..stride {
-                        if mask & (1u64 << bit) == 0 { continue; }
-                        f((*list).data.add(i * stride + bit));
-                    }
+                let ptrs = (*list).ptrs as usize;
+                if ptrs == 0 { return; }
+                for i in 0..(*list).len as usize {
+                    let elem = Self::list_elem(list, i) as *mut i64;
+                    for k in 0..ptrs { f(elem.add(k)); }
                 }
             }
             ObjKind::Dict => {
@@ -602,6 +587,19 @@ impl Heap {
         }
     }
 
+    /// The address of element `i` of `list`, which must be within `cap`.
+    #[inline]
+    pub(crate) unsafe fn list_elem(list: *const FrogList, i: usize) -> *mut u8 {
+        (*list).data.add(i * (*list).size as usize)
+    }
+
+    /// The bytes behind a list's `data`: `cap` elements, rounded up to whole
+    /// words, which is what the allocator deals in.
+    #[inline]
+    fn list_data_size(cap: usize, size: usize) -> usize {
+        words_for(cap * size) * 8
+    }
+
     /// Free a single object; returns the number of bytes freed. The
     /// blocks go onto `free_lists` for reuse rather than back to the system
     /// allocator — see `free_bytes`. The byte counts returned here are the
@@ -620,15 +618,12 @@ impl Heap {
             }
             ObjKind::List => {
                 let list_ptr = obj as *mut FrogList;
-                let cap = (*list_ptr).cap as usize;
-                let data_size = cap * std::mem::size_of::<i64>();
+                let data_size = Self::list_data_size((*list_ptr).cap as usize, (*list_ptr).size as usize);
                 let list_size = words_for(std::mem::size_of::<FrogList>()) * 8;
                 heap_trace!("free {:p} List {} bytes", obj, list_size + data_size);
-                let data = (*list_ptr).data as *mut u8;
+                let data = (*list_ptr).data;
                 self.free_bytes(obj as *mut u8, list_size);
-                if cap > 0 {
-                    self.free_bytes(data, data_size);
-                }
+                self.free_bytes(data, data_size);
                 list_size + data_size
             }
             ObjKind::Variant => {
@@ -695,23 +690,19 @@ impl Heap {
         ptr
     }
 
-    /// Allocate a heap FrogList with room for `cap` elements, each
-    /// `stride` `i64` slots wide (`stride == 1` for every non-struct element
-    /// type). `ptr_mask` marks which of the `stride` per-element slot
-    /// offsets are heap pointers — see `FrogList`'s doc comment.
-    /// The data buffer is separately allocated (not an object of its own).
-    pub fn alloc_list(&mut self, cap: usize, stride: usize, ptr_mask: u64) -> *mut FrogList {
-        // A zero-wide element doesn't mean anything (every caller already
-        // computes stride as a leaf/slot count, which is at least 1 for any
-        // real type — see `struct_fields`, `FromFrog`/`ToFrog::SLOTS`).
-        // Rejecting it here, rather than silently clamping to 1 as before,
-        // turns a future stride-computation bug into a clear panic instead
-        // of a list quietly built with the wrong element width.
-        assert!(stride > 0, "alloc_list: stride must be nonzero");
-        let actual_elem_cap = cap.max(1);
-        let slot_cap = actual_elem_cap * stride;
-        let data_size = slot_cap * std::mem::size_of::<i64>();
-        let data = self.alloc_bytes(data_size) as *mut i64;
+    /// Allocate an empty list with room for at least `cap` elements of `size`
+    /// bytes, whose first `ptrs` words are pointer columns
+    /// (`layout::ElemLayout`). The data buffer is a separate allocation, not an
+    /// object of its own.
+    pub fn alloc_list(&mut self, cap: usize, size: usize, ptrs: usize) -> *mut FrogList {
+        // `ElemLayout` never produces a zero size, so this is a caller that
+        // computed one some other way.
+        assert!(size > 0, "alloc_list: elements must have a size");
+        debug_assert!(ptrs == 0 || (size % 8 == 0 && ptrs * 8 <= size), "alloc_list: {ptrs} pointers in {size} bytes");
+        let data_size = Self::list_data_size(cap.clamp(1, u32::MAX as usize), size);
+        // Rounding up to a word can leave room for more narrow elements.
+        let cap = (data_size / size).min(u32::MAX as usize);
+        let data = self.alloc_bytes(data_size);
 
         let list_size = words_for(std::mem::size_of::<FrogList>()) * 8;
         let ptr = self.alloc_bytes(list_size) as *mut FrogList;
@@ -719,9 +710,9 @@ impl Heap {
         unsafe {
             (*ptr).header = ObjHeader { kind: ObjKind::List };
             (*ptr).len        = 0;
-            (*ptr).cap        = slot_cap as u32;
-            (*ptr).stride     = stride as u32;
-            (*ptr).ptr_mask   = ptr_mask;
+            (*ptr).cap        = cap as u32;
+            (*ptr).size       = size as u32;
+            (*ptr).ptrs       = ptrs as u32;
             (*ptr).data       = data;
         }
 
@@ -732,10 +723,27 @@ impl Heap {
         ptr
     }
 
+    /// Make room for at least one more element in `list`, doubling its buffer.
+    ///
+    /// # Safety
+    /// `list` must be a live list of this heap.
+    pub(crate) unsafe fn grow_list(&mut self, list: *mut FrogList) {
+        let (cap, size) = ((*list).cap as usize, (*list).size as usize);
+        // `cap` is a `u32`; doubling past that would silently truncate and
+        // leave the list claiming capacity it doesn't have.
+        if cap > u32::MAX as usize / 2 {
+            super::ffi::frog_abort(format_args!("list grew past the maximum length of {} elements", u32::MAX));
+        }
+        let (old_size, new_size) = (Self::list_data_size(cap, size), Self::list_data_size(cap * 2, size));
+        (*list).data = self.grow_buffer((*list).data, old_size, new_size);
+        (*list).cap = (cap * 2) as u32;
+        self.bytes_allocated += new_size - old_size;
+    }
+
     /// Allocate a `FrogVariant` with `nslots` `i64` payload slots,
     /// zero-initialized (so dropping one whose fields are still being
     /// computed never follows garbage through an as-yet-unwritten slot). `ptr_mask` marks which
-    /// slots are heap pointers, exactly like `alloc_list`'s.
+    /// slots are heap pointers.
     pub fn alloc_variant(&mut self, tag: u32, nslots: usize, ptr_mask: u64) -> *mut FrogVariant {
         let struct_size = std::mem::size_of::<FrogVariant>();
         let data_size = nslots * std::mem::size_of::<i64>();
@@ -773,7 +781,7 @@ impl Heap {
     /// Allocate a heap, empty `FrogDict` with room for `cap` entries,
     /// each `kstride + vstride` `i64` slots wide. `ptr_mask` marks
     /// scannable columns across one whole entry (key columns first, then
-    /// value columns), exactly `alloc_list`'s convention. The entries
+    /// value columns), one bit per slot. The entries
     /// buffer is separately allocated (not an object of its own), and a fresh empty
     /// index is built from `self.dict_backend` — see `FrogDict`'s doc
     /// comment for why the index is stored double-boxed.
@@ -856,7 +864,7 @@ impl Heap {
     unsafe fn has_slots(obj: *mut ObjHeader) -> bool {
         match (*obj).kind {
             ObjKind::Str => false,
-            ObjKind::List => (*(obj as *mut FrogList)).ptr_mask != 0,
+            ObjKind::List => (*(obj as *mut FrogList)).ptrs != 0,
             ObjKind::Dict => (*(obj as *mut FrogDict)).ptr_mask != 0,
             ObjKind::Variant => (*(obj as *mut FrogVariant)).ptr_mask != 0,
         }
@@ -873,12 +881,9 @@ impl Heap {
             }
             ObjKind::List => {
                 let src = obj as *mut FrogList;
-                let stride = ((*src).stride as usize).max(1);
-                let len = (*src).len as usize;
-                let new_list = self.alloc_list((len / stride).max(1), stride, (*src).ptr_mask);
-                if len > 0 {
-                    std::ptr::copy_nonoverlapping((*src).data, (*new_list).data, len);
-                }
+                let (len, size) = ((*src).len as usize, (*src).size as usize);
+                let new_list = self.alloc_list(len, size, (*src).ptrs as usize);
+                std::ptr::copy_nonoverlapping((*src).data, (*new_list).data, len * size);
                 (*new_list).len = len as u32;
                 new_list as *mut ObjHeader
             }
@@ -969,14 +974,39 @@ mod tests {
 
     // ── Arenas ───────────────────────────────────────────────────────────────
 
-    /// A list of `n` strings, as an owning tree (`ptr_mask` 1).
+    /// A list of `n` strings, as an owning tree (one pointer per element).
     fn str_list(h: &mut Heap, n: usize) -> *mut FrogList {
-        let list = h.alloc_list(n, 1, 1);
+        let list = h.alloc_list(n, 8, 1);
         for i in 0..n {
             let s = h.alloc_str(format!("item {i}").as_bytes());
-            unsafe { *(*list).data.add(i) = s as i64; (*list).len += 1; }
+            unsafe { *(Heap::list_elem(list, i) as *mut i64) = s as i64; (*list).len += 1; }
         }
         list
+    }
+
+    /// Element `i` of a list of one-word elements.
+    unsafe fn word(list: *mut FrogList, i: usize) -> i64 { *(Heap::list_elem(list, i) as *const i64) }
+
+    #[test]
+    fn a_list_of_bytes_grows_and_returns_every_byte_it_took() {
+        let mut h = Heap::new();
+        let list = h.alloc_list(3, 1, 0);
+        unsafe {
+            // Rounded up to the word it takes anyway.
+            assert_eq!((*list).cap, 8);
+            for i in 0..1000 {
+                if (*list).len == (*list).cap { h.grow_list(list); }
+                *Heap::list_elem(list, i) = i as u8;
+                (*list).len += 1;
+            }
+            assert_eq!(h.bytes_allocated, std::mem::size_of::<FrogList>() + 1024);
+            let copy = h.clone_obj(list as *mut ObjHeader) as *mut FrogList;
+            assert_eq!((*copy).len, 1000);
+            assert!((0..1000).all(|i| *Heap::list_elem(copy, i) == i as u8));
+            h.drop_word(copy as i64);
+        }
+        h.drop_word(list as i64);
+        assert_eq!((h.live_objects(), h.bytes_allocated), (0, 0));
     }
 
     #[test]
@@ -990,7 +1020,7 @@ mod tests {
         // A drop in an arena is a no-op, and the objects stay readable.
         h.drop_word(list as i64);
         assert_eq!(h.live_objects(), live + 11);
-        unsafe { assert_eq!(frog_str_as_str(*(*list).data as *const FrogStr), "item 0"); }
+        unsafe { assert_eq!(frog_str_as_str(word(list, 0) as *const FrogStr), "item 0"); }
         h.arena_evac_begin();
         h.arena_release();
         assert_eq!((h.bytes_allocated, h.live_objects()), (bytes, live));
@@ -1033,11 +1063,11 @@ mod tests {
         let mut h = Heap::new();
         ACTIVE_HEAP.with(|p| p.set(&mut h as *mut Heap));
         h.arena_enter();
-        let list = h.alloc_list(1, 1, 0);
-        for i in 0..1000 { crate::runtime::ffi::frog_list_push(list as i64, i); }
+        let list = h.alloc_list(1, 8, 0);
+        for i in 0..1000 { crate::runtime::ffi::push_word(list as i64, i); }
         unsafe {
             assert_eq!((*list).len, 1000);
-            assert_eq!(*(*list).data.add(999), 999);
+            assert_eq!(word(list, 999), 999);
         }
         h.arena_evac_begin();
         h.arena_release();
@@ -1060,7 +1090,7 @@ mod tests {
         assert_eq!(h.live_objects(), live_inner - 6 + 6);
         unsafe {
             assert_eq!((*copy).len, 5);
-            assert_eq!(frog_str_as_str(*(*copy).data.add(4) as *const FrogStr), "item 4");
+            assert_eq!(frog_str_as_str(word(copy, 4) as *const FrogStr), "item 4");
         }
         let _ = outer_list;
         h.arena_evac_begin();

@@ -275,19 +275,15 @@ pub extern "C" fn frog_str_join(list: i64, sep: i64) -> i64 {
 // ── List operations ───────────────────────────────────────────────────────────
 
 #[no_mangle]
-pub extern "C" fn frog_alloc_list(cap: i64, stride: i64, ptr_mask: i64) -> i64 {
+pub extern "C" fn frog_alloc_list(cap: i64, size: i64, ptrs: i64) -> i64 {
     with_heap(|heap| {
-        heap.alloc_list(cap as usize, stride as usize, ptr_mask as u64) as i64
+        heap.alloc_list(cap as usize, size as usize, ptrs as usize) as i64
     })
 }
 
 #[no_mangle]
 pub extern "C" fn frog_list_len(list: i64) -> i64 {
-    unsafe {
-        let list_ptr = list as *const FrogList;
-        let stride = ((*list_ptr).stride as i64).max(1);
-        (*list_ptr).len as i64 / stride
-    }
+    unsafe { (*(list as *const FrogList)).len as i64 }
 }
 
 /// Terminate the process with a diagnostic. Called for an out-of-range list
@@ -300,8 +296,15 @@ pub extern "C" fn frog_list_len(list: i64) -> i64 {
 /// cannot be safely unwound through — it would corrupt the stack rather than
 /// produce a clean error. `process::exit` never unwinds, so it's the only
 /// safe way out of this call frame.
-fn frog_index_out_of_bounds(idx: i64, len: i64) -> ! {
+#[no_mangle]
+pub extern "C" fn frog_index_out_of_bounds(idx: i64, len: i64) -> ! {
     frog_abort(format_args!("index {} out of bounds for list of length {}", idx, len));
+}
+
+/// `Byte` arithmetic whose result doesn't fit where it is being put.
+#[no_mangle]
+pub extern "C" fn frog_byte_overflow(n: i64) -> ! {
+    frog_abort(format_args!("{} doesn't fit in a Byte, which holds 0 to 255", n));
 }
 
 /// Terminate the process with `msg` — the single exit point every froglang
@@ -357,49 +360,35 @@ fn resolve_index(idx: i64, len: i64) -> usize {
     real_idx as usize
 }
 
-/// Read one raw `i64` slot at `field_offset` within element `idx`.
-/// `field_offset` is always `0` for a scalar (non-struct) element type —
-/// see `struct_fields` in `codegen/mod.rs`, which computes it for each
-/// leaf of a struct-typed element.
+/// Read word `word` of element `idx`. An element narrower than a word (a
+/// `Bool` or `Byte`) reads as its zero-extended value, so for a one-leaf element
+/// type word 0 is always the element's wire value. For any other, which word
+/// holds which leaf is `layout::ElemLayout`'s business.
 #[no_mangle]
-pub extern "C" fn frog_list_get(list: i64, idx: i64, field_offset: i64) -> i64 {
+pub extern "C" fn frog_list_get(list: i64, idx: i64, word: i64) -> i64 {
     unsafe {
-        let list_ptr = list as *const FrogList;
-        let stride = ((*list_ptr).stride as i64).max(1);
-        let elem_len = (*list_ptr).len as i64 / stride;
-        let real_idx = resolve_index(idx, elem_len);
-        let slot = real_idx as i64 * stride + field_offset;
-        *(*list_ptr).data.add(slot as usize)
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn frog_list_set(list: i64, idx: i64, field_offset: i64, val: i64) {
-    unsafe {
-        let list_ptr = list as *mut FrogList;
-        let stride = ((*list_ptr).stride as i64).max(1);
-        let elem_len = (*list_ptr).len as i64 / stride;
-        let real_idx = resolve_index(idx, elem_len);
-        let slot = real_idx as i64 * stride + field_offset;
-        *(*list_ptr).data.add(slot as usize) = val;
+        let list = list as *const FrogList;
+        let elem = Heap::list_elem(list, resolve_index(idx, (*list).len as i64));
+        let size = (*list).size as usize;
+        if size >= 8 { return *(elem as *const i64).add(word as usize); }
+        let mut out = [0u8; 8];
+        std::ptr::copy_nonoverlapping(elem, out.as_mut_ptr(), size);
+        i64::from_le_bytes(out)
     }
 }
 
 /// Remove element `idx` (negative counts from the end, out of range aborts),
-/// shifting the elements after it down one place. The element's slots are
+/// shifting the elements after it down one place. What the element holds is
 /// not dropped: the caller has already read them out and owns them now
 /// (`__list_take`, the move-out half of `pop`/`remove` on a `List`).
 #[no_mangle]
 pub extern "C" fn frog_list_remove_at(list: i64, idx: i64) {
     unsafe {
         let list_ptr = list as *mut FrogList;
-        let stride = ((*list_ptr).stride as i64).max(1) as usize;
-        let len = (*list_ptr).len as usize;
-        let real_idx = resolve_index(idx, (len / stride) as i64);
-        let at = real_idx * stride;
-        let data = (*list_ptr).data;
-        std::ptr::copy(data.add(at + stride), data.add(at), len - at - stride);
-        (*list_ptr).len = (len - stride) as u32;
+        let (len, size) = ((*list_ptr).len as usize, (*list_ptr).size as usize);
+        let at = resolve_index(idx, len as i64);
+        std::ptr::copy(Heap::list_elem(list_ptr, at + 1), Heap::list_elem(list_ptr, at), (len - at - 1) * size);
+        (*list_ptr).len = (len - 1) as u32;
     }
 }
 
@@ -421,24 +410,17 @@ fn clamp_bound(idx: i64, len: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn frog_list_slice(list: i64, start: i64, end: i64) -> i64 {
     let list_ptr = list as *const FrogList;
-    let (stride, ptr_mask) = unsafe { ((*list_ptr).stride as i64, (*list_ptr).ptr_mask) };
-    let stride = stride.max(1);
-    let elem_len = unsafe { (*list_ptr).len as i64 } / stride;
+    let (len, size, ptrs) = unsafe { ((*list_ptr).len as i64, (*list_ptr).size as usize, (*list_ptr).ptrs as usize) };
 
-    let s = if start == i64::MIN { 0 } else { clamp_bound(start, elem_len) };
-    let e = if end == i64::MAX { elem_len } else { clamp_bound(end, elem_len) };
-    let e = e.max(s);
-    let slice_elems = (e - s) as usize;
-    let slice_slots = slice_elems * stride as usize;
+    let s = if start == i64::MIN { 0 } else { clamp_bound(start, len) };
+    let e = if end == i64::MAX { len } else { clamp_bound(end, len) };
+    let count = (e.max(s) - s) as usize;
 
     with_heap(|heap| {
-        let new_list = heap.alloc_list(slice_elems.max(1), stride as usize, ptr_mask);
+        let new_list = heap.alloc_list(count, size, ptrs);
         unsafe {
-            (*new_list).len = slice_slots as u32;
-            if slice_slots > 0 {
-                let src = (*list_ptr).data.add(s as usize * stride as usize);
-                std::ptr::copy_nonoverlapping(src, (*new_list).data, slice_slots);
-            }
+            (*new_list).len = count as u32;
+            std::ptr::copy_nonoverlapping(Heap::list_elem(list_ptr, s as usize), (*new_list).data, count * size);
         }
         new_list as i64
     })
@@ -500,33 +482,23 @@ pub extern "C" fn frog_drop_shallow(w: i64) {
     with_heap(|heap| unsafe { heap.free_shallow(super::heap::heap_ptr(w)) });
 }
 
+/// Make room for one more element (`Heap::grow_list`). Codegen writes the element
+/// itself, since only it knows the layout.
 #[no_mangle]
-pub extern "C" fn frog_list_push(list: i64, val: i64) -> i64 {
-    with_heap(|heap| {
-        let list_ptr = list as *mut FrogList;
-        unsafe {
-            if (*list_ptr).len == (*list_ptr).cap {
-                let old_cap = (*list_ptr).cap as usize;
-                // `cap` is a `u32`; doubling past that would silently
-                // truncate and leave the list claiming capacity it doesn't
-                // have. There is no error path out of JIT code, so abort.
-                let new_cap = old_cap * 2;
-                if new_cap > u32::MAX as usize {
-                    frog_abort(format_args!("list grew past the maximum length of {} elements", u32::MAX));
-                }
-                let old_size = old_cap * std::mem::size_of::<i64>();
-                let new_size = new_cap * std::mem::size_of::<i64>();
-                let new_data = heap.grow_buffer((*list_ptr).data as *mut u8, old_size, new_size) as *mut i64;
-                (*list_ptr).data = new_data;
-                (*list_ptr).cap = new_cap as u32;
-                heap.bytes_allocated += new_size - old_size;
-            }
-            let idx = (*list_ptr).len as usize;
-            *(*list_ptr).data.add(idx) = val;
-            (*list_ptr).len += 1;
-        }
-        list
-    })
+pub extern "C" fn frog_list_grow(list: i64) {
+    with_heap(|heap| unsafe { heap.grow_list(list as *mut FrogList) });
+}
+
+/// Append a one-word element, as codegen's `push_element` would.
+#[cfg(test)]
+pub(crate) fn push_word(list: i64, val: i64) {
+    unsafe {
+        let l = list as *mut FrogList;
+        assert_eq!((*l).size, 8);
+        if (*l).len == (*l).cap { frog_list_grow(list); }
+        *(Heap::list_elem(l, (*l).len as usize) as *mut i64) = val;
+        (*l).len += 1;
+    }
 }
 
 /// Materialize `start..end` (end-exclusive) as a freshly-allocated
@@ -537,11 +509,11 @@ pub extern "C" fn frog_range(start: i64, end: i64) -> i64 {
     let len = if end > start { (end - start) as usize } else { 0 };
 
     with_heap(|heap| {
-        let list = heap.alloc_list(len.max(1), 1, 0);
+        let list = heap.alloc_list(len, 8, 0);
         unsafe {
             (*list).len = len as u32;
             for i in 0..len {
-                *(*list).data.add(i) = start + i as i64;
+                *(Heap::list_elem(list, i) as *mut i64) = start + i as i64;
             }
         }
         list as i64
@@ -650,10 +622,10 @@ mod tests {
 
     #[test]
     fn test_frog_list_push_and_get() {
-        let list = frog_alloc_list(2, 1, 0);
-        frog_list_push(list, 10);
-        frog_list_push(list, 20);
-        frog_list_push(list, 30);  // triggers realloc
+        let list = frog_alloc_list(2, 8, 0);
+        push_word(list, 10);
+        push_word(list, 20);
+        push_word(list, 30);  // triggers realloc
         assert_eq!(frog_list_len(list), 3);
         assert_eq!(frog_list_get(list, 0, 0), 10);
         assert_eq!(frog_list_get(list, 1, 0), 20);
@@ -698,12 +670,12 @@ mod tests {
 
     #[test]
     fn test_frog_str_join() {
-        // stride 1, ptr_mask 1: one pointer-typed slot per element — the
+        // One word per element, a pointer: the
         // `List<Str>` layout `desugar_notation`'s `List<T>` arm produces.
-        let list = frog_alloc_list(3, 1, 1);
+        let list = frog_alloc_list(3, 8, 1);
         for s in [&b"a"[..], &b"b"[..], &b"c"[..]] {
             let ptr = frog_alloc_str(s.as_ptr() as i64, s.len() as i64);
-            frog_list_push(list, ptr);
+            push_word(list, ptr);
         }
         let sep = b", ";
         let sep_ptr = frog_alloc_str(sep.as_ptr() as i64, sep.len() as i64);
@@ -712,7 +684,7 @@ mod tests {
 
     #[test]
     fn test_frog_str_join_empty_list_is_empty_string() {
-        let list = frog_alloc_list(0, 1, 1);
+        let list = frog_alloc_list(0, 8, 1);
         let sep = b", ";
         let sep_ptr = frog_alloc_str(sep.as_ptr() as i64, sep.len() as i64);
         assert_eq!(read_str(frog_str_join(list, sep_ptr)), "");

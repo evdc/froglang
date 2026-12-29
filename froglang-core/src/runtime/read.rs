@@ -238,6 +238,14 @@ pub extern "C" fn frog_read_int(node: i64) -> i64 {
 }
 
 #[no_mangle]
+pub extern "C" fn frog_read_byte(node: i64) -> u8 {
+    u8::try_from(frog_read_int(node)).unwrap_or_else(|_| {
+        with_node(node, |n| mark_failed_at("expected a Byte (0 to 255)", n.span.start));
+        0
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn frog_read_float(node: i64) -> f64 {
     use crate::frontend::expression::LiteralExpr;
     use crate::frontend::tokens::Token;

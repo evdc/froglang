@@ -235,6 +235,11 @@ pub enum Type {
     Int,
     Float,
     Bool,
+    /// An unsigned 8-bit integer (`plans/LAYOUT.md` §4). It widens to `Int`
+    /// and arithmetic on it is done there, so it only ever holds a value that
+    /// was checked to fit: a literal (`fit_literals`), or the result of `Byte(n)` or a checked narrowing
+    /// (`fit_byte`).
+    Byte,
     Str,
     Function { params: Vec<Type>, result: Box<Type> },
     /// Type variable with optional trait bounds.
@@ -297,6 +302,7 @@ impl Ord for Type {
                 Type::Union    (..)   => 7,
                 Type::Function { .. } => 8,
                 Type::TypeVar  { .. } => 9,
+                Type::Byte     => 10,
             }
         }
         rank(self).cmp(&rank(other)).then_with(|| match (self, other) {
@@ -546,6 +552,7 @@ impl Display for Type {
             Type::Int    => write!(f, "Int"),
             Type::Float  => write!(f, "Float"),
             Type::Bool   => write!(f, "Bool"),
+            Type::Byte   => write!(f, "Byte"),
             Type::Str    => write!(f, "Str"),
             Type::None   => write!(f, "None"),
             // Parenthesised, matching `Grammar::type_atom`'s only spelling of
@@ -590,7 +597,7 @@ impl Display for Type {
 pub fn widens_to(from: &Type, to: &Type) -> bool {
     matches!(
         (from, to),
-        (Type::Int, Type::Float)
+        (Type::Int, Type::Float) | (Type::Byte, Type::Int) | (Type::Byte, Type::Float)
         // Future: (Type::Int32, Type::Int64)
         //         (Type::Int32, Type::Float)
         //         (Type::Int64, Type::Float)
@@ -1129,7 +1136,7 @@ const COMPILER_PRELUDE: &str = include_str!("prelude.frog");
 /// froglang signatures: the same leaves and accessors the notation builders
 /// emit. Bound only in the prelude templates' own scope, never in user code's.
 fn prelude_runtime() -> Vec<(&'static str, Vec<Type>, Type)> {
-    use Type::{Bool, Float, Int, Str};
+    use Type::{Bool, Byte, Float, Int, Str};
     vec![
         ("__json_str", vec![Str], Str),
         ("__json_float", vec![Float], Str),
@@ -1149,6 +1156,7 @@ fn prelude_runtime() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("frog_read_is_struct", vec![Int], Bool),
         ("frog_read_expect", vec![Int, Str], Int),
         ("frog_read_int", vec![Int], Int),
+        ("frog_read_byte", vec![Int], Byte),
         ("frog_read_float", vec![Int], Float),
         ("frog_read_bool", vec![Int], Bool),
         ("frog_read_str", vec![Int], Str),
@@ -1173,6 +1181,7 @@ fn prelude_runtime() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("frog_json_has", vec![Int, Str], Bool),
         ("frog_json_expect", vec![Int, Str], Int),
         ("frog_json_int", vec![Int], Int),
+        ("frog_json_byte", vec![Int], Byte),
         ("frog_json_float", vec![Int], Float),
         ("frog_json_bool", vec![Int], Bool),
         ("frog_json_str", vec![Int], Str),
@@ -1373,6 +1382,10 @@ pub struct TypeChecker {
     /// (`FrogStateBuilder::build`), so it's left out of
     /// `TypeCheckerCheckpoint`/`restore` deliberately.
     host_names: std::collections::HashSet<String>,
+    /// Set for the next `lower_assign` only: it is a top-level `let` rebinding
+    /// a name that is already a function in this entry. Codegen knows an
+    /// entry's functions by name, so the new one gets a symbol of its own.
+    redefines_function: bool,
     /// SUPERSEDED by real monomorphization (`TRAITS.md` Stage 3b): used to
     /// hold the single concrete type each generalized name had been
     /// observed instantiated at, and `check_generic_monomorphism` rejected
@@ -1667,7 +1680,7 @@ impl TypeChecker {
     /// `ctx`'s bindings — what `empty`/`new` and the trait bootstrap build
     /// on. The one place the full field list is spelled out.
     fn blank(ctx: HashMap<String, Type>) -> Self {
-        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), declared_functions: Vec::new(), prelude_symbols: HashMap::new(), pending_annotations: Vec::new(), pending_consts: HashMap::new(), hoisted_consts: Vec::new(), comptime_templates: HashMap::new(), annotated_templates: std::collections::HashSet::new(), skip_annotation_record: false, comptime_instances: HashMap::new(), pending_instances: Vec::new(), declared_binder_vars: HashMap::new(), declared_binder_names: HashMap::new() }
+        TypeChecker { ctx: ScopeStack::new(ctx), substitutions: HashMap::new(), next_id: 0, struct_defs: HashMap::new(), struct_templates: TypeChecker::initial_struct_templates(), struct_type_params: TypeChecker::initial_struct_type_params(), type_param_scope: HashMap::new(), union_defs: HashMap::new(), union_names: HashMap::new(), variant_owners: HashMap::new(), return_types: Vec::new(), arena_levels: Vec::new(), provides: HashMap::new(), traits: TypeChecker::initial_traits(), impls: HashMap::new(), member_index: HashMap::new(), member_traits: HashMap::new(), func_mut_params: HashMap::new(), host_names: std::collections::HashSet::new(), redefines_function: false, generic_instantiations: HashMap::new(), generic_templates: HashMap::new(), emitted_instantiations: std::collections::HashSet::new(), fn_templates: HashMap::new(), lifted_captures: HashMap::new(), emitted_specializations: std::collections::HashSet::new(), mut_names: std::collections::HashSet::new(), annotation_defs: HashMap::new(), annotation_defaults: HashMap::new(), struct_field_defaults: HashMap::new(), deny_copy_spans: Vec::new(), annotation_table: HashMap::new(), declared_functions: Vec::new(), prelude_symbols: HashMap::new(), pending_annotations: Vec::new(), pending_consts: HashMap::new(), hoisted_consts: Vec::new(), comptime_templates: HashMap::new(), annotated_templates: std::collections::HashSet::new(), skip_annotation_record: false, comptime_instances: HashMap::new(), pending_instances: Vec::new(), declared_binder_vars: HashMap::new(), declared_binder_names: HashMap::new() }
     }
 
     pub fn empty() -> Self {
@@ -2012,19 +2025,21 @@ impl TypeChecker {
                 self.impls.contains_key(&("Num".to_string(), name.clone()))
             },
             _ => match tr {
+                // Not `Byte`: `Byte + Byte` is an `Int`, so in generic code
+                // `T + T` would not be a `T`.
                 Trait::Num    => matches!(ty, Type::Int | Type::Float),
                 // `None` is `Eq` so an optional is: `Int | None` satisfies
                 // the union rule above only if every member does, and
                 // `none == none` is true by construction — the type has
                 // exactly one value.
-                Trait::Eq     => matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Str | Type::None),
-                Trait::Show   => matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Str | Type::None),
-                Trait::Ord    => matches!(ty, Type::Int | Type::Float | Type::Str),
-                Trait::Truthy => matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Str | Type::None) || ty.is_list() || ty.is_dict(),
+                Trait::Eq     => matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Byte | Type::Str | Type::None),
+                Trait::Show   => matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Byte | Type::Str | Type::None),
+                Trait::Ord    => matches!(ty, Type::Int | Type::Float | Type::Byte | Type::Str),
+                Trait::Truthy => matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Byte | Type::Str | Type::None) || ty.is_list() || ty.is_dict(),
                 // Deliberately narrow — see `Trait::Hash`'s doc comment.
                 // Not recursed into `List`/struct/union members; a `Dict`
-                // key must be one of these four scalar types directly.
-                Trait::Hash   => matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Str),
+                // key must be one of these scalar types directly.
+                Trait::Hash   => matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Byte | Type::Str),
                 // Handled by the granted arm above, before any of this.
                 Trait::Error | Trait::Linear | Trait::User(_) => false,
             }
@@ -2057,6 +2072,7 @@ impl TypeChecker {
             Type::Int   => Some("Int".to_string()),
             Type::Float => Some("Float".to_string()),
             Type::Bool  => Some("Bool".to_string()),
+            Type::Byte  => Some("Byte".to_string()),
             Type::Str   => Some("Str".to_string()),
             Type::None  => Some("None".to_string()),
             _ => None,
@@ -2380,7 +2396,7 @@ impl TypeChecker {
             Type::Union(variants) => {
                 for v in &variants { self.free_vars(v, out); }
             },
-            Type::None | Type::Int | Type::Float | Type::Bool | Type::Str | Type::Never => {},
+            Type::None | Type::Int | Type::Float | Type::Bool | Type::Byte | Type::Str | Type::Never => {},
         }
     }
 
@@ -2643,12 +2659,246 @@ impl TypeChecker {
             "Int"   => Some(Type::Int),
             "Float" => Some(Type::Float),
             "Bool"  => Some(Type::Bool),
+            "Byte"  => Some(Type::Byte),
             "Str"   => Some(Type::Str),
             "None"  => Some(Type::None),
             _ if self.struct_templates.contains_key(name) => Some(Type::strukt(name)),
             _ if self.union_defs.contains_key(name)  => Some(self.union_defs[name].ty.clone()),
             _ => None,
         }
+    }
+
+    /// Retype the integer literals in `e` as `Byte` where `target` asks for one:
+    /// `5`, `[1, 2]`, `["a": 1]`, `if c then 1 else 2`. Everything else is left
+    /// alone, for the caller to accept or reject against `target` as usual. A
+    /// literal that doesn't fit is an error here, since "expected Byte, got Int"
+    /// would send the reader looking for a type mistake.
+    ///
+    /// An optional or other union takes a literal as a `Byte` only if it has no
+    /// other member that could be meant by a number.
+    fn fit_literals(&self, e: &mut Spanned<TypedExpr>, target: &Type) -> Result<(), Spanned<TypeError>> {
+        self.fit(e, target, false)
+    }
+
+    /// `fit_literals`, and also narrow `Byte` arithmetic to `Byte`: `a + 1`,
+    /// `(a + b) / 2`. The arithmetic is still done in `Int`; the result is
+    /// checked once, and aborts if it doesn't fit.
+    ///
+    /// Only for a destination *declared* to hold a `Byte` (an annotation, a
+    /// parameter, a field, a list or `Dict` being written to), since that
+    /// declaration is the only sign of the check in the source. A comparison or
+    /// a sibling expression uses `fit_literals`.
+    fn fit_byte(&self, e: &mut Spanned<TypedExpr>, target: &Type) -> Result<(), Spanned<TypeError>> {
+        self.fit(e, target, true)
+    }
+
+    fn fit(&self, e: &mut Spanned<TypedExpr>, target: &Type, narrow: bool) -> Result<(), Spanned<TypeError>> {
+        let target = match self.lookup(target) {
+            Type::Union(ms) if ms.contains(&Type::Byte) && !ms.contains(&Type::Int) && !ms.contains(&Type::Float) => Type::Byte,
+            t => t,
+        };
+        if Self::mentions_byte(&target) && self.can_fit(e, &target, narrow) {
+            self.retype(e, &target)?;
+        }
+        Ok(())
+    }
+
+    /// `fit_literals` between values that have to agree with each other rather
+    /// than with a declared type: the elements of `[b, 5]`, the branches of
+    /// `if c then b else 0`.
+    fn fit_siblings<'a>(&self, es: impl Iterator<Item = &'a mut Spanned<TypedExpr>>) -> Result<(), Spanned<TypeError>> {
+        let mut es: Vec<_> = es.collect();
+        let byte_ty = es.iter().map(|e| self.lookup(&e.item.ty)).find(|t| match t {
+            Type::Union(ms) => ms.contains(&Type::Byte),
+            t => Self::mentions_byte(t),
+        });
+        if let Some(t) = byte_ty {
+            for e in &mut es { self.fit_literals(e, &t)?; }
+        }
+        Ok(())
+    }
+
+    fn mentions_byte(ty: &Type) -> bool {
+        match ty {
+            Type::Byte => true,
+            Type::Named { args, .. } => args.iter().any(Self::mentions_byte),
+            _ => false,
+        }
+    }
+
+    /// The value of an integer literal, `-1` included.
+    fn int_literal(e: &TypedExpr) -> Option<i64> {
+        match &e.kind {
+            TypedExprKind::IntLit(n) if e.ty == Type::Int => Some(*n),
+            TypedExprKind::Unary { op: Token::Minus, expr } => Self::int_literal(&expr.item).map(i64::wrapping_neg),
+            _ => None,
+        }
+    }
+
+    /// Is `e` arithmetic on nothing but `Byte`s and integer literals? An `Int`
+    /// from anywhere else needs an explicit `Byte(n)`.
+    fn is_byte_arith(e: &TypedExpr) -> bool {
+        let operand = |e: &TypedExpr| Self::int_literal(e).is_some() || Self::is_byte_arith(e)
+            || matches!(&e.kind, TypedExprKind::Coerce(v) if v.item.ty == Type::Byte);
+        e.ty == Type::Int && match &e.kind {
+            TypedExprKind::Binary { op: Token::Plus | Token::Minus | Token::Star | Token::Slash, left, right } =>
+                operand(&left.item) && operand(&right.item),
+            TypedExprKind::Unary { op: Token::Minus, expr } => operand(&expr.item),
+            _ => false,
+        }
+    }
+
+    /// Would `e` be a `target` if its integer literals (and, with `narrow`, its
+    /// `Byte` arithmetic) were `Byte`s? Says nothing about their values. The
+    /// recursion is `retype`'s.
+    fn can_fit(&self, e: &Spanned<TypedExpr>, target: &Type, narrow: bool) -> bool {
+        let ty = self.lookup(&e.item.ty);
+        if ty == *target || ty == Type::Never { return true; }
+        match &e.item.kind {
+            TypedExprKind::Conditional { true_branch, false_branch: Some(fb), .. } =>
+                self.can_fit(true_branch, target, narrow) && self.can_fit(fb, target, narrow),
+            TypedExprKind::Block(stmts) => stmts.last().is_some_and(|s| self.can_fit(s, target, narrow)),
+            TypedExprKind::List(items) => target.as_list_elem()
+                .is_some_and(|t| items.iter().all(|i| self.can_fit(i, t, narrow))),
+            TypedExprKind::Dict(pairs) => target.as_dict_kv()
+                .is_some_and(|(kt, vt)| pairs.iter().all(|(k, v)| self.can_fit(k, kt, narrow) && self.can_fit(v, vt, narrow))),
+            // A branch that a join has already put into a union.
+            TypedExprKind::Widen { value, .. } => self.can_fit(value, target, narrow),
+            _ => *target == Type::Byte
+                && (Self::int_literal(&e.item).is_some() || narrow && Self::is_byte_arith(&e.item)),
+        }
+    }
+
+    fn retype(&self, e: &mut Spanned<TypedExpr>, target: &Type) -> Result<(), Spanned<TypeError>> {
+        let ty = self.lookup(&e.item.ty);
+        if ty == *target || ty == Type::Never { return Ok(()); }
+        if let Some(n) = Self::int_literal(&e.item) {
+            if u8::try_from(n).is_err() {
+                return Err(Spanned::from(TypeError {
+                    msg: format!("{} doesn't fit in a Byte, which holds 0 to 255", n)
+                }, e.span));
+            }
+            e.item.kind = TypedExprKind::IntLit(n);
+        } else if Self::is_byte_arith(&e.item) {
+            let sum = e.clone();
+            e.item.kind = TypedExprKind::Coerce(Box::new(sum));
+        }
+        if let TypedExprKind::Widen { value, .. } = &e.item.kind {
+            *e = (**value).clone();
+            return self.retype(e, target);
+        }
+        match &mut e.item.kind {
+            TypedExprKind::Conditional { true_branch, false_branch: Some(fb), .. } => {
+                self.retype(true_branch, target)?;
+                self.retype(fb, target)?;
+            }
+            TypedExprKind::Block(stmts) => {
+                if let Some(last) = stmts.last_mut() { self.retype(last, target)?; }
+            }
+            TypedExprKind::List(items) => {
+                let t = target.as_list_elem().expect("checked by can_fit");
+                for i in items { self.retype(i, t)?; }
+            }
+            TypedExprKind::Dict(pairs) => {
+                let (kt, vt) = target.as_dict_kv().expect("checked by can_fit");
+                for (k, v) in pairs {
+                    self.retype(k, kt)?;
+                    self.retype(v, vt)?;
+                }
+            }
+            _ => {}
+        }
+        e.item.ty = target.clone();
+        Ok(())
+    }
+
+    /// The type a call to `name` converts to: `Int("3")`, `n.Str()`. A binding
+    /// of the same name shadows it, as it would any other name.
+    fn conversion_target(&self, name: &str) -> Option<Type> {
+        let ty = match name {
+            "Int" => Type::Int,
+            "Float" => Type::Float,
+            "Bool" => Type::Bool,
+            "Byte" => Type::Byte,
+            "Str" => Type::Str,
+            _ => return None,
+        };
+        self.ctx.get(name).is_none().then_some(ty)
+    }
+
+    /// `T(x)`: make a `T` from `x`. One that can't fail is a `T`; one that can
+    /// is a `T | ErrMsg`, and is done by one of `stdlib/str.rs`'s `__`-named
+    /// functions.
+    fn lower_conversion(&mut self, target: &Type, mut arg: Spanned<TypedExpr>, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        let from = self.lookup(&arg.item.ty);
+        if from == *target || from == Type::Never { return Ok(arg); }
+        if widens_to(&from, target) { return self.lower_widen(arg, target); }
+        let host = match (target, &from) {
+            // `Str(x)` is `"${x}"`, for whatever has `Show`.
+            (Type::Str, _) => return self.notation_placeholder(Notation::Interp, arg, span),
+            (Type::Byte, Type::Int) if Self::int_literal(&arg.item).is_some() => {
+                self.fit_literals(&mut arg, target)?;
+                return Ok(arg);
+            }
+            (Type::Byte, Type::Int) => "__int_to_byte",
+            (Type::Int, Type::Str) => "__str_to_int",
+            (Type::Float, Type::Str) => "__str_to_float",
+            (Type::Bool, Type::Str) => "__str_to_bool",
+            (_, Type::TypeVar { .. }) => return Err(Spanned::from(TypeError {
+                msg: format!("cannot infer what {} is converting from; annotate its argument's type", target)
+            }, arg.span)),
+            _ => {
+                let takes = match target {
+                    Type::Int => "a Str or a Byte",
+                    Type::Float => "a Str, an Int or a Byte",
+                    Type::Byte => "an Int",
+                    _ => "a Str",
+                };
+                return Err(Spanned::from(TypeError {
+                    msg: format!("{} can't be made from {}, only from {}", target, from, takes)
+                }, arg.span));
+            }
+        };
+        let Some(func_ty @ Type::Function { .. }) = self.ctx.get(host).cloned() else {
+            return Err(Spanned::from(TypeError { msg: format!("{}(...) from {} needs the standard library", target, from) }, span));
+        };
+        let Type::Function { result, .. } = &func_ty else { unreachable!("just matched") };
+        let ty = (**result).clone();
+        let callable = Spanned::from(TypedExpr { id: 0, ty: func_ty, kind: TypedExprKind::Var(host.to_string()) }, span);
+        Ok(Spanned::from(TypedExpr { id: 0, ty, kind: TypedExprKind::Call { callable: Box::new(callable), args: vec![Arg::Value(arg)] } }, span))
+    }
+
+    /// The name `s` binds a function to, and whether by `func`.
+    fn function_binding(s: &Expression) -> Option<(&str, bool)> {
+        let Expression::Assign(a) = s else { return None };
+        let Expression::Function(f) = &a.value.item else { return None };
+        a.decl?;
+        a.target.item.get_identifier().map(|name| (name, f.is_decl))
+    }
+
+    /// Reject `func f` where `f` is already a function in this list of
+    /// statements. `let f = [x] -> ...` may rebind it (`redefines_function`).
+    fn check_duplicate_functions(stmts: &[Spanned<Expression>]) -> Result<(), Spanned<TypeError>> {
+        let mut seen = std::collections::HashSet::new();
+        for s in stmts {
+            let Some((name, is_decl)) = Self::function_binding(&s.item) else { continue };
+            if !seen.insert(name) && is_decl {
+                return Err(Spanned::from(TypeError { msg: format!("function '{}' is already defined", name) }, s.span));
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring `e` to `target` where a `Byte` is involved: a literal becomes one
+    /// (`fit_literals`), and a `Byte` widens to a wider number. For the places
+    /// that go on to require the types to be equal (an index, a `Dict` key, the
+    /// operands of `==`).
+    fn adapt_byte(&self, mut e: Spanned<TypedExpr>, target: &Type) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        self.fit_literals(&mut e, target)?;
+        if self.lookup(&e.item.ty) == Type::Byte && widens_to(&Type::Byte, &self.lookup(target)) {
+            return self.lower_widen(e, target);
+        }
+        Ok(e)
     }
 
     /// If `lowered`'s type doesn't already match `target`, and `target` is
@@ -3000,10 +3250,11 @@ impl TypeChecker {
                     None
                 };
                 let lowered = self.check_and_lower(Spanned::from(other, span))?;
-                let lowered = match exact_variant_ty {
+                let mut lowered = match exact_variant_ty {
                     Some(ty) => Spanned::from(TypedExpr { id: lowered.item.id, ty, kind: lowered.item.kind }, lowered.span),
                     None => lowered,
                 };
+                self.fit_byte(&mut lowered, &expected)?;
                 let resolved = self.lookup(&lowered.item.ty);
                 // Either side being an unresolved `TypeVar` is enough to
                 // try binding it via `unify` — not just the value's own
@@ -4832,6 +5083,7 @@ impl TypeChecker {
         self.hoisted_consts.clear();
         let result = (|| {
             self.collect_annotations(stmts, nested);
+            Self::check_duplicate_functions(stmts)?;
             self.collect_consts(stmts)?;
             self.hoist_trait_names(stmts)?;
             self.hoist_data_decls(stmts)?;
@@ -5355,7 +5607,7 @@ impl TypeChecker {
 
     /// `T.kind`: which shape of type `t` is, for code that dispatches on
     /// it (`plans/COMPTIME.md` §6's derives). One of `int`, `float`,
-    /// `bool`, `str`, `none`, `list`, `dict`, `range`, `struct` (a union
+    /// `byte`, `bool`, `str`, `none`, `list`, `dict`, `range`, `struct` (a union
     /// variant's struct too), `union` (nominal), `anonymous_union`,
     /// `function`, `unknown`.
     fn type_kind(&self, t: &Type) -> &'static str {
@@ -5365,6 +5617,7 @@ impl TypeChecker {
         if t.as_dict_kv().is_some() { return "dict"; }
         match &t {
             Type::Int => "int",
+            Type::Byte => "byte",
             Type::Float => "float",
             Type::Bool => "bool",
             Type::Str => "str",
@@ -5385,7 +5638,7 @@ impl TypeChecker {
         let ty = self.lookup(ty);
         if path.contains(&ty) { return false; }
         match &ty {
-            Type::Int | Type::Float | Type::Bool | Type::Str | Type::None => true,
+            Type::Int | Type::Float | Type::Bool | Type::Byte | Type::Str | Type::None => true,
             _ if ty.as_list_elem().is_some() || ty.as_dict_kv().is_some() => true,
             Type::Union(ms) => {
                 path.push(ty.clone());
@@ -5810,7 +6063,8 @@ impl TypeChecker {
                     msg: format!("{} has no field '{}'", kind_name, fname)
                 }, arg_span))?;
             let value_span = value_expr.span;
-            let value = self.check_and_lower(value_expr)?;
+            let mut value = self.check_and_lower(value_expr)?;
+            self.fit_byte(&mut value, &field_ty)?;
             let resolved_value_ty = self.lookup(&value.item.ty);
             let resolved_field_ty = self.lookup(&field_ty);
             if !(widens_to(&resolved_value_ty, &resolved_field_ty)
@@ -5836,7 +6090,11 @@ impl TypeChecker {
                 // type-checked against `fty` when it was registered — see
                 // `register_field_extras`) rather than erroring.
                 None => match self.struct_field_defaults.get(kind_name).and_then(|m| m.get(fname)).cloned() {
-                    Some(default) => { let t = self.const_value_to_typed(&default, span); Box::new(self.lower_widen(t, fty)?) },
+                    Some(default) => {
+                        let mut value = self.const_value_to_typed(&default, span);
+                        self.fit_literals(&mut value, fty)?;
+                        Box::new(self.lower_widen(value, fty)?)
+                    }
                     None => return Err(Spanned::from(TypeError {
                         msg: format!("Missing field '{}' in construction of {}", fname, kind_name)
                     }, span)),
@@ -5868,7 +6126,8 @@ impl TypeChecker {
                     msg: format!("{} takes positional arguments, not named ones (it was declared with positional fields)", kind_name)
                 }, arg_span));
             }
-            let value = self.check_and_lower(arg)?;
+            let mut value = self.check_and_lower(arg)?;
+            self.fit_byte(&mut value, field_ty)?;
             let resolved_value_ty = self.lookup(&value.item.ty);
             let resolved_field_ty = self.lookup(field_ty);
             if !(widens_to(&resolved_value_ty, &resolved_field_ty) || self.unify(&value.item.ty, field_ty)) {
@@ -6515,7 +6774,7 @@ impl TypeChecker {
                 params.iter().any(|p| self.occurs_in(name, p)) || self.occurs_in(name, &result),
             Type::Named { args, .. } => args.iter().any(|a| self.occurs_in(name, a)),
             Type::Union(variants) => variants.iter().any(|v| self.occurs_in(name, v)),
-            Type::None | Type::Int | Type::Float | Type::Bool | Type::Str | Type::Never => false,
+            Type::None | Type::Int | Type::Float | Type::Bool | Type::Byte | Type::Str | Type::Never => false,
         }
     }
 
@@ -6602,7 +6861,7 @@ impl TypeChecker {
             // Structural unification for named type constructors — invariant
             // in every argument position (`TRAITS.md` Part 4, "Variance"):
             // `List<Int>` does not unify with `List<Int | Str>` in either
-            // direction, since a list's runtime layout (stride, ptr_mask)
+            // direction, since a list's runtime layout (`ElemLayout`)
             // depends on its element type and differs between them. Same
             // constructor name and arity is required; a zero-arg `Named`
             // (an ordinary struct) still falls out of this as a vacuous
@@ -6750,10 +7009,13 @@ impl TypeChecker {
                 self.hoist_declarations(&mut stmts, false)?;
                 let consts = std::mem::take(&mut self.hoisted_consts);
                 self.bind_hoisted_consts(consts);
+                let mut functions = std::collections::HashSet::new();
                 let mut lowered = Vec::with_capacity(stmts.len());
                 let mut ty = Type::None;
                 for s in stmts {
                     if matches!(s.item, Expression::DataDecl(_) | Expression::TraitDecl(_) | Expression::AnnotationDecl(_)) { continue; }
+                    self.redefines_function = Self::function_binding(&s.item)
+                        .is_some_and(|(name, _)| !functions.insert(name.to_string()));
                     let t = self.check_and_lower(s)?;
                     ty = t.item.ty.clone();
                     lowered.push(t);
@@ -7312,6 +7574,7 @@ impl TypeChecker {
             Type::Int => "Int".to_string(),
             Type::Float => "Float".to_string(),
             Type::Bool => "Bool".to_string(),
+            Type::Byte => "Byte".to_string(),
             Type::Str => "Str".to_string(),
             Type::Never => "Never".to_string(),
             Type::TypeVar { name, .. } => {
@@ -9339,6 +9602,7 @@ impl TypeChecker {
             _ => unreachable!("weird unary"),
         };
         let inner = self.check_and_lower(*u.expr)?;
+        let inner = if u.op == Token::Minus { self.adapt_byte(inner, &Type::Int)? } else { inner };
         let ty = self.builtin_op_type(op, &[(inner.item.ty.clone(), inner.span)], span)?;
         let inner = if u.op == Token::Not { self.coerce_truthy(inner, span) } else { inner };
         Ok(Spanned::from(TypedExpr { id: 0, ty, kind: TypedExprKind::Unary { op: u.op, expr: Box::new(inner) } }, span))
@@ -9355,6 +9619,26 @@ impl TypeChecker {
         if b.op == Token::In {
             return self.lower_in(left, right, span);
         }
+        let (left, right) = match b.op {
+            // Arithmetic on a `Byte` is done in `Int`.
+            Token::Plus | Token::Minus | Token::Star | Token::Slash =>
+                (self.adapt_byte(left, &Type::Int)?, self.adapt_byte(right, &Type::Int)?),
+            Token::EqEq | Token::NotEq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
+                let (lt, rt) = (self.lookup(&left.item.ty), self.lookup(&right.item.ty));
+                if widens_to(&lt, &rt) {
+                    (self.adapt_byte(left, &rt)?, right)
+                } else if widens_to(&rt, &lt) {
+                    (left, self.adapt_byte(right, &lt)?)
+                } else {
+                    // `opt == 9`, `bytes == [1, 2]`.
+                    let (mut left, mut right) = (left, right);
+                    self.fit_literals(&mut left, &rt)?;
+                    self.fit_literals(&mut right, &lt)?;
+                    (left, right)
+                }
+            }
+            _ => (left, right),
+        };
         let op = format!("{}", b.op);
         let ty = self.builtin_op_type(
             &op,
@@ -9415,6 +9699,7 @@ impl TypeChecker {
             return Ok(bool_binary(left, right));
         }
         if let Some(elem) = resolved_right.as_range_elem().cloned() {
+            let left = self.adapt_byte(left, &elem)?;
             if !self.unify(&left.item.ty, &elem) {
                 let resolved_left = self.lookup(&left.item.ty);
                 return Err(Spanned::from(TypeError {
@@ -9424,6 +9709,11 @@ impl TypeChecker {
             return Ok(bool_binary(left, right));
         }
         if let Some(elem) = resolved_right.as_list_elem().cloned() {
+            // An `Int` is looked for among `Byte`s as a number, like `==`.
+            if self.lookup(&elem) == Type::Byte && self.lookup(&left.item.ty) == Type::Int {
+                return Ok(bool_binary(left, right));
+            }
+            let left = self.adapt_byte(left, &elem)?;
             if !self.unify(&left.item.ty, &elem) {
                 let resolved_left = self.lookup(&left.item.ty);
                 return Err(Spanned::from(TypeError {
@@ -9437,6 +9727,7 @@ impl TypeChecker {
         // the way `List`'s does).
         if let Some((key_ty, _)) = resolved_right.as_dict_kv() {
             let key_ty = key_ty.clone();
+            let left = self.adapt_byte(left, &key_ty)?;
             if !self.unify(&left.item.ty, &key_ty) {
                 let resolved_left = self.lookup(&left.item.ty);
                 return Err(Spanned::from(TypeError {
@@ -9535,11 +9826,12 @@ impl TypeChecker {
         // with `{ }` — `if c then let y = 5 else 0` must not leave
         // `y` bound afterward, any more than
         // `if c then { let y = 5 } else 0` does.
-        let true_branch = self.in_scope(|t| t.check_and_lower(*c.true_branch))?;
-        let false_branch = match c.false_branch {
+        let mut true_branch = self.in_scope(|t| t.check_and_lower(*c.true_branch))?;
+        let mut false_branch = match c.false_branch {
             Some(fb) => Some(self.in_scope(|t| t.check_and_lower(*fb))?),
             None => None,
         };
+        self.fit_siblings(std::iter::once(&mut true_branch).chain(&mut false_branch))?;
 
         // `join_types` handles both "the branches agree" and
         // "they don't, so produce a union" — plus, critically, the
@@ -9677,6 +9969,8 @@ impl TypeChecker {
                     if let Some((key_ty, val_ty)) = resolved.as_dict_kv() {
                         let (key_ty, val_ty) = (key_ty.clone(), val_ty.clone());
                         let lowered_idx = self.check_and_lower(idx_expr)?;
+                        let mut lowered_idx = self.adapt_byte(lowered_idx, &key_ty)?;
+                        self.fit_byte(&mut lowered_idx, &key_ty)?;
                         if !self.unify(&lowered_idx.item.ty, &key_ty) {
                             return Err(Spanned::from(TypeError {
                                 msg: format!("Dict key must be {}, got {}", self.lookup(&key_ty), self.lookup(&lowered_idx.item.ty))
@@ -9690,7 +9984,7 @@ impl TypeChecker {
                         if !self.type_implements(&resolved_key_ty, &Trait::Hash) {
                             return Err(Spanned::from(TypeError {
                                 msg: format!(
-                                    "{} does not provide Hash, so it can't be a Dict key — only Int, Float, Bool, and Str can, for now",
+                                    "{} does not provide Hash, so it can't be a Dict key — only Int, Float, Bool, Byte, and Str can, for now",
                                     resolved_key_ty
                                 )
                             }, idx_span));
@@ -9706,6 +10000,7 @@ impl TypeChecker {
                         }, span)),
                     };
                     let lowered_idx = self.check_and_lower(idx_expr)?;
+                    let lowered_idx = self.adapt_byte(lowered_idx, &Type::Int)?;
                     if !self.unify(&lowered_idx.item.ty, &Type::Int) {
                         return Err(Spanned::from(TypeError {
                             msg: format!("List index must be Int, got {}", self.lookup(&lowered_idx.item.ty))
@@ -9756,6 +10051,8 @@ impl TypeChecker {
     }
 
     fn lower_assign(&mut self, a: AssignExpr, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        // Taken before anything nested in this statement is lowered.
+        let redefines_function = std::mem::take(&mut self.redefines_function);
         // `a.b.c = ...` / `xs[0] = ...` / `o.xs[0].f = ...` — a place
         // assignment. `Grammar::assign` only lets a `FieldAccess`/`Index`
         // target reach here when its own root (chased through any number
@@ -9812,6 +10109,15 @@ impl TypeChecker {
                             // function types that distinction matters: the
                             // body's type is not the variable's type.
                             let value = self.lower_expected(*a.value, &annotated_ty)?;
+                            if redefines_function && !mutable {
+                                let sym = format!("{}#{}", name, self.next_id);
+                                self.next_id += 1;
+                                self.ctx.insert_generalized(name, annotated_ty.clone(), Vec::new(), Some(sym.clone()));
+                                return Ok(Spanned::from(TypedExpr {
+                                    id: 0, ty: annotated_ty,
+                                    kind: TypedExprKind::Assign { name: sym, value: Box::new(value), decl: true },
+                                }, span));
+                            }
                             if mutable { self.mut_names.insert(name.clone()); }
                             self.ctx.insert_mut(name.clone(), annotated_ty.clone(), mutable);
                             (TypedExprKind::Assign { name, value: Box::new(value), decl: true }, annotated_ty)
@@ -10106,7 +10412,9 @@ impl TypeChecker {
                                     // declaration. A local that shadowed
                                     // `name` inside the body lowered to
                                     // `Var(name)` and is untouched.
-                                    if let Some((sym, _)) = &recursion_prebind {
+                                    if let (Some((sym, _)), true) = (&recursion_prebind, redefines_function) {
+                                        symbol = Some(sym.clone());
+                                    } else if let Some((sym, _)) = &recursion_prebind {
                                         Self::rename_var(&mut value, sym, &name);
                                     }
                                 }
@@ -10806,6 +11114,17 @@ impl TypeChecker {
             return self.lower_json_call(&member, c, callee_span, span);
         }
 
+        // `Int("3")`, `Byte(n)`.
+        if let Some(target) = callee_name.as_deref().and_then(|n| self.conversion_target(n)) {
+            if c.args.len() != 1 {
+                return Err(Spanned::from(TypeError {
+                    msg: format!("Wrong number of arguments, expected 1, got {}", c.args.len())
+                }, callee_span));
+            }
+            let arg = self.check_and_lower(c.args.into_iter().next().expect("arity checked just above"))?;
+            return self.lower_conversion(&target, arg, span);
+        }
+
         // Struct construction: `Person(name="Alice", age=42)` looks
         // like an ordinary call syntactically (there's no dedicated
         // construction grammar — see `Grammar::data_decl`'s doc
@@ -11113,7 +11432,8 @@ impl TypeChecker {
             }, v_span));
         }
 
-        let v_lowered = self.check_and_lower(v_arg)?;
+        let mut v_lowered = self.check_and_lower(v_arg)?;
+        self.fit_byte(&mut v_lowered, elem_ty)?;
         let resolved_argt = self.lookup(&v_lowered.item.ty);
         let resolved_elem = self.lookup(elem_ty);
         if !widens_to(&resolved_argt, &resolved_elem)
@@ -11195,6 +11515,8 @@ impl TypeChecker {
             }, k_span));
         }
         let k_lowered = self.check_and_lower(k_arg)?;
+        let mut k_lowered = self.adapt_byte(k_lowered, &key_ty)?;
+        self.fit_byte(&mut k_lowered, &key_ty)?;
         if !self.unify(&k_lowered.item.ty, &key_ty) {
             return Err(Spanned::from(TypeError {
                 msg: format!("Dict key must be {}, got {}", self.lookup(&key_ty), self.lookup(&k_lowered.item.ty))
@@ -11416,7 +11738,10 @@ impl TypeChecker {
             return Err(crate::frontend::linear::element_copy_error(root.as_deref(), &self.lookup(&elem), span));
         }
         let rest_stmts = if self.lookup(&xs_ty).as_dict_kv().is_some() {
-            Self::get_rest_stmts_dict(i_arg, span)
+            // The key is bound to a name before it meets the `Dict`, so a
+            // literal has to be told here that it is a `Byte`.
+            let byte_key = self.lookup(&xs_ty).as_dict_kv().is_some_and(|(k, _)| self.lookup(k) == Type::Byte);
+            Self::get_rest_stmts_dict(i_arg, byte_key.then(|| TypeExpr::Name("Byte".to_string())), span)
         } else {
             Self::get_rest_stmts(i_arg, span)
         };
@@ -11499,16 +11824,14 @@ impl TypeChecker {
     /// is checked via `in`, which is `frog_dict_find(...) >= 0` — an O(1)
     /// hash lookup, not a scan — so this doesn't even cost the second
     /// lookup `xs[k]` itself performs a naive reading might expect.
-    fn get_rest_stmts_dict(k_arg: Spanned<Expression>, span: Span) -> Vec<Spanned<Expression>> {
+    fn get_rest_stmts_dict(k_arg: Spanned<Expression>, k_ty: Option<TypeExpr>, span: Span) -> Vec<Spanned<Expression>> {
         let ident = |n: &str| Expression::literal(Token::Identifier(n.to_string()));
-        let let_stmt = |name: &str, value: Spanned<Expression>, sp: Span| Spanned::from(
-            Expression::assign(Spanned::from(ident(name), sp), None, value, Some(Mutability::Immutable)),
-            sp,
-        );
-
         let k_span = k_arg.span;
         let mut stmts = Vec::with_capacity(2);
-        stmts.push(let_stmt("__get_k", k_arg, k_span));
+        stmts.push(Spanned::from(
+            Expression::assign(Spanned::from(ident("__get_k"), k_span), k_ty.map(|t| Spanned::from(t, k_span)), k_arg, Some(Mutability::Immutable)),
+            k_span,
+        ));
 
         let has_key = Spanned::from(Expression::binary(
             Token::In, Spanned::from(ident("__get_k"), span), Spanned::from(ident("__get_xs"), span),
@@ -11651,7 +11974,13 @@ impl TypeChecker {
             let lowered = self.lower_expected(inner, param)?;
             return Ok((Arg::Value(lowered), is_mut, root));
         }
-        let lowered = self.check_and_lower(inner)?;
+        let mut lowered = self.check_and_lower(inner)?;
+        // `T` bound to `Byte` by an earlier argument is not a declaration.
+        if matches!(param, Type::TypeVar { .. }) {
+            self.fit_literals(&mut lowered, param)?;
+        } else {
+            self.fit_byte(&mut lowered, param)?;
+        }
         let resolved_argt  = self.lookup(&lowered.item.ty);
         let resolved_param = self.lookup(param);
         // Allow implicit widening coercions at call sites (e.g. Int→Float).
@@ -12120,6 +12449,18 @@ impl TypeChecker {
         // parameter accepts `typeof(target)`, rewritten to
         // `f(target, ...rest_args)`.
 
+        // `s.trim().Int()`.
+        if member_hit.is_none() {
+            if let Some(to) = self.conversion_target(&field) {
+                if !rest_args.is_empty() {
+                    return Err(Spanned::from(TypeError {
+                        msg: format!("Wrong number of arguments, expected 0, got {}", rest_args.len())
+                    }, callee_span));
+                }
+                return self.lower_conversion(&to, target, span);
+            }
+        }
+
         // `len` has no `ctx` entry either (`finish_len`'s comment) — same
         // special-casing as `push` below, minus any `mut` handling since
         // `len` doesn't mutate its receiver.
@@ -12279,10 +12620,11 @@ impl TypeChecker {
             (TypedExprKind::List(Vec::new()), Type::list(self.fresh_var()))
         } else {
             let mut items: Vec<Spanned<TypedExpr>> = Vec::with_capacity(elems.len());
+            for e in elems { items.push(self.check_and_lower(e)?); }
+            self.fit_siblings(items.iter_mut())?;
             let mut first_ty: Option<Type> = None;
-            for e in elems {
-                let elem_span = e.span;
-                let lowered = self.check_and_lower(e)?;
+            for lowered in &items {
+                let elem_span = lowered.span;
                 match &first_ty {
                     None => first_ty = Some(lowered.item.ty.clone()),
                     Some(first) => {
@@ -12297,7 +12639,6 @@ impl TypeChecker {
                         }
                     },
                 }
-                items.push(lowered);
             }
             let elem_ty = self.lookup(&first_ty.expect("elems is non-empty"));
             (TypedExprKind::List(items), Type::list(elem_ty))
@@ -12312,12 +12653,13 @@ impl TypeChecker {
             (TypedExprKind::Dict(Vec::new()), Type::dict(self.fresh_var(), self.fresh_var()))
         } else {
             let mut items: Vec<(Spanned<TypedExpr>, Spanned<TypedExpr>)> = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs { items.push((self.check_and_lower(k)?, self.check_and_lower(v)?)); }
+            self.fit_siblings(items.iter_mut().map(|(k, _)| k))?;
+            self.fit_siblings(items.iter_mut().map(|(_, v)| v))?;
             let mut first_k: Option<Type> = None;
             let mut first_v: Option<Type> = None;
-            for (k, v) in pairs {
-                let (k_span, v_span) = (k.span, v.span);
-                let k_lowered = self.check_and_lower(k)?;
-                let v_lowered = self.check_and_lower(v)?;
+            for (k_lowered, v_lowered) in &items {
+                let (k_span, v_span) = (k_lowered.span, v_lowered.span);
                 match &first_k {
                     None => first_k = Some(k_lowered.item.ty.clone()),
                     Some(first) => {
@@ -12346,14 +12688,13 @@ impl TypeChecker {
                         }
                     },
                 }
-                items.push((k_lowered, v_lowered));
             }
             let key_ty = self.lookup(&first_k.expect("pairs is non-empty"));
             let val_ty = self.lookup(&first_v.expect("pairs is non-empty"));
             if !self.type_implements(&key_ty, &Trait::Hash) {
                 return Err(Spanned::from(TypeError {
                     msg: format!(
-                        "{} does not provide Hash, so it can't be a Dict key — only Int, Float, Bool, and Str can, for now",
+                        "{} does not provide Hash, so it can't be a Dict key — only Int, Float, Bool, Byte, and Str can, for now",
                         key_ty
                     )
                 }, span));
@@ -12427,6 +12768,8 @@ impl TypeChecker {
             let (key_ty, val_ty) = (key_ty.clone(), val_ty.clone());
             let index_span = idx.index.span;
             let index = self.check_and_lower(*idx.index)?;
+            let mut index = self.adapt_byte(index, &key_ty)?;
+            self.fit_byte(&mut index, &key_ty)?;
             if !self.unify(&index.item.ty, &key_ty) {
                 return Err(Spanned::from(TypeError {
                     msg: format!("Dict key must be {}, got {}", self.lookup(&key_ty), self.lookup(&index.item.ty))
@@ -12442,7 +12785,7 @@ impl TypeChecker {
             if !self.type_implements(&resolved_key_ty, &Trait::Hash) {
                 return Err(Spanned::from(TypeError {
                     msg: format!(
-                        "{} does not provide Hash, so it can't be a Dict key — only Int, Float, Bool, and Str can, for now",
+                        "{} does not provide Hash, so it can't be a Dict key — only Int, Float, Bool, Byte, and Str can, for now",
                         resolved_key_ty
                     )
                 }, index_span));
@@ -12469,6 +12812,7 @@ impl TypeChecker {
 
         let index_span = idx.index.span;
         let index = self.check_and_lower(*idx.index)?;
+        let index = self.adapt_byte(index, &Type::Int)?;
         if !self.unify(&index.item.ty, &Type::Int) {
             return Err(Spanned::from(TypeError {
                 msg: format!("List index must be Int, got {}", self.lookup(&index.item.ty))
@@ -12507,6 +12851,7 @@ impl TypeChecker {
                 Some(e) => {
                     let bound_span = e.span;
                     let lowered = self.check_and_lower(*e)?;
+                    let lowered = self.adapt_byte(lowered, &Type::Int)?;
                     if !self.unify(&lowered.item.ty, &Type::Int) {
                         return Err(Spanned::from(TypeError {
                             msg: format!("Slice bound must be Int, got {}", self.lookup(&lowered.item.ty))
@@ -12527,6 +12872,7 @@ impl TypeChecker {
     fn lower_range(&mut self, r: RangeExpr, span: Span) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
         let start_span = r.start.span;
         let start = self.check_and_lower(*r.start)?;
+        let start = self.adapt_byte(start, &Type::Int)?;
         if !self.unify(&start.item.ty, &Type::Int) {
             return Err(Spanned::from(TypeError {
                 msg: format!("Range start must be Int, got {}", self.lookup(&start.item.ty))
@@ -12534,6 +12880,7 @@ impl TypeChecker {
         }
         let end_span = r.end.span;
         let end = self.check_and_lower(*r.end)?;
+        let end = self.adapt_byte(end, &Type::Int)?;
         if !self.unify(&end.item.ty, &Type::Int) {
             return Err(Spanned::from(TypeError {
                 msg: format!("Range end must be Int, got {}", self.lookup(&end.item.ty))
@@ -13254,10 +13601,11 @@ impl TypeChecker {
     fn joined_conditional(
         &mut self,
         cond: Spanned<TypedExpr>,
-        true_branch: Spanned<TypedExpr>,
-        false_branch: Option<Spanned<TypedExpr>>,
+        mut true_branch: Spanned<TypedExpr>,
+        mut false_branch: Option<Spanned<TypedExpr>>,
         span: Span,
     ) -> Result<Spanned<TypedExpr>, Spanned<TypeError>> {
+        self.fit_siblings(std::iter::once(&mut true_branch).chain(&mut false_branch))?;
         let true_ty = true_branch.item.ty.clone();
         let false_ty = false_branch.as_ref().map(|t| t.item.ty.clone()).unwrap_or(Type::Never);
         let result_ty = self.join_types(&true_ty, &false_ty);
@@ -13741,7 +14089,8 @@ impl TypeChecker {
                 msg: format!("{} exists only at compile time; use it in a const context (`const if`, `const for`, `.[f]`, a type position) or read a member like `.name`", what)
             }, span));
         }
-        let base = self.const_value_to_typed(v, span);
+        let mut base = self.const_value_to_typed(v, span);
+        self.fit_literals(&mut base, target)?;
         let resolved_value_ty = self.lookup(&base.item.ty);
         let resolved_target_ty = self.lookup(target);
         // `unify`/`unify_with_one_union_member` are used here as
@@ -13840,7 +14189,7 @@ impl TypeChecker {
     /// `json_kind_predicate`.
     fn json_dispatch_key(&self, ty: &Type) -> &'static str {
         match ty {
-            Type::Int | Type::Float => "a number",
+            Type::Int | Type::Float | Type::Byte => "a number",
             Type::Bool => "a boolean",
             Type::Str  => "a string",
             Type::None => "null",
@@ -14020,6 +14369,11 @@ impl TypeChecker {
     fn check_union_readable(&self, ty: &Type, span: Span) -> Result<(), Spanned<TypeError>> {
         if let Type::Union(members) = ty {
             if self.resolve_union(ty).is_none() {
+                if members.contains(&Type::Int) && members.contains(&Type::Byte) {
+                    return Err(Spanned::from(TypeError {
+                        msg: format!("read can't tell apart the Int and Byte members of {}: both are written as a number", ty)
+                    }, span));
+                }
                 let struct_members = members.iter().filter(|m| {
                     m.as_struct_name().is_some() && m.as_range_elem().is_none() && m.as_list_elem().is_none()
                 }).count();

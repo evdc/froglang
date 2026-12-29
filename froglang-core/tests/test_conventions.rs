@@ -81,7 +81,7 @@ fn borrowing_call_argument_is_recorded() {
 
 #[test]
 fn ambiguous_name_is_not_analysed() {
-    let src = "func f(s: Str): Int = len(s)\nfunc f(s: Str): Str = s\n";
+    let src = "let f: (Str -> Int) = [s] -> len(s)\nlet f: (Str -> Str) = [s] -> s\n";
     let c = conventions_of(src);
     assert!(c.functions.is_empty());
     assert_eq!(c.ambiguous, vec!["f".to_string()]);

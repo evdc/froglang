@@ -53,6 +53,24 @@ fn struct_return_is_readable_from_frog() {
     assert_eq!(int(&v), 7);
 }
 
+// A list packs its elements (`ElemLayout`), in an order of its own.
+#[derive(FrogData, Clone)]
+struct Item { on: bool, name: String, kind: u8, qty: i64 }
+
+#[frog_fn]
+fn bump_items(items: Vec<Item>) -> Vec<Item> {
+    items.into_iter().map(|i| Item { on: !i.on, name: i.name + "!", kind: i.kind + 1, qty: i.qty - 1 }).collect()
+}
+
+#[test]
+fn a_list_of_mixed_width_structs_round_trips() {
+    let mut s = FrogState::builder().data::<Item>().func(bump_items_host()).build().unwrap();
+    let (v, _) = s.eval(
+        "let got = bump_items([Item(on=true, name=\"a\", kind=7, qty=0), Item(on=false, name=\"b\", kind=200, qty=5)])\n\
+         got == [Item(on=false, name=\"a!\", kind=8, qty=-1), Item(on=true, name=\"b!\", kind=201, qty=4)]").unwrap();
+    assert!(matches!(v, froglang_core::state::FrogValue::Bool(true)), "{v:?}");
+}
+
 // A nested struct field: proves the flattened multi-leaf path, not just a
 // one-field wrapper like `ErrMsg`.
 #[derive(FrogData, Clone)]
@@ -272,7 +290,7 @@ fn result_over_a_union_error_is_rejected_not_mis_marshalled() {
 /// never registered via `.data::<T>()`, so only the signature audit can
 /// catch it.
 struct SigOnly;
-impl froglang_core::host::FromFrog for SigOnly {
+impl froglang_core::host::FromFrog<'_> for SigOnly {
     fn frog_type() -> froglang_core::frontend::typeck::Type {
         froglang_core::frontend::typeck::Type::strukt("SigOnly")
     }

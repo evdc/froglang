@@ -16,7 +16,8 @@ use syn::{FnArg, ItemFn, Pat, ReturnType};
 /// - `__frog_shim_read_file`, a `#[no_mangle] extern "C" fn(ctx, args, out)`
 ///   matching the uniform shim ABI every host function shares regardless of
 ///   its frog type (`compile_host_call` in `codegen/mod.rs`). It borrows its
-///   arguments (copying them out with `FromFrog`) and hands its result to
+///   arguments (read with `FromFrog`: a `&str` parameter in place, a `String`
+///   one copied out) and hands its result to
 ///   the caller (`runtime::host`'s module doc).
 /// - `read_file_host() -> froglang_core::host::HostFn`, the descriptor
 ///   `FrogStateBuilder::func` wants. A function rather than a `const`:
@@ -34,6 +35,30 @@ pub fn frog_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
         Ok(res) => res,
         Err(err) => err.to_compile_error().into(),
     }
+}
+
+/// `ty` with every named lifetime replaced by `'_`. The generated shim and
+/// descriptor mention the function's types outside the function, where its
+/// own `<'a>` isn't in scope. `'static` stays, so that a parameter demanding
+/// it is rejected (see `runtime::host::call_args`).
+fn erase_lifetimes(ty: &syn::Type) -> syn::Result<syn::Type> {
+    use proc_macro2::{Group, Ident, TokenStream, TokenTree};
+    fn erase(tokens: TokenStream) -> TokenStream {
+        let mut after_tick = false;
+        tokens.into_iter().map(|tt| {
+            let is_name = std::mem::replace(&mut after_tick, matches!(&tt, TokenTree::Punct(p) if p.as_char() == '\''));
+            match tt {
+                TokenTree::Ident(id) if is_name && id != "static" => TokenTree::Ident(Ident::new("_", id.span())),
+                TokenTree::Group(g) => {
+                    let mut erased = Group::new(g.delimiter(), erase(g.stream()));
+                    erased.set_span(g.span());
+                    TokenTree::Group(erased)
+                }
+                other => other,
+            }
+        }).collect()
+    }
+    syn::parse2(erase(quote! { #ty }))
 }
 
 fn _frog_fn(f: ItemFn) -> syn::Result<TokenStream> {
@@ -55,13 +80,13 @@ fn _frog_fn(f: ItemFn) -> syn::Result<TokenStream> {
                     return Err(syn::Error::new_spanned(&pt.pat, "#[frog_fn] parameters must be plain identifiers"));
                 };
                 param_idents.push(pi.ident.clone());
-                param_types.push((*pt.ty).clone());
+                param_types.push(erase_lifetimes(&pt.ty)?);
             }
         }
     }
     let ret_ty: syn::Type = match &f.sig.output {
         ReturnType::Default => syn::parse_quote!(()),
-        ReturnType::Type(_, t) => (**t).clone(),
+        ReturnType::Type(_, t) => erase_lifetimes(t)?,
     };
 
     // Cumulative slot offsets, computed as token streams (not evaluated
@@ -92,6 +117,8 @@ fn _frog_fn(f: ItemFn) -> syn::Result<TokenStream> {
         // validity (see `HostFn`), and marking it `unsafe` would only move
         // the obligation somewhere no human writes.
         #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        // `__frog_shim_` + a name that itself starts with `_`.
+        #[allow(non_snake_case)]
         // Exported under the descriptor's `symbol` name (`__frog_host_<fn>`),
         // not the Rust identifier `__frog_shim_<fn>`. The JIT bridges the two
         // via `JITBuilder::symbol(host.symbol, host.shim_addr)`, but an AOT
@@ -106,8 +133,9 @@ fn _frog_fn(f: ItemFn) -> syn::Result<TokenStream> {
             __frog_out_ptr: *mut i64,
         ) {
             let ctx: &mut ::froglang_core::runtime::host::FrogCtx = unsafe { &mut *__frog_ctx };
+            let __frog_frame = ();
             let __frog_args: &[i64] = unsafe {
-                ::std::slice::from_raw_parts(__frog_args_ptr, #total_arg_slots)
+                ::froglang_core::runtime::host::call_args(&__frog_frame, __frog_args_ptr, #total_arg_slots)
             };
             #(#unmarshal_args)*
 
@@ -292,6 +320,9 @@ fn _derive_frog_data(input: DeriveInput) -> syn::Result<TokenStream> {
                 #( __v.extend(<#field_types as ::froglang_core::host::ToFrog>::leaves()); )*
                 __v
             }
+            fn slots() -> usize {
+                0usize #( + <#field_types as ::froglang_core::host::ToFrog>::slots() )*
+            }
             fn to_frog(self, ctx: &mut ::froglang_core::runtime::host::FrogCtx, out: &mut [i64]) {
                 #[allow(unused_mut, unused_variables)]
                 let mut __cursor = 0usize;
@@ -305,7 +336,7 @@ fn _derive_frog_data(input: DeriveInput) -> syn::Result<TokenStream> {
             }
         }
 
-        impl ::froglang_core::host::FromFrog for #name {
+        impl<'__frog> ::froglang_core::host::FromFrog<'__frog> for #name {
             fn frog_type() -> ::froglang_core::frontend::typeck::Type {
                 ::froglang_core::frontend::typeck::Type::strukt(#frog_name)
             }
@@ -313,6 +344,9 @@ fn _derive_frog_data(input: DeriveInput) -> syn::Result<TokenStream> {
                 let mut __v = ::std::vec::Vec::new();
                 #( __v.extend(<#field_types as ::froglang_core::host::FromFrog>::leaves()); )*
                 __v
+            }
+            fn slots() -> usize {
+                0usize #( + <#field_types as ::froglang_core::host::FromFrog>::slots() )*
             }
             fn from_frog(ctx: &::froglang_core::runtime::host::FrogCtx, slots: &[i64]) -> Self {
                 #[allow(unused_mut, unused_variables)]
@@ -563,7 +597,7 @@ fn _derive_frog_union(input: DeriveInput) -> syn::Result<TokenStream> {
             }
         }
 
-        impl ::froglang_core::host::FromFrog for #name {
+        impl<'__frog> ::froglang_core::host::FromFrog<'__frog> for #name {
             fn frog_type() -> ::froglang_core::frontend::typeck::Type {
                 <Self as ::froglang_core::host::ToFrog>::frog_type()
             }

@@ -225,6 +225,14 @@ pub extern "C" fn frog_json_int(node: i64) -> i64 {
 }
 
 #[no_mangle]
+pub extern "C" fn frog_json_byte(node: i64) -> u8 {
+    u8::try_from(frog_json_int(node)).unwrap_or_else(|_| {
+        mark_failed("expected a Byte (0 to 255)");
+        0
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn frog_json_float(node: i64) -> f64 {
     // An integer where a `Float` is expected *is* accepted (`as_f64`
     // converts): JSON has one number type, so `1` is the only spelling a

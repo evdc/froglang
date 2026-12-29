@@ -294,7 +294,7 @@ func score_all(mut g: Pool<Page>) = {
 }
 
 func page_rank_step(g: Pool<Page>, id: Id<Page>): Float =    // `g`: inferred BORROW, never copied
-    0.15 + 0.85 * sum([for src in g[id].inbound do 1.0 / max(1, g[src].out.len()).to_float()])
+    0.15 + 0.85 * sum([for src in g[id].inbound do 1.0 / max(1, g[src].out.len()).Float()])
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 6. Write the report atomically: a Linear resource

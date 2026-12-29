@@ -240,3 +240,14 @@ match pick(true) {
 "#);
     assert_eq!(out, "4 20 1 9 0.5 1\n2\n");
 }
+
+/// A rebound function `let` needs a top-level entry's symbols, which `build`
+/// once lowered without; and a failed narrowing must exit the same way.
+#[test]
+fn build_matches_on_rebound_functions_and_byte_narrowing() {
+    let out = assert_aot_matches_jit("rebound",
+        "let f = [x] -> x + 1\nprint(f(1))\nlet f = [x] -> x + 2\nprint(f(1))\n\
+         let a: Byte = 200\nlet m: Byte = (a + 100) / 2\nprint(m)\nprint(\" 7 \".trim().Int()! + Int(a))\n\
+         let z: Byte = a + a");
+    assert_eq!(out, "2\n3\n150\n207\n");
+}

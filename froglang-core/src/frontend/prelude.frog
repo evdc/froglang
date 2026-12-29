@@ -32,7 +32,7 @@ data Json is JsonNull | JsonBool(value: Bool) | JsonNum(value: Float) | JsonStr(
 func __json_write<T>(x: T): Str =
     const if T == Json then __json_write_dynamic(x)
     else const if T.kind == "str" then __json_str(x)
-    else const if T.kind == "int" then __repr_int(x)
+    else const if T.kind == "int" or T.kind == "byte" then __repr_int(x)
     else const if T.kind == "float" then __json_float(x)
     else const if T.kind == "bool" then __repr_bool(x)
     else const if T.kind == "none" then "null"
@@ -111,6 +111,7 @@ func __json_read<T>(n: Int): T =
     const if T == Json then __json_read_dynamic(n)
     else const if T.kind == "str" then frog_json_str(n)
     else const if T.kind == "int" then frog_json_int(n)
+    else const if T.kind == "byte" then frog_json_byte(n)
     else const if T.kind == "float" then frog_json_float(n)
     else const if T.kind == "bool" then frog_json_bool(n)
     else const if T.kind == "none" then none
@@ -166,7 +167,7 @@ func __json_read_anon<T>(n: Int): T = {
 
 // Whether node `n` has the JSON kind `T` is written as.
 func __json_is<T>(n: Int): Bool =
-    const if T.kind == "int" then frog_json_is_int(n)
+    const if T.kind == "int" or T.kind == "byte" then frog_json_is_int(n)
     else const if T.kind == "float" then frog_json_is_number(n)
     else const if T.kind == "bool" then frog_json_is_bool(n)
     else const if T.kind == "str" then frog_json_is_str(n)
@@ -206,6 +207,7 @@ func __json_read_object(n: Int): Dict<Str, Json> = {
 func __read<T>(n: Int): T =
     const if T.kind == "str" then frog_read_str(n)
     else const if T.kind == "int" then frog_read_int(n)
+    else const if T.kind == "byte" then frog_read_byte(n)
     else const if T.kind == "float" then frog_read_float(n)
     else const if T.kind == "bool" then frog_read_bool(n)
     else const if T.kind == "none" then none
@@ -244,7 +246,7 @@ func __read_anon<T>(n: Int): T = {
 
 // Whether node `n` has the syntactic kind `T` is written in.
 func __read_is<T>(n: Int): Bool =
-    const if T.kind == "int" then frog_read_is_int(n)
+    const if T.kind == "int" or T.kind == "byte" then frog_read_is_int(n)
     else const if T.kind == "float" then frog_read_is_float(n)
     else const if T.kind == "bool" then frog_read_is_bool(n)
     else const if T.kind == "str" then frog_read_is_str(n)
@@ -281,7 +283,7 @@ func __fmt<M, T>(x: T): Str =
     else const if M.name != "__Notation.as_repr" and T.has_show then __user_show(x)
     else const if M.name == "__Notation.as_message" and T.kind != "union" and T.kind != "anonymous_union" then __fmt<__Notation.as_display, T>(x)
     else const if T.kind == "str" then __repr_str(x)
-    else const if T.kind == "int" then __repr_int(x)
+    else const if T.kind == "int" or T.kind == "byte" then __repr_int(x)
     else const if T.kind == "float" then __repr_float(x)
     else const if T.kind == "bool" then __repr_bool(x)
     else const if T.kind == "none" then "none"
@@ -339,6 +341,7 @@ func __fmt_anon<M, T>(x: T): Str = {
 func __zero<T>(): T =
     const if T.kind == "str" then ""
     else const if T.kind == "int" then 0
+    else const if T.kind == "byte" then Byte(0)
     else const if T.kind == "float" then 0.0
     else const if T.kind == "bool" then false
     else const if T.kind == "none" then none

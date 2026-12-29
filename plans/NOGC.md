@@ -681,10 +681,11 @@ That is the dynamic ownership bookkeeping this design exists to avoid. Panics ar
    - Results (debug): the cons loop, `if xs` in a loop, and the `d[k]` loop now run within 2× of
      the GC (`if xs`: 31 s → 0.02 s). Release, best of 5: `orders` 40 ms default, 50 ms ownership.
      `words` 150 → 170 ms, `life` equal.
-   - Known limit: a view taken by an operator's operand stays valid only until something writes to
-     what it reads. A later operand of the same expression that writes there (`xs[0] + { xs[0] =
-     "z"; "" }`) leaves the earlier operand dangling. Rebinding a name is safe, since liveness
-     then makes the earlier read a `Move`.
+   - Known limit, **fixed 2026-12-23** (`frontend/views.rs`, `VIEWS.md` §7): a view taken by an
+     operator's operand stayed valid only until something wrote to what it read, so `xs[0] +
+     { xs[0] = "z"; "" }` left the earlier operand dangling. The hole was wider than recorded: a
+     later operand that rebound or consumed the source (`xs[0] + eat(xs)`) did the same, as did a
+     loop body that replaced the list being iterated.
 
    **Worklists and leak checking (2026-11-06).**
    - `drop_tree` and `clone_obj_with` recursed once per level, so dropping or copying a ~20,000-deep

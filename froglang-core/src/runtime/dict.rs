@@ -236,7 +236,7 @@ pub extern "C" fn frog_dict_insert(d: i64, key: i64) -> i64 {
 }
 
 /// Grow `entries` (and the parallel cached-hash `hashes` buffer) if `dict`
-/// is at capacity — same doubling-realloc shape as `frog_list_push`,
+/// is at capacity — same doubling-realloc shape as `Heap::grow_list`,
 /// sharing its underlying allocate-or-grow primitive (`ffi::grow_raw_buffer`).
 fn grow_if_full(heap: &mut Heap, dict: *mut FrogDict, stride: usize) {
     unsafe {

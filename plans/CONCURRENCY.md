@@ -449,12 +449,208 @@ reproducible and interleavings enumerable. `DESIGN.md` names trustworthiness of 
 as a goal; this is a larger lever on it than pre/post-conditions, and it falls out of a
 decision being made anyway. It should be treated as a design goal, not a happy accident.
 
+How a host primitive actually *reaches* the ambient `Io` is answered by context operations,
+below: `Io` is a capability whose operations are provided by the nearest `with` node.
+
+## Context operations
+
+Status: **design**, added 2026-12-29. It was prompted by connection pooling in `plans/HTTP.md`,
+but the shape is general.
+
+### The problem
+
+Under MVS and per-task heaps (NOGC §3.7), tasks share nothing mutable. That is the point, but
+some things really are shared state: a connection pool, a rate limiter, a metrics sink, a
+cache, and the scheduler-facing half of `Io` itself. Languages with an immutable or ownership
+discipline handle this the same way. **A single owner holds the state, and other code moves
+values in and out through operations on it.** Nothing is aliased.
+
+- Erlang's Finch/NimblePool. A pool process owns idle connections. Checkout transfers socket
+  ownership to the caller, and checkin transfers it back. A connection whose caller crashed is
+  discarded rather than reused.
+- Pony actors with `iso` references, which make the same transfer statically checked.
+- Koka's effect handlers. The state lives in a handler frame above the code that uses it, and
+  that code reaches it only through operations.
+- Roc and Elm push it into the host platform. Haskell's `http-client` uses an `IORef`, a shared
+  mutable reference, which froglang rejects outright.
+
+Froglang already has the owner, a `with` node in NOGC §3's tree, and the capability check,
+`can` (Rule A). The missing piece is a way for code inside a `with` to *call into* the node.
+
+### The construct
+
+A capability can declare operations. The signatures look like trait members, but there is no
+`Self`, because the caller never holds the provider:
+
+```
+capability Pooling default NoPool {
+    func checkout(origin: Origin): Lease
+    func checkin(conn: Conn)
+    func discard(origin: Origin)
+}
+```
+
+A `Context` type provides the capability by implementing the operations over `mut Self`. Here
+`Self` is **the state of the `with` node**, which lives in the heap of the task that opened the
+`with`:
+
+```
+data Lease is Reuse(conn: Conn) | Fresh(origin: Origin)
+
+data Pool(
+    max_per_host: Int = 8,
+    idle:   Dict<Str, List<Conn>> = [:],
+    active: Dict<Str, Int> = [:],
+) provides Context, Pooling {                   // SYNTAX.md: `is Context provides Pooling`
+    func checkout(mut p: Pool, o: Origin): Lease = {
+        while p.idle_count(o) == 0 and p.active_count(o) >= p.max_per_host do
+            wait(mut p, on = o.key)             // the only point where another op on p can run
+        p.bump_active(o)
+        match p.pop_idle(o) { is Conn c then Reuse(c)  is None then Fresh(o) }
+    }
+    func checkin(mut p: Pool, c: Conn) = {
+        p.drop_active(c.origin)
+        if c.reusable() then p.push_idle(c) else close(c)
+        signal(mut p, on = c.origin.key)
+    }
+    func discard(mut p: Pool, o: Origin) = { p.drop_active(o); signal(mut p, on = o.key) }
+    func exit(p: Pool, body: Outcome<None>): None = for c in p.all_idle() do close(c)
+}
+```
+
+Callers use the **capability-qualified** form, so a dynamically resolved call is visible at
+the call site. That partly offsets the cost noted under I/O, that a call site does not show
+which implementation it gets:
+
+```
+func round_trip(req: Request): Response | HttpError can Net, Pooling = {
+    let o = origin_of(req.url)?
+    let conn = match Pooling.checkout(o) {
+        is Reuse(c)  then c
+        is Fresh(o)  then net.connect(o) catch [e] -> { Pooling.discard(o); return e }
+    }
+    let pc = PooledConn(conn = conn)     // Linear; its abort calls Pooling.discard (see rule 6)
+    let resp = exchange(mut pc, req)?
+    Pooling.checkin(release(pc))
+    resp
+}
+
+with http.Pool(max_per_host = 8) {
+    let pages = with Scope(all) { for u in urls do spawn http.get(u) }
+}
+http.get(u)        // no Pool in scope: the declared default, NoPool, connects and closes
+```
+
+### Rules
+
+1. **An operation returns exactly once, to its caller.** There is no `resume`, no captured
+   continuation, and no multi-shot.
+2. **A provider is a monitor.** Operation bodies on one node are mutually exclusive, except at
+   an explicit `wait(mut p, on = k)`. That releases the node until some operation calls
+   `signal(mut p, on = k)` (or `broadcast`). The semantics are Mesa's: a woken waiter re-checks
+   its condition, hence `while`. Condition keys are plain `Eq` values, so the pool can wait per
+   origin and needs no condition objects in its state. Passing `mut p` to `wait` is how MVS says
+   that `p` may have changed across the call. The node's invariant must hold at every `wait`.
+   Under M:1 the exclusion costs nothing, since tasks interleave only at suspension points. Under
+   a future M:N runtime it becomes a per-node lock, which is cheap because rule 3 keeps bodies
+   short.
+3. **User-written operation bodies may not require `Io`.** This is checked through `can`. A node
+   is therefore never held across a network call, and one slow connect cannot stall every task
+   using the pool. That is why `checkout` returns a `Lease` instead of connecting. Operations
+   provided by the runtime are exempt, since they *are* the suspension points (see "`Io` as a
+   capability").
+4. **Values crossing an operation boundary move between heaps.** Arguments move into the node's
+   heap and results move out, the same transfer `spawn` does for its arguments. While a body
+   runs, the current allocator is the node's heap. A `Conn` is a host-handle id, so this is free;
+   a provider that stores large values pays a copy. When an operation is called from inside a
+   `freezes` context (`Arena`, `Parallel`), it is the sanctioned way to mutate frozen outer
+   state, the analogue of a `Mutex`. Arena-allocated arguments are evacuated into the node's heap
+   on the way in.
+5. **The nearest provider wins.** Inside a provider's own operation body, the same operation
+   resolves to the *next outer* provider (Koka's semantics), so a per-host limit can wrap a pool
+   and forward to it. `without Pooling { }` hides every provider. A capability with a `default`
+   is satisfied by the root context. One without a default is a Rule A error when no `with`
+   provides it. `Spawn` keeps no default, for the reason under Rule A.
+6. **Failure.** A `?` edge runs `abort` on live values (NOGC §3.8), and an `abort` body may call
+   operations. That is how `PooledConn` gives its slot back. A panic *inside* an operation body
+   **poisons** the node: later operations on it panic, as with Rust's `Mutex`. Cancellation can
+   land at a `wait`, which is the point of a deadline on "waiting for a connection". The monitor
+   invariant makes that safe.
+
+### Compilation
+
+Each task keeps an **evidence vector** (Koka's term): capability → node, pushed and popped
+with the cleanup stack at `enter` and `exit`. A spawned child starts with its parent's vector.
+An operation call is then one indexed load plus a call, with the node pointer as a hidden
+argument.
+
+Usually more is known statically. `with` sites are lexical and `can` sets are inferred through
+calls, so whole-program compilation knows which *provider type* answers each operation call.
+The specialization `lower_function_values` already does (`plans/CLOSURES.md`) then makes the
+operation a direct call, and only the node *instance* is looked up at runtime. Where the
+provider type differs by path, for example a function reached both under `Pool` and under the
+default `NoPool`, the function is cloned per provider type, like any other monomorphization.
+
+### How this differs from Koka's effect handlers
+
+| | Koka | Context operations |
+| --- | --- | --- |
+| Operation kinds | `val`, `fun` (tail-resumptive), `ctl` (captures the continuation, resumable 0..n times) | only the equivalent of `fun` |
+| What `ctl` buys there | exceptions, generators, async, backtracking | errors-as-values and `?`; stackful fibers; unwind for cancel; iterators (not yet designed); no backtracking |
+| Concurrency | single-threaded; async is *built from* `ctl` | many tasks call one node; providers are monitors |
+| Handler state | local `var`s closed over by the clauses | a named data type, `mut Self`, in a `with` node and its heap |
+| Handler identity | anonymous handler expressions | nominal types providing a capability, like trait impls |
+| Effect types | row-polymorphic, written in signatures, with effect variables | `can` sets, inferred inside a module, written at API boundaries, no user-written variables |
+| Memory | Perceus reference counting | unique ownership; values move across the boundary |
+
+Two of these differences are forced, not chosen:
+
+- **No continuation capture.** Resuming a continuation twice would duplicate every `Linear` value
+  live in it, as well as owned heap values that cannot be shared. Even one-shot capture needs a
+  storable continuation, which brings back the escaping closures `CLOSURES.md` declined. Fibers
+  already cover suspension, the one non-local control flow froglang needs.
+- **Monitors.** A Koka handler's state is touched by one computation at a time. Here many tasks
+  call into one node, which is the actor re-entrancy problem: a Swift actor may interleave at
+  every `await`. The answer is that interleaving happens *only* at an explicit `wait`. That is
+  this document's "tasks interleave only at suspension points", applied to a node.
+
+### What else it explains
+
+- **`Io` as a capability.** `read`, `write`, `sleep` and `now` are its operations. `BlockingIo`,
+  `FiberIo` and `TestIo` are providers, and the host grants `main` a default. That answers how a
+  `std/net` host primitive reaches the ambient `Io`: through the evidence vector, with the
+  runtime-provided operations exempt from rule 3. A user-written `TestIo` schedules its tasks
+  through `wait`/`signal`.
+- **`Limit(n)`** is a provider with a counter and one condition key. **`Deadline`** provides
+  `deadline()` to the `Io` operations below it. **`Arena`** provides the allocator.
+- Rate limiters, database pools, caches, metrics and tracing spans have the same shape. That is
+  what moves "mutexes and condition variables" out of Deferred: a provider *is* the mutex, scoped
+  to a `with`.
+
+`spawn` stays a syntactic form. Its argument is a computation to run later, and an operation
+cannot accept one without storable closures.
+
+### Open questions
+
+- **Panic and cancellation leak a pool slot.** On those paths only host-level cleanup runs
+  (NOGC Q9), so `PooledConn`'s `abort` does not, and `active` is never decremented. The socket
+  is still closed by the resource table. Proposed: a provider may implement
+  `func task_ended(mut p: Self, t: TaskId)`. The runtime calls it for each node a task called an
+  operation on once that task settles, which is one bit per evidence-vector entry. The pool keys
+  leases by `current_task()` and reclaims them there.
+- **Holding a resource across `wait`** is legal and is the classic monitor footgun. Should there
+  be a lint, or a ban on `wait` while a `Linear` value is live in the body?
+- **Default providers** are resolved at the root context. Should a host embedding be able to
+  override them per call, the way it grants `Fs` and `Net`?
+- **Bare calls.** Should `checkout(o)` work when imported by name, or should calls stay
+  capability-qualified only? This section assumes qualified-only.
+
 ## Deferred
 
 Not foundational; all are library-shaped once the above exists, and none constrain it —
 except `select`, which constrains only the representation of a parked task (see Primitives).
 
-Channels, `select`, mutexes and condition variables, async iterators and streams, task-local
+Channels, `select`, async iterators and streams, task-local
 storage beyond the dynamic-binding primitive, work stealing, isolates and inter-isolate
 messaging.
 
@@ -517,6 +713,16 @@ No codegen changes except the stack-limit check.
 - Merges with the effects work already on the roadmap.
 - Effect polymorphism for higher-order stdlib functions: inferred, never written by users.
 
+### 8. Context operations
+
+- `capability` declarations with operations and `default` providers, plus providers on
+  `Context` types (needs stage 7 and NOGC step 7's `with` protocol).
+- Evidence vectors, static provider resolution, and monitor exclusion with `wait`/`signal`.
+- Rule 3 (no `Io` in user-written operation bodies) and node poisoning on panic.
+- Port `Io`, `Limit` and `Deadline` onto it. `Io` can land first as runtime-provided operations,
+  in stage 3, with user-written providers following here.
+- First library consumer: `http.Pool` (`plans/HTTP.md`).
+
 ## Open questions
 
 - Do `Deadline` and `Shield` need to interact with `blocking { }`? A blocked pool thread cannot
@@ -531,6 +737,14 @@ No codegen changes except the stack-limit check.
   it is the first region error most users will ever hit.
 
 ## Prior art
+
+- **Koka** — effect handlers, and evidence passing for tail-resumptive operations (adopted, as
+  context operations); `ctl` continuation capture (declined).
+- **Erlang/Elixir, Finch and NimblePool** — pool-as-owner with checkout and checkin by ownership
+  transfer, and discarding connections whose user died (adopted).
+- **Pony** — actors with `iso` transfer: the same discipline, checked statically.
+- **Hoare and Mesa monitors** — mutual exclusion with explicit condition waits, under Mesa's
+  re-check semantics (adopted for providers).
 
 - **Trio** — nurseries, cancel scopes, `move_on_after`, shielding. The source of the core
   insight, and of the observation that timeouts and shields compose as their own contexts
